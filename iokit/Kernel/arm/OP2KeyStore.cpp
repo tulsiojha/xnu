@@ -3,7 +3,7 @@
  */
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
@@ -218,4 +218,4 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
 	return ret;
 }
-#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+#endif /* MSM8994 || MSM8916 */

@@ -713,7 +713,7 @@ ml_get_machine_mem(void)
 	return machine_info.memory_size;
 }
 
-#ifdef ARM64_BOARD_CONFIG_MSM8994
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 extern volatile uint32_t *op2_imem_reg;
 extern volatile uint32_t *op2_ps_hold_reg;
 extern volatile uint32_t *op2_wdt_reg;
@@ -722,7 +722,7 @@ void msm8994_panic_reset(void);
 void
 msm8994_panic_reset(void)
 {
-	printf("OP2: initiating autonomous panic reset to recovery...\n");
+	printf("VIVO: initiating autonomous panic reset to recovery...\n");
 
 	if (op2_imem_reg) {
 		/* Clear download mode cookies at 0x0 and 0x4 to prevent EDL/RAM-dump mode */
@@ -739,7 +739,11 @@ msm8994_panic_reset(void)
 		__asm__ volatile("dmb sy" ::: "memory");
 	}
 
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	volatile uint32_t *ps_hold = (volatile uint32_t *)ml_io_map(0x004ab000, 0x1000);
+#else
 	volatile uint32_t *ps_hold = (volatile uint32_t *)ml_io_map(0xfc4ab000, 0x1000);
+#endif
 	if (ps_hold) {
 		*ps_hold = 0;
 		__asm__ volatile("dmb sy" ::: "memory");
@@ -758,7 +762,7 @@ halt_all_cpus(boolean_t reboot)
 {
 	if (reboot) {
 		printf("MACH Reboot\n");
-#ifdef ARM64_BOARD_CONFIG_MSM8994
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 		msm8994_panic_reset();
 #endif
 		PEHaltRestart(kPERestartCPU);
@@ -1887,7 +1891,7 @@ fiq_context_init(boolean_t enable_fiq __unused)
 void
 fiq_context_bootstrap(boolean_t enable_fiq)
 {
-#if defined(APPLE_ARM64_ARCH_FAMILY) || defined(BCM2837) || defined(MSM8994)
+#if defined(APPLE_ARM64_ARCH_FAMILY) || defined(BCM2837) || defined(MSM8994) || defined(MSM8916)
 	/* Could fill in our own ops here, if we needed them */
 	uint64_t        ticks_per_sec, ticks_per_event, events_per_sec;
 	uint32_t        bit_index;

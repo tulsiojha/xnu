@@ -320,7 +320,7 @@ static struct tbd_ops    t8015_funcs = {NULL, NULL, NULL};
 static struct tbd_ops    bcm2837_funcs = {NULL, NULL, NULL};
 #endif /* defined(ARM_BOARD_CLASS_BCM2837) */
 
-#if defined(ARM_BOARD_CLASS_MSM8994)
+#if defined(ARM_BOARD_CLASS_MSM8994) || defined(ARM_BOARD_CLASS_MSM8916)
 vm_offset_t op2_gic_dist_base = 0;
 vm_offset_t op2_gic_cpu_base = 0;
 uint32_t    op2_vtimer_intid = 20;
@@ -355,15 +355,17 @@ op2_vtimer_set_decrementer(uint32_t dec_value)
 		__asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(now));
 		__asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(freq));
 		if (now > op2_start_cycles && (now - op2_start_cycles) > (freq * (uint64_t)op2_deadline_sec)) {
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
 			extern void op2_dump_exit_ring(void);
 			extern void op2_dump_spawn_ring(void);
 			extern void op2_emmc_dump_stats(void);
 			extern void op2_fb_dump_stats(void);
-			extern void op2_cpu_dump_status(void);
 			op2_dump_exit_ring();
 			op2_dump_spawn_ring();
 			op2_emmc_dump_stats();
 			op2_fb_dump_stats();
+#endif
+			extern void op2_cpu_dump_status(void);
 			op2_cpu_dump_status();
 			panic("OP2: software timer deadline exceeded (%u s); resetting\n", op2_deadline_sec);
 		}
@@ -390,7 +392,7 @@ static struct tbd_ops msm8994_funcs = {
 	.tbd_get_decrementer = &op2_vtimer_get_decrementer,
 	.tbd_set_decrementer = &op2_vtimer_set_decrementer,
 };
-#endif /* defined(ARM_BOARD_CLASS_MSM8994) */
+#endif /* MSM8994 || MSM8916 */
 
 vm_offset_t     gPicBase;
 vm_offset_t     gTimerBase;
@@ -679,9 +681,15 @@ pe_arm_map_interrupt_controller(void)
 
 			DTEntry uart_entry;
 			if (DTFindEntry("name", "uart0", &uart_entry) != kSuccess) {
+#if defined(ARM_BOARD_CLASS_MSM8916)
+				op2_imem_reg = (volatile uint32_t *)ml_io_map(0x08600000, 0x1000);
+				op2_ps_hold_reg = (volatile uint32_t *)ml_io_map(0x004ab000, 0x1000);
+				op2_wdt_reg = (volatile uint32_t *)ml_io_map(0x00b017000, 0x1000);
+#else
 				op2_imem_reg = (volatile uint32_t *)ml_io_map(0xfe87f000, 0x1000);
 				op2_ps_hold_reg = (volatile uint32_t *)ml_io_map(0xfc4ab000, 0x1000);
 				op2_wdt_reg = (volatile uint32_t *)ml_io_map(0xf9017000, 0x1000);
+#endif
 				kprintf("OP2: early mapped IMEM=0x%lx, PS_HOLD=0x%lx, WDT=0x%lx\n",
 				    (unsigned long)(uintptr_t)op2_imem_reg,
 				    (unsigned long)(uintptr_t)op2_ps_hold_reg,
@@ -821,8 +829,9 @@ pe_arm_init_timer(void *args)
 		tbd_funcs = &bcm2837_funcs;
 	} else
 #endif
-#if defined(ARM_BOARD_CLASS_MSM8994)
-	if (!strcmp(gPESoCDeviceType, "op2-io") || !strcmp(gPESoCDeviceType, "msm8994-io")) {
+#if defined(ARM_BOARD_CLASS_MSM8994) || defined(ARM_BOARD_CLASS_MSM8916)
+	if (!strcmp(gPESoCDeviceType, "op2-io") || !strcmp(gPESoCDeviceType, "msm8994-io") ||
+	    !strcmp(gPESoCDeviceType, "vivo-io") || !strcmp(gPESoCDeviceType, "msm8916-io")) {
 		if (op2_gic_dist_base && op2_gic_cpu_base) {
 			volatile uint32_t *gicd = (volatile uint32_t *)op2_gic_dist_base;
 			volatile uint32_t *gicc = (volatile uint32_t *)op2_gic_cpu_base;

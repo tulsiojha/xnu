@@ -100,7 +100,7 @@
  */
 
 #define DECLARE(SYM, VAL) \
-	__asm("DEFINITION__define__" SYM ":\t .ascii \"%0\"" : : "n"  ((u_long)(VAL)))
+	__asm("DEFINITION__define__" SYM ":\t .ascii \" %0\"" : : "n"  ((u_long)(VAL)))
 
 
 int     main(

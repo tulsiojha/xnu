@@ -7,7 +7,7 @@
 
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 #include <IOKit/IOCPU.h>
 
 class OP2CPU : public IOCPU {
@@ -29,5 +29,5 @@ public:
 	virtual const OSSymbol *getCPUName(void) APPLE_KEXT_OVERRIDE;
 };
 
-#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+#endif /* ARM64_BOARD_CONFIG_MSM8994 || ARM64_BOARD_CONFIG_MSM8916 */
 #endif /* ! _IOKIT_OP2CPU_H */

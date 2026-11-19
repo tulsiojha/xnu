@@ -6,6 +6,10 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
 # MSM8994 Platform Expert, Interrupt Controller & CPU Driver
 iokit/Kernel/arm/OP2PlatformExpert.cpp				optional iokitcpp
 iokit/Kernel/arm/OP2InterruptController.cpp			optional iokitcpp
+
+# MSM8916 (vivo Y21L) — Veer's OP2 drivers re-targeted via board config
+iokit/Kernel/arm/VivoInterruptController.cpp		optional iokitcpp
+iokit/Kernel/arm/VivoPlatformExpert.cpp			optional iokitcpp
 iokit/Kernel/arm/OP2CPU.cpp					optional iokitcpp
 iokit/Kernel/arm/OP2KeyStore.cpp				optional iokitcpp
 iokit/Kernel/arm/OP2Watchdog.cpp				optional iokitcpp

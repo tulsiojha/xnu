@@ -101,10 +101,10 @@
  */
 
 #define DECLARE(SYM, VAL) \
-	__asm("DEFINITION__define__" SYM ":\t .ascii \"%0\"" : : "n"  ((u_int)(VAL)))
+	__asm("DEFINITION__define__" SYM ":\t .ascii \" %0\"" : : "n"  ((u_int)(VAL)))
 
 #define DECLAREULL(SYM, VAL) \
-	__asm("DEFINITION__define__" SYM ":\t .ascii \"%0\"" : : "n"  ((unsigned long long)(VAL)))
+	__asm("DEFINITION__define__" SYM ":\t .ascii \" %0\"" : : "n"  ((unsigned long long)(VAL)))
 
 int     main(
 	int             argc,

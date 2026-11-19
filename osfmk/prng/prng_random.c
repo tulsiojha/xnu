@@ -236,7 +236,7 @@ static struct {
 
 static SECURITY_READ_ONLY_LATE(prng_fns_t) prng_fns = NULL;
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 static struct {
 	uint8_t drbg_state[2048];
 	struct ccdrbg_info drbg_info;
@@ -645,7 +645,7 @@ read_random(void * buffer, u_int numbytes)
 {
 	int err;
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 	if (__improbable(prng.lock.mutex == NULL)) {
 		op2_prng_bootstrap();
 	}

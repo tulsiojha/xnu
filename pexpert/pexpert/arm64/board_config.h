@@ -188,4 +188,16 @@
 #define CORE_NCTRS 6
 #endif  /* ARM64_BOARD_CONFIG_MSM8994 */
 
+#ifdef ARM64_BOARD_CONFIG_MSM8916
+#define MSM8916
+#define MSM8916_BRINGUP
+#define ARM_ARCH_TIMER
+#include <pexpert/arm64/MSM8916.h>
+#define __ARM_L2CACHE_SIZE_LOG__ 21
+#define ARM_BOARD_CLASS_MSM8916
+/* Four Cortex-A53 cores; ADT /cpus nodes 0..3 must all be covered. */
+#define CPU_COUNT 4
+#define CORE_NCTRS 6
+#endif  /* ARM64_BOARD_CONFIG_MSM8916 */
+
 #endif /* ! _PEXPERT_ARM_BOARD_CONFIG_H */

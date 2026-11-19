@@ -4,7 +4,7 @@
 
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -48,13 +48,17 @@ volatile uint64_t op2_ap_crumbs[8] __attribute__((aligned(64)));
  * Non-static: read by the gated parks in start.s. */
 volatile uint32_t op2_ap_parksel __attribute__((aligned(64)));
 /* Ramoops AP scratch (B17): survives resets; readable from recovery. */
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
 extern "C" volatile uint64_t *op2_ramoops_scratch(void);
+#endif
 
 
 extern "C" {
 extern int master_cpu;
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
 extern uintptr_t op2_secondary_entry;
 extern uintptr_t op2_ap_probe;
+#endif
 extern vm_address_t start_cpu_paddr;
 extern uint64_t cpu_ttep;
 extern void start_cpu(void);
@@ -434,6 +438,18 @@ kern_return_t
 OP2CPU::startCPU(vm_offset_t /*start_paddr*/, vm_offset_t /*arg_paddr*/)
 {
 	IOLog("OP2CPU(%u): startCPU called!\n", cpu_num);
+
+#if !defined(ARM64_BOARD_CONFIG_MSM8994)
+	/* MSM8916 first bring-up runs cpu0 only (cpus=1). The secondary
+	 * path below is still the MSM8994 OP2/SCM sequence and has not
+	 * been ported; refuse rather than branch into it. */
+	if (cpu_num != (UInt32)master_cpu) {
+		IOLog("OP2CPU(%u): secondary bring-up not ported to MSM8916\n",
+		    cpu_num);
+		return KERN_FAILURE;
+	}
+	return KERN_SUCCESS;
+#else
 	if (cpu_num == (UInt32)master_cpu) {
 		return KERN_SUCCESS;
 	}
@@ -585,6 +601,7 @@ OP2CPU::startCPU(vm_offset_t /*start_paddr*/, vm_offset_t /*arg_paddr*/)
 	IOLog("OP2CPU(%u): unclamp and SEV broadcast complete\n", cpu_num);
 
 	return KERN_SUCCESS;
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
 }
 
 void
@@ -611,4 +628,4 @@ OP2CPU::getCPUName(void)
 	return OSSymbol::withCStringNoCopy("arm,cortex-a53");
 }
 
-#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+#endif /* MSM8994 || MSM8916 */

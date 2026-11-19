@@ -807,7 +807,7 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
 	panic_stop();
 }
 
-#ifdef ARM64_BOARD_CONFIG_MSM8994
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 extern void msm8994_panic_reset(void);
 #endif
 
@@ -817,7 +817,7 @@ panic_spin_forever()
 {
 	paniclog_append_noflush("\nPlease go to https://panic.apple.com to report this panic\n");
 
-#ifdef ARM64_BOARD_CONFIG_MSM8994
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 	msm8994_panic_reset();
 #endif
 
@@ -829,7 +829,7 @@ static void
 kdp_machine_reboot_type(unsigned int type)
 {
 	printf("Attempting system restart...");
-#ifdef ARM64_BOARD_CONFIG_MSM8994
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 	msm8994_panic_reset();
 #endif
 	PEHaltRestart(type);

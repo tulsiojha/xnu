@@ -26,6 +26,7 @@ typedef struct arm_saved_state arm_saved_state_t;
 #include <IOKit/IOLib.h>
 
 void *IOMallocZero(vm_size_t size);
+void hashdestroy(void *hashtbl, int type, u_long hashmask);
 
 #ifndef IOMallocType
 #define IOMallocType(type) IOMallocZero(sizeof(type))

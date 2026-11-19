@@ -1157,6 +1157,15 @@ extern uint64_t hfs_allocated;
 // length allocation that is automatically zeroed.
 #define hfs_malloc_type(type) _io_malloc_type(type)
 
+/* xnu-4903 predates the typed IOKit allocation helpers used by the newer
+ * HFS code; provide the same definitions here. */
+#ifndef IOMallocType
+#define IOMallocType(type) IOMalloc(sizeof(type))
+#endif
+#ifndef IOFreeType
+#define IOFreeType(ptr, type) IOFree(ptr, sizeof(type))
+#endif
+
 // Wrapper to allocate a memory region which contains pointers or kernel
 // addresses.
 #define hfs_malloc(size)  _io_malloc(IOMalloc, size)

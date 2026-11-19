@@ -55,3 +55,7 @@ compile_commands.json
 
 # /tools/tests/zero-to-n
 /tools/tests/zero-to-n/zn*
+
+# Generated macOS-tagged copies of the bundled kext archives
+lib/libcc_kext_macos.a
+lib/libfirehose_kernel_macos.a
