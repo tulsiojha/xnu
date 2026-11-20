@@ -735,6 +735,25 @@ static int sdhc_read_multi_block(uint32_t lba, uint8_t *buf, uint32_t nblk)
 	uint64_t start = ml_get_timebase();
 	uint64_t ticks = 500000ULL * 192ULL / 10ULL;
 
+	/*
+	 * Progress beacon for the shared-cache slide.
+	 *
+	 * After vm_shared_region_slide() returns KERN_SUCCESS, dyld maps the
+	 * 1.28 GB cache and starts faulting pages out of it. Those faults come
+	 * through here as multi-block reads, which unlike the single-block path
+	 * print nothing -- so "dyld is slowly paging in 40 MB" and "dyld is
+	 * wedged" look identical: total silence. Every 128 transfers is a line,
+	 * which is frequent enough to see within a second and rare enough not
+	 * to flood the ring.
+	 */
+	{
+		static uint64_t mb_calls;
+		if ((++mb_calls & 127) == 0) {
+			printf("OP2 eMMC: mb#%llu lba %u n %u\n",
+			    (unsigned long long)mb_calls, lba, nblk);
+		}
+	}
+
 	if (op2_emmc_dat0_wait() != 0) {
 		op2_emmc_card_abort();
 		return -1;

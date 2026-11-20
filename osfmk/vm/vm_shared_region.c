@@ -2956,6 +2956,14 @@ vm_shared_region_slide(uint32_t slide,
 	sr->sr_slide_in_progress = TRUE;
 	vm_shared_region_unlock();
 
+	/*
+	 * Bracket the mapping step: everything past this point faults pages
+	 * straight out of the shared cache file, which on this port is a 1.28 GB
+	 * file on PIO eMMC. Without these two prints a slow slide and a wedged
+	 * one are indistinguishable -- the log just stops after the line above.
+	 */
+	printf("OP2 SHARED_REGION: slide_mapping begin slide_start=0x%llx slide_size=0x%llx\n",
+	       (unsigned long long)slide_start, (unsigned long long)slide_size);
 	error = vm_shared_region_slide_mapping(sr,
 	    slide_size,
 	    entry_start_address,
@@ -2963,6 +2971,7 @@ vm_shared_region_slide(uint32_t slide,
 	    slid_mapping,
 	    slide,
 	    sr_file_control);
+	printf("OP2 SHARED_REGION: slide_mapping -> %d\n", error);
 	if (error) {
 		printf("slide_info initialization failed with kr=%d\n", error);
 		goto done;
@@ -2995,6 +3004,7 @@ vm_shared_region_slide(uint32_t slide,
 #endif
 	}
 done:
+	printf("OP2 SHARED_REGION: slide done error=%d\n", error);
 	vm_shared_region_lock();
 
 	assert(sr->sr_slide_in_progress);
