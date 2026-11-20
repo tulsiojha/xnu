@@ -2414,7 +2414,16 @@ sleh_irq(arm_saved_state_t *state)
 
 			static uint64_t op2_timer_ticks = 0;
 			op2_timer_ticks++;
-			if (op2_timer_ticks <= 10 || (op2_timer_ticks % 10000) == 0) {
+			/*
+			 * Diagnostic rate. The old rule (first 10, then every
+			 * 10000th) printed nothing at all over a 200 s run, which
+			 * made "system idle" and "system wedged" look identical.
+			 * Every 500th tick is enough to measure the real tick rate
+			 * and to see whether ticks survive the post-early-boot
+			 * quiet period, while still only costing a few hundred
+			 * lines across a 200 s boot.
+			 */
+			if (op2_timer_ticks <= 10 || (op2_timer_ticks % 500) == 0) {
 				kprintf("timer tick: %llu\n", (unsigned long long)op2_timer_ticks);
 			}
 

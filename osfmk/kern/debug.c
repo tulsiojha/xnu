@@ -716,6 +716,20 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
 	mmiotrace_enabled = 0;
 #endif
 
+	/*
+	 * On this port the panic text never reaches the ramoops console: the
+	 * path below turns interrupts off and then msm8994_panic_reset() drops
+	 * PS_HOLD, so the only trace left is "initiating autonomous panic
+	 * reset to recovery". Print the reason while the console still works,
+	 * otherwise every panic looks like a silent stall.
+	 */
+	{
+		extern int vprintf(const char *, va_list);
+		kprintf("OP2 PANIC: ");
+		vprintf(panic_format_str, *panic_args);
+		kprintf("\n");
+	}
+
 	if (ml_wants_panic_trap_to_debugger()) {
 		ml_panic_trap_to_debugger(panic_format_str, panic_args, reason, ctx, panic_options_mask, panic_caller);
 
