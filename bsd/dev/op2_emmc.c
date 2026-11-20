@@ -1,5 +1,6 @@
 /*
- * OnePlus 2 (MSM8994) Internal eMMC 5.0 / SDHCI Persistent Storage Controller
+ * MSM8994 (OnePlus 2) / MSM8916 (vivo Y21L) Internal eMMC 5.0 / SDHCI
+ * Persistent Storage Controller
  * Darwin/XNU Block Device Driver
  *
  * Conditional Read/Write Capability:
@@ -8,8 +9,15 @@
  *   accidental partition corruption during early bring-up.
  * - Features hardware CMD12 abort recovery, DAT0 busy line status polling,
  *   and automatic 3x retries on CRC or timeout faults.
+ *
+ * The controller is never reset, re-clocked from the GCC, or pin-muxed here:
+ * the bootloader (LK) has just read boot.img through this exact controller, so
+ * it is already powered, clocked and in 8-bit mode at handoff. sdhc_init_card()
+ * verifies that by asking for the card state with CMD13 and only falls back to
+ * a full init if the card is not in TRAN. Same lesson as the USB PHY -- taking
+ * the block over beats rebuilding it.
  */
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/buf.h>
@@ -31,9 +39,19 @@ int op2_emmc_rootdev(dev_t *dev);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t ml_get_timebase(void);
 
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+/*
+ * vivo Y21L, from vivo.dtb /soc/sdhci@07824000:
+ *   reg = <0x7824900 0x11c>, <0x7824000 0x800>   ("hc_mem", "core_mem")
+ *   interrupts = <0 123 0>, <0 138 0>            (hc_irq, pwr_irq)
+ * SDCC1 is the non-removable eMMC; SDCC2 at 0x7864000 is the SD slot.
+ */
+#define SDHC_REG_BASE    0x07824900UL
+#define SDHC_CORE_BASE   0x07824000UL
+#else
 #define SDHC_REG_BASE    0xf9824900UL
 #define SDHC_CORE_BASE   0xf9824000UL
-#define TLMM_SDC1_CTL_REG 0xfd512044UL
+#endif
 
 /* Core MSM SDCC Registers */
 #define CORE_POWER            0x00
@@ -75,7 +93,12 @@ extern uint64_t ml_get_timebase(void);
 #define SDHCI_PRESENT_STATE   0x24
 #define SDHCI_HOST_CONTROL    0x28
 #define  SDHCI_CTRL_4BITBUS   (1 << 1)
-#define  SDHCI_CTRL_8BITBUS   (1 << 5)
+/* Host Control 1 bit 4 is "Extended Data Transfer Width" (SDHCI 3.0
+ * 3.2.1). Bit 5 is Card Detect Test Level -- writing that instead clears
+ * the 8-bit width LK set up and silently drops the bus to 1-bit, which
+ * shows up later as CRC errors on every data transfer, not as a command
+ * failure. */
+#define  SDHCI_CTRL_8BITBUS   (1 << 4)
 #define SDHCI_POWER_CONTROL   0x29
 #define SDHCI_CLOCK_CONTROL   0x2C
 #define SDHCI_TIMEOUT_CONTROL 0x2E
@@ -83,7 +106,10 @@ extern uint64_t ml_get_timebase(void);
 #define  SDHCI_RESET_CMD      0x02
 #define  SDHCI_RESET_DATA     0x04
 #define SDHCI_INT_STATUS      0x30
+#define SDHCI_ERROR_STATUS    0x32
 #define SDHCI_INT_ENABLE      0x34
+#define SDHCI_CAPABILITIES    0x40
+#define SDHCI_CAPABILITIES_1  0x44
 #define SDHCI_SIGNAL_ENABLE   0x38
 #define SDHCI_HOST_CONTROL2   0x3E
 #define SDHCI_HOST_VERSION    0xFE
@@ -205,6 +231,39 @@ static inline void __unused sdhc_core_wr32(uint32_t off, uint32_t val)
 	*(volatile uint32_t *)(op2_emmc.core_regs + off) = val;
 }
 
+/*
+ * Bounded busy-wait on the arch counter.
+ *
+ * delay() must never be used in this driver. On arm64 it lands in
+ * _clock_delay_until_deadline_with_leeway(), which only spins when
+ * ml_delay_should_spin() is TRUE -- and that returns FALSE for as long as
+ * cdp->cpu_idle_latency is 0, i.e. all through bsd_init. It then takes the
+ * blocking branch:
+ *
+ *     assert_wait_deadline((event_t)clock_delay_until, THREAD_UNINT, deadline);
+ *     thread_block(THREAD_CONTINUE_NULL);
+ *
+ * Waking from that needs the periodic timer tick. At this point in boot the
+ * vtimer has fired exactly once ("timer tick: 1" is the last line in every
+ * capture) and has not been re-armed, so the thread sleeps forever and the
+ * probe hangs immediately after the first CMD13 timeout -- with no output,
+ * because every print sits past the hang point.
+ *
+ * ml_get_timebase() is a bare CNTVCT_EL0 read: no locks, no scheduler, no
+ * interrupt dependency. The rest of this file already uses that idiom, so
+ * this keeps the driver uniform and unblockable.
+ */
+#define EMMC_TB_PER_US   (192ULL / 10ULL)        /* 19.2 MHz arch timer */
+
+static void emmc_delay_us(uint32_t usec)
+{
+	uint64_t start = ml_get_timebase();
+	uint64_t ticks = (uint64_t)usec * EMMC_TB_PER_US;
+
+	while ((ml_get_timebase() - start) < ticks)
+		__asm__ volatile("isb" ::: "memory");
+}
+
 static void sdhc_set_clock(uint32_t freq_hz)
 {
 	uint16_t clk = sdhc_rd16(SDHCI_CLOCK_CONTROL);
@@ -226,7 +285,7 @@ static void sdhc_set_clock(uint32_t freq_hz)
 	}
 
 	sdhc_wr16(SDHCI_CLOCK_CONTROL, clk_val | 0x0001 | 0x0004);
-	delay(10000);
+	emmc_delay_us(10000);
 }
 
 static int sdhc_send_cmd(uint16_t opcode, uint32_t arg, uint16_t flags, uint32_t *resp0)
@@ -236,7 +295,7 @@ static int sdhc_send_cmd(uint16_t opcode, uint32_t arg, uint16_t flags, uint32_t
 	while (sdhc_rd32(SDHCI_PRESENT_STATE) & SDHCI_CMD_INHIBIT) {
 		if (ml_get_timebase() - start >= ticks) {
 			sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD);
-			delay(1000);
+			emmc_delay_us(1000);
 			return -1;
 		}
 		__asm__ volatile("isb");
@@ -247,7 +306,7 @@ static int sdhc_send_cmd(uint16_t opcode, uint32_t arg, uint16_t flags, uint32_t
 		while (sdhc_rd32(SDHCI_PRESENT_STATE) & SDHCI_DATA_INHIBIT) {
 			if (ml_get_timebase() - start >= ticks) {
 				sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_DATA);
-				delay(1000);
+				emmc_delay_us(1000);
 				/* OP2: card-side recovery (loop-10: -2 is a wedged
 				 * card, not media; controller reset alone never
 				 * clears it). */
@@ -275,6 +334,9 @@ static int sdhc_send_cmd(uint16_t opcode, uint32_t arg, uint16_t flags, uint32_t
 	}
 
 	if (is & SDHCI_INT_ERROR) {
+		printf("OP2 eMMC:   cmd%u ERROR is=0x%08x es=0x%04x ps=0x%08x\n",
+		    opcode, is, sdhc_rd16(SDHCI_ERROR_STATUS),
+		    sdhc_rd32(SDHCI_PRESENT_STATE));
 		sdhc_wr32(SDHCI_INT_STATUS, is);
 		sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD);
 		uint64_t t = ml_get_timebase();
@@ -285,6 +347,14 @@ static int sdhc_send_cmd(uint16_t opcode, uint32_t arg, uint16_t flags, uint32_t
 		return -3;
 	}
 	if (!(is & SDHCI_INT_RESPONSE)) {
+		/* is == 0 means INT_STATUS never moved at all, which is a
+		 * different fault from a real response timeout: the command
+		 * was never executed, or status latching is disabled. */
+		printf("OP2 eMMC:   cmd%u TIMEOUT is=0x%08x es=0x%04x ps=0x%08x "
+		    "ien=0x%08x clk=0x%04x hc=0x%02x\n",
+		    opcode, is, sdhc_rd16(SDHCI_ERROR_STATUS),
+		    sdhc_rd32(SDHCI_PRESENT_STATE), sdhc_rd32(SDHCI_INT_ENABLE),
+		    sdhc_rd16(SDHCI_CLOCK_CONTROL), sdhc_rd8(SDHCI_HOST_CONTROL));
 		sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD);
 		uint64_t t = ml_get_timebase();
 		while ((sdhc_rd8(SDHCI_SOFTWARE_RESET) & SDHCI_RESET_CMD) &&
@@ -302,41 +372,146 @@ static int sdhc_send_cmd(uint16_t opcode, uint32_t arg, uint16_t flags, uint32_t
 	return 0;
 }
 
-static int sdhc_init_card(void)
+/*
+ * Ask the card for its state (CMD13) and report whether it is in TRAN.
+ *
+ * CMD13 needs no data phase, so this is the cheapest possible liveness probe
+ * for the whole command path: host -> card -> host.
+ */
+static int sdhc_card_in_tran(void)
 {
 	uint32_t status = 0;
-
-	/* Verify if card is already in TRAN state (RCA = 1).
-	 * NOTE (loop-14): XNU must NOT blindly re-init here: CMD0(0xF0F0F0F0)
-	 * from the shim-established TRAN state wedges the card (CMD2 fails,
-	 * no root, panic). Inherit shim state; mid-run wedges are handled by
-	 * the CMD12 card-side recovery in sdhc_send_cmd instead. */
 	int ret = sdhc_send_cmd(13, 0x00010000,
 	    SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK | SDHCI_CMD_RESP_SHORT,
 	    &status);
-	if (ret == 0 && (((status >> 9) & 0xF) == 4)) {
+
+	printf("OP2 eMMC:   CMD13 ret=%d status=0x%08x state=%u\n",
+	    ret, status, (status >> 9) & 0xF);
+	return (ret == 0 && (((status >> 9) & 0xF) == 4)) ? 0 : -1;
+}
+
+static int sdhc_init_card(void)
+{
+	uint32_t status = 0;
+	int ret;
+
+	/*
+	 * SDCC latches INT_STATUS only for bits enabled in INT_ENABLE. LK hands
+	 * over with that register cleared, so the very first command we issue
+	 * returns "no response" with INT_STATUS reading 0x00000000 -- not a
+	 * response timeout, just nothing recorded. Enable everything for
+	 * latching but leave SIGNAL_ENABLE at 0: this driver polls, and an
+	 * unexpected IRQ here would reach the generic sleh_irq path with no
+	 * handler installed.
+	 */
+	sdhc_wr32(SDHCI_INT_ENABLE, 0xFFFFFFFF);
+	sdhc_wr32(SDHCI_SIGNAL_ENABLE, 0);
+	sdhc_wr32(SDHCI_INT_STATUS, 0xFFFFFFFF);
+
+	/*
+	 * Verify if card is already in TRAN state (RCA = 1).
+	 * NOTE (loop-14): XNU must NOT blindly re-init here: CMD0(0xF0F0F0F0)
+	 * from the shim-established TRAN state wedges the card (CMD2 fails,
+	 * no root, panic). Inherit shim state; mid-run wedges are handled by
+	 * the CMD12 card-side recovery in sdhc_send_cmd instead.
+	 */
+	if (sdhc_card_in_tran() == 0) {
 		return 0;
 	}
 
+	/*
+	 * The "LK just read boot.img through this controller, so it is ready"
+	 * assumption in the file header does not hold. Evidence (m2-b13.log):
+	 *
+	 *   PRESENT_STATE=0x01f80000 CLOCK_CONTROL=0x0007 ... VERSION=0x2e02
+	 *   cmd13 TIMEOUT is=0x00000000 es=0x0000 ps=0x01f80001 ien=0xffffffff
+	 *
+	 * The clock reports stable, the divider is correct, and INT_ENABLE
+	 * accepted an all-ones write -- yet writing COMMAND latches
+	 * CMD_INHIBIT and yields no completion and no error, even for CMD0
+	 * with RESP_NONE, which cannot time out waiting for a card response.
+	 *
+	 * A command that never shifts out looks exactly like that, and
+	 * register readback survives clock gating, so the block can read as
+	 * fully configured while no card clock is running at all. Take the
+	 * host over one step at a time and re-probe after each, so a single
+	 * boot shows which step actually mattered.
+	 */
+
+	/* Step 1: standard SDHCI mode. Outside HC mode the standard register
+	 * block's command engine is not what drives the bus. */
+	{
+		uint32_t v = sdhc_core_rd32(CORE_HC_MODE);
+		if (!(v & HC_MODE_EN)) {
+			sdhc_core_wr32(CORE_HC_MODE, v | HC_MODE_EN | FF_CLK_SW_RST_DIS);
+			printf("OP2 eMMC: [1] HC_MODE 0x%08x -> 0x%08x\n",
+			    v, sdhc_core_rd32(CORE_HC_MODE));
+			if (sdhc_card_in_tran() == 0) {
+				return 0;
+			}
+		} else {
+			printf("OP2 eMMC: [1] HC_MODE already 0x%08x\n", v);
+		}
+	}
+
+	/* Step 2: vendor bus power. The core acknowledges BUS_ON/IO_HIGH in
+	 * PWRCTL_STATUS, then the bits are cleared by writing them back. */
+	{
+		uint64_t t;
+		uint32_t st;
+		uint32_t v = sdhc_core_rd32(CORE_PWRCTL_CTL);
+
+		sdhc_core_wr32(CORE_PWRCTL_CTL, v | CORE_PWRCTL_BUS_ON | CORE_PWRCTL_IO_HIGH);
+		t = ml_get_timebase();
+		while (!((st = sdhc_core_rd32(CORE_PWRCTL_STATUS)) & CORE_PWRCTL_BUS_SUCCESS) &&
+		       (ml_get_timebase() - t) < 100000ULL * EMMC_TB_PER_US) {
+			__asm__ volatile("isb" ::: "memory");
+		}
+		sdhc_core_wr32(CORE_PWRCTL_CLEAR, st);
+		printf("OP2 eMMC: [2] PWRCTL ctl 0x%08x st 0x%08x\n", v, st);
+		if (sdhc_card_in_tran() == 0) {
+			return 0;
+		}
+	}
+
+	/* Step 3: SDHCI bus power -- 3.3 V, bus power on. */
+	{
+		uint8_t pc = sdhc_rd8(SDHCI_POWER_CONTROL);
+		sdhc_wr8(SDHCI_POWER_CONTROL, 0x0F);
+		emmc_delay_us(2000);
+		printf("OP2 eMMC: [3] POWER_CONTROL 0x%02x -> 0x%02x\n",
+		    pc, sdhc_rd8(SDHCI_POWER_CONTROL));
+		if (sdhc_card_in_tran() == 0) {
+			return 0;
+		}
+	}
+
+	printf("OP2 eMMC:   host takeover failed, falling back to full init\n");
+
 	sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
-	delay(1000);
+	emmc_delay_us(1000);
 	/* Data timeout: reset default 0x0 = 2^13 SDCLKs (328us @25MHz) is
 	 * shorter than eMMC latency spikes (GC/refresh), causing spurious
 	 * DATA TIMEOUT errors. Max 0xE = 2^27 clocks (~5.4s @25MHz). */
 	sdhc_wr8(SDHCI_TIMEOUT_CONTROL, 0x0E);
 	sdhc_wr16(SDHCI_HOST_CONTROL2, 0);
 	sdhc_wr8(SDHCI_HOST_CONTROL, 0);
+	printf("OP2 eMMC:   reset done, PRESENT_STATE=0x%08x\n", sdhc_rd32(SDHCI_PRESENT_STATE));
 	sdhc_set_clock(400000);
+	printf("OP2 eMMC:   clock 400k, CLOCK_CONTROL=0x%04x\n", sdhc_rd16(SDHCI_CLOCK_CONTROL));
 
 	/* CMD0: Pre-Idle and Idle reset */
-	sdhc_send_cmd(0, 0xF0F0F0F0, SDHCI_CMD_RESP_NONE, 0);
-	delay(5000);
-	sdhc_send_cmd(0, 0x00000000, SDHCI_CMD_RESP_NONE, 0);
-	delay(10000);
+	ret = sdhc_send_cmd(0, 0xF0F0F0F0, SDHCI_CMD_RESP_NONE, 0);
+	printf("OP2 eMMC:   CMD0(go idle) ret=%d\n", ret);
+	emmc_delay_us(5000);
+	ret = sdhc_send_cmd(0, 0x00000000, SDHCI_CMD_RESP_NONE, 0);
+	printf("OP2 eMMC:   CMD0(0) ret=%d\n", ret);
+	emmc_delay_us(10000);
 
 	/* CMD1: SEND_OP_COND */
 	uint32_t ocr = 0;
 	ret = sdhc_send_cmd(1, 0x00000000, SDHCI_CMD_RESP_SHORT, &ocr);
+	printf("OP2 eMMC:   CMD1(probe) ret=%d ocr=0x%08x\n", ret, ocr);
 	if (ret != 0) return -1;
 
 	int ocr_ready = 0;
@@ -344,42 +519,67 @@ static int sdhc_init_card(void)
 		ret = sdhc_send_cmd(1, 0x40FF8080, SDHCI_CMD_RESP_SHORT, &ocr);
 		if (ret == 0 && (ocr & 0x80000000)) {
 			ocr_ready = 1;
+			printf("OP2 eMMC:   CMD1 ready after %d try(s), ocr=0x%08x\n", i + 1, ocr);
 			break;
 		}
-		delay(10000);
+		emmc_delay_us(10000);
 	}
-	if (!ocr_ready) return -2;
+	if (!ocr_ready) {
+		printf("OP2 eMMC:   CMD1 never reported ready, last ret=%d ocr=0x%08x\n", ret, ocr);
+		return -2;
+	}
 
 	/* CMD2: ALL_SEND_CID */
 	ret = sdhc_send_cmd(2, 0, SDHCI_CMD_RESP_LONG | SDHCI_CMD_CRC_CHECK, 0);
+	printf("OP2 eMMC:   CMD2 ret=%d\n", ret);
 	if (ret != 0) return -3;
 
 	/* CMD3: SET_RELATIVE_ADDR */
 	ret = sdhc_send_cmd(3, 0x00010000,
 	    SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK | SDHCI_CMD_RESP_SHORT,
 	    &status);
+	printf("OP2 eMMC:   CMD3 ret=%d status=0x%08x\n", ret, status);
 	if (ret != 0) return -4;
 
 	/* CMD7: SELECT_CARD */
 	ret = sdhc_send_cmd(7, 0x00010000,
 	    SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK | SDHCI_CMD_RESP_SHORT_BUSY,
 	    &status);
+	printf("OP2 eMMC:   CMD7 ret=%d status=0x%08x\n", ret, status);
 	if (ret != 0) return -5;
 
 	/* CMD6: SWITCH to 8-bit bus */
-	sdhc_send_cmd(6, 0x03B70200,
+	ret = sdhc_send_cmd(6, 0x03B70200,
 	    SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK | SDHCI_CMD_RESP_SHORT_BUSY,
 	    &status);
-	sdhc_wr8(SDHCI_HOST_CONTROL, SDHCI_CTRL_8BITBUS);
-	delay(1000);
+	printf("OP2 eMMC:   CMD6(8-bit) ret=%d status=0x%08x\n", ret, status);
+	/*
+	 * Bus width. The card is now in 8-bit mode (EXT_CSD[183] = 2), so the
+	 * controller must match it.
+	 *
+	 * HOST_CONTROL bit 4 is the spec's Extended Data Transfer Width
+	 * (SDHCI 3.0), but this controller reports VERSION 0x2e02 -- SDHCI
+	 * 2.00, where bit 4 is reserved and the vendor put 8-bit on bit 5.
+	 * LK hands over 0x30 (both bits) after reading boot.img through this
+	 * exact controller in 8-bit mode, so reproduce that value instead of
+	 * betting on one bit. Writing bit 4 alone leaves the controller on a
+	 * narrower bus than the card: the command phase stays perfect (CMD17
+	 * R1 = 0x900, TRAN + READY) while every data phase dies with a Data
+	 * CRC Error (is=0x00208000 es=0x0020).
+	 */
+	sdhc_wr8(SDHCI_HOST_CONTROL, SDHCI_CTRL_8BITBUS | 0x20);
+	printf("OP2 eMMC:   HOST_CONTROL=0x%02x CLOCK_CONTROL=0x%04x\n",
+	    sdhc_rd8(SDHCI_HOST_CONTROL), sdhc_rd16(SDHCI_CLOCK_CONTROL));
+	emmc_delay_us(1000);
 
 	/* Switch to 25 MHz */
 	sdhc_set_clock(25000000);
 
 	/* CMD16: SET_BLOCKLEN to 512 */
-	sdhc_send_cmd(16, 512,
+	ret = sdhc_send_cmd(16, 512,
 	    SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK | SDHCI_CMD_RESP_SHORT,
 	    &status);
+	printf("OP2 eMMC:   CMD16 ret=%d status=0x%08x\n", ret, status);
 
 	return 0;
 }
@@ -412,7 +612,7 @@ op2_emmc_card_abort(void)
 	sdhc_send_cmd(12, 0,
 	    SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK |
 	    SDHCI_CMD_RESP_SHORT_BUSY, &st);
-	delay(2000);
+	emmc_delay_us(2000);
 	sdhc_send_cmd(13, 0x00010000,
 	    SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK |
 	    SDHCI_CMD_RESP_SHORT, &st);
@@ -426,11 +626,15 @@ static int sdhc_read_single_block(uint32_t lba, uint8_t *buf)
 	uint64_t ticks = 500000ULL * 192ULL / 10ULL;
 
 	if (op2_emmc_dat0_wait() != 0) {
+		printf("OP2 eMMC:   read lba %u: DAT0 never released (ps=0x%08x)\n",
+		    lba, sdhc_rd32(SDHCI_PRESENT_STATE));
 		op2_emmc_card_abort();
 		return -1;
 	}
 	while (sdhc_rd32(SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
 		if (ml_get_timebase() - start >= ticks) {
+			printf("OP2 eMMC:   read lba %u: inhibit stuck (ps=0x%08x)\n",
+			    lba, sdhc_rd32(SDHCI_PRESENT_STATE));
 			sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
 			op2_emmc_card_abort();
 			return -1;
@@ -457,11 +661,15 @@ static int sdhc_read_single_block(uint32_t lba, uint8_t *buf)
 		__asm__ volatile("isb");
 	}
 	if ((is & SDHCI_INT_ERROR) || !(is & SDHCI_INT_RESPONSE)) {
+		printf("OP2 eMMC:   read lba %u: CMD17 no response is=0x%08x es=0x%04x ps=0x%08x\n",
+		    lba, is, sdhc_rd16(SDHCI_ERROR_STATUS), sdhc_rd32(SDHCI_PRESENT_STATE));
 		sdhc_wr32(SDHCI_INT_STATUS, is);
 		sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
 		op2_emmc_card_abort();
 		return -2;
 	}
+	printf("OP2 eMMC:   read lba %u: CMD17 ok r1=0x%08x is=0x%08x\n",
+	    lba, sdhc_rd32(SDHCI_RESPONSE), is);
 	sdhc_wr32(SDHCI_INT_STATUS, SDHCI_INT_RESPONSE);
 
 	start = ml_get_timebase();
@@ -478,6 +686,8 @@ static int sdhc_read_single_block(uint32_t lba, uint8_t *buf)
 		__asm__ volatile("isb");
 	}
 	if (!data_ready || (is & SDHCI_INT_ERROR)) {
+		printf("OP2 eMMC:   read lba %u: no data is=0x%08x es=0x%04x ps=0x%08x\n",
+		    lba, is, sdhc_rd16(SDHCI_ERROR_STATUS), sdhc_rd32(SDHCI_PRESENT_STATE));
 		sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
 		op2_emmc_card_abort();
 		return -3;
@@ -498,6 +708,8 @@ static int sdhc_read_single_block(uint32_t lba, uint8_t *buf)
 		__asm__ volatile("isb");
 	}
 	if (is & SDHCI_INT_ERROR) {
+		printf("OP2 eMMC:   read lba %u: data end error is=0x%08x es=0x%04x ps=0x%08x\n",
+		    lba, is, sdhc_rd16(SDHCI_ERROR_STATUS), sdhc_rd32(SDHCI_PRESENT_STATE));
 		sdhc_wr32(SDHCI_INT_STATUS, is);
 		sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
 		op2_emmc_card_abort();
@@ -768,11 +980,25 @@ sdhc_read_dma(uint32_t lba, uint8_t *buf, uint32_t nblk)
 static void
 op2_emmc_dma_selftest(void)
 {
-	int en = 1;
+	int en = 0;   /* opt-in: pass op2_emmc_dma=1 */
 	PE_parse_boot_argn("op2_emmc_dma", &en, sizeof(en));
 	op2_emmc_dma_ok = 0;
 	if (!en) {
-		printf("OP2 eMMC: DMA reads off (boot-arg)\n");
+		/*
+		 * DMA is opt-in, not default.
+		 *
+		 * op2_dma_setup() asks IOMallocContiguous() for 132 KB
+		 * (4 KB descriptors + 256 x 512 B bounce buffer) and this
+		 * selftest runs during vfs_mountroot, before there is a pager
+		 * or a healthy free-page list. That allocation blocks there:
+		 * the mount reaches "multi-block reads enabled", then goes
+		 * completely silent with no print from this function at all --
+		 * not even the "no contiguous memory" path, because it never
+		 * returns. PIO multi-block reads are verified working by the
+		 * self-test immediately above, so stay on PIO and revisit DMA
+		 * once the VM can serve a contiguous allocation this early.
+		 */
+		printf("OP2 eMMC: DMA reads off (PIO; pass op2_emmc_dma=1 to try ADMA2)\n");
 		return;
 	}
 	if (!op2_dma_setup())
@@ -923,6 +1149,15 @@ static int op2_emmc_find_partition(const char *want)
 	if (num_parts > 64) num_parts = 64;
 
 	uint64_t cur_sec = 0xFFFFFFFFFFFFFFFFULL;
+	/*
+	 * Remember the names we walked past. "no partition named X" on its own
+	 * says nothing about whether the GPT was even read correctly; printing
+	 * the table turns the same failure into a complete answer, which matters
+	 * on a device we cannot inspect any other way.
+	 */
+	char seen[64][37];
+	uint32_t nseen = 0;
+
 	for (uint32_t i = 0; i < num_parts; i++) {
 		uint64_t lba = part_lba + (i * part_sz / 512);
 		uint32_t off = (i * part_sz) % 512;
@@ -949,6 +1184,10 @@ static int op2_emmc_find_partition(const char *want)
 		}
 		name[c] = '\0';
 
+		if (nseen < sizeof(seen) / sizeof(seen[0])) {
+			strlcpy(seen[nseen++], name, sizeof(seen[0]));
+		}
+
 		if (strcmp(name, want) == 0) {
 			uint64_t first = entry->starting_lba;
 			uint64_t last = entry->ending_lba;
@@ -961,7 +1200,10 @@ static int op2_emmc_find_partition(const char *want)
 		}
 	}
 
-	printf("OP2 eMMC: no GPT partition named \"%s\"\n", want);
+	printf("OP2 eMMC: no GPT partition named \"%s\"; %u partition(s) present:\n", want, nseen);
+	for (uint32_t i = 0; i < nseen; i++) {
+		printf("OP2 eMMC:   [%u] \"%s\"\n", i, seen[i]);
+	}
 	return ENOENT;
 }
 
@@ -1412,21 +1654,55 @@ static int op2_emmc_init(void)
 	char want[64] = "userdata";
 	PE_parse_boot_argn("emmcroot", want, sizeof(want));
 
-	int rw = 1;
+	int rw = 0;
 	PE_parse_boot_argn("emmcrw", &rw, sizeof(rw));
 	if (rw != 0) {
 		op2_emmc_writable = 1;
 		printf("OP2 eMMC: write support ENABLED for partition \"%s\"\n", want);
+	} else {
+		/*
+		 * Read-only unless asked otherwise. The comment at the top of the
+		 * file always promised this, but `int rw = 1` defaulted it on:
+		 * every bring-up boot could have written to whatever partition
+		 * `emmcroot` named. Boot with emmcrw=1 when writes are intended.
+		 */
+		printf("OP2 eMMC: read-only mode (pass emmcrw=1 to allow writes)\n");
 	}
 
+	printf("OP2 eMMC: mapping SDHCI regs at 0x%lx\n", (unsigned long)SDHC_REG_BASE);
 	op2_emmc.regs = ml_io_map(SDHC_REG_BASE, 0x200);
+	printf("OP2 eMMC:   -> 0x%lx\n", (unsigned long)op2_emmc.regs);
+	printf("OP2 eMMC: mapping core regs at 0x%lx\n", (unsigned long)SDHC_CORE_BASE);
 	op2_emmc.core_regs = ml_io_map(SDHC_CORE_BASE, 0x800);
+	printf("OP2 eMMC:   -> 0x%lx\n", (unsigned long)op2_emmc.core_regs);
 	op2_emmc.secsize = EMMC_SECTOR_SIZE;
 
 	if (!op2_emmc.regs || !op2_emmc.core_regs) {
 		printf("OP2 eMMC: failed to map MMIO registers\n");
 		return ENXIO;
 	}
+
+	printf("OP2 eMMC: PRESENT_STATE=0x%08x CLOCK_CONTROL=0x%04x HOST_CONTROL=0x%02x VERSION=0x%04x\n",
+	       sdhc_rd32(SDHCI_PRESENT_STATE), sdhc_rd16(SDHCI_CLOCK_CONTROL),
+	       sdhc_rd8(SDHCI_HOST_CONTROL), sdhc_rd16(SDHCI_HOST_VERSION));
+	printf("OP2 eMMC: POWER_CONTROL=0x%02x TIMEOUT_CONTROL=0x%02x\n",
+	       sdhc_rd8(SDHCI_POWER_CONTROL), sdhc_rd8(SDHCI_TIMEOUT_CONTROL));
+	printf("OP2 eMMC: core HC_MODE=0x%08x VENDOR_SPEC=0x%08x VER=0x%08x PWRCTL ctl=0x%08x st=0x%08x\n",
+	       sdhc_core_rd32(CORE_HC_MODE), sdhc_core_rd32(CORE_VENDOR_SPEC),
+	       sdhc_core_rd32(CORE_MCI_VERSION),
+	       sdhc_core_rd32(CORE_PWRCTL_CTL), sdhc_core_rd32(CORE_PWRCTL_STATUS));
+	/*
+	 * Capabilities decides what the data path is allowed to do: bit 18 is
+	 * 8-bit width support, bits 22-21 the max block length, bits 15-8 the
+	 * base clock, bits 5-0 the timeout clock. VERSION above reads 0x2e02,
+	 * i.e. SDHCI 2.00, where Host Control 1 bit 4 (8-bit) is reserved --
+	 * so whether 8-bit works here has to be read, not assumed.
+	 */
+	printf("OP2 eMMC: CAPABILITIES=0x%08x CAP1=0x%08x (8bit=%u maxblk=%u base=%uMHz)\n",
+	       sdhc_rd32(SDHCI_CAPABILITIES), sdhc_rd32(SDHCI_CAPABILITIES_1),
+	       (sdhc_rd32(SDHCI_CAPABILITIES) >> 18) & 1,
+	       (sdhc_rd32(SDHCI_CAPABILITIES) >> 16) & 3,
+	       (sdhc_rd32(SDHCI_CAPABILITIES) >> 8) & 0xFF);
 
 	if (!op2_emmc_grp) {
 		op2_emmc_grp = lck_grp_alloc_init("op2_emmc", LCK_GRP_ATTR_NULL);
@@ -1436,9 +1712,13 @@ static int op2_emmc_init(void)
 	}
 
 	if (op2_emmc_lock) lck_mtx_lock(op2_emmc_lock);
+	printf("OP2 eMMC: probing card state (CMD13)\n");
 	int error = sdhc_init_card();
+	printf("OP2 eMMC: sdhc_init_card -> %d\n", error);
 	if (error == 0) {
+		printf("OP2 eMMC: scanning GPT for \"%s\"\n", want);
 		error = op2_emmc_find_partition(want);
+		printf("OP2 eMMC: find_partition -> %d\n", error);
 	}
 	if (op2_emmc_lock) lck_mtx_unlock(op2_emmc_lock);
 	if (error) {
@@ -1489,4 +1769,4 @@ int op2_emmc_rootdev(dev_t *dev)
 	return error;
 }
 
-#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+#endif /* ARM64_BOARD_CONFIG_MSM8994 || ARM64_BOARD_CONFIG_MSM8916 */

@@ -332,6 +332,20 @@ static uint64_t op2_start_cycles = 0;
 static uint32_t op2_deadline_sec = 0;
 static boolean_t op2_deadline_parsed = FALSE;
 
+/*
+ * Last moment the kernel did something observable, in CNTVCT ticks.
+ *
+ * op2_deadline used to be a hard budget measured from the first decrementer
+ * write, so it killed a healthy boot at the buzzer exactly like a wedged one:
+ * the 45 s run died inside bsd_init with the log still advancing and was
+ * indistinguishable from a hang. Measuring silence instead keeps the same
+ * hang detection without putting an upper bound on a boot that keeps working.
+ * Every console character refreshes this (op2_ramoops_td0 in pe_serial.c), so
+ * the deadline now means "no output for N seconds", which is what we actually
+ * want to detect.
+ */
+volatile uint64_t op2_progress_cycles = 0;
+
 void
 op2_vtimer_set_decrementer(uint32_t dec_value)
 {
@@ -342,7 +356,7 @@ op2_vtimer_set_decrementer(uint32_t dec_value)
 		PE_parse_boot_argn("op2_deadline", &op2_deadline_sec, sizeof(op2_deadline_sec));
 		if (op2_deadline_sec > 0) {
 			__asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(op2_start_cycles));
-			kprintf("OP2: software timer deadline armed for %u seconds (start_cycle=0x%llx)\n",
+			kprintf("OP2: hang timeout armed: reset after %u s of silence (start_cycle=0x%llx)\n",
 			    op2_deadline_sec, op2_start_cycles);
 		}
 	}
@@ -351,10 +365,14 @@ op2_vtimer_set_decrementer(uint32_t dec_value)
 	/* TPIDR 0 on a not-yet-attached AP: cpu_number() would deref NULL
 	 * (B19 lesson). Only cpu0 ever has a zero cpu number anyway. */
 	if (op2_deadline_sec > 0 && tpidr != 0 && cpu_number() == 0) {
-		uint64_t now, freq;
+		uint64_t now, freq, base;
 		__asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(now));
 		__asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(freq));
-		if (now > op2_start_cycles && (now - op2_start_cycles) > (freq * (uint64_t)op2_deadline_sec)) {
+		base = op2_progress_cycles;
+		if (base == 0) {
+			base = op2_start_cycles;
+		}
+		if (now > base && (now - base) > (freq * (uint64_t)op2_deadline_sec)) {
 #if defined(ARM64_BOARD_CONFIG_MSM8994)
 			extern void op2_dump_exit_ring(void);
 			extern void op2_dump_spawn_ring(void);
@@ -367,7 +385,7 @@ op2_vtimer_set_decrementer(uint32_t dec_value)
 #endif
 			extern void op2_cpu_dump_status(void);
 			op2_cpu_dump_status();
-			panic("OP2: software timer deadline exceeded (%u s); resetting\n", op2_deadline_sec);
+			panic("OP2: no console output for %u s; resetting\n", op2_deadline_sec);
 		}
 	}
 }

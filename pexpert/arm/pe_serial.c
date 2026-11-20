@@ -832,6 +832,16 @@ struct op2_ramoops_buffer {
 };
 static volatile struct op2_ramoops_buffer *g_ramoops_buf = NULL;
 
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+/*
+ * vivo Y21L. Must stay in sync with shim/vivo.h:
+ *   VIVO_RAMOOPS_BASE = 0xBFF00000, VIVO_RAMOOPS_SIZE = 0x40000
+ * and the ring capacity below must match VIVO_RAMOOPS_DATA_SIZE (260000).
+ */
+#define VIVO_RAMOOPS_PA        0xBFF00000UL
+#define VIVO_RAMOOPS_MAP_SIZE  0x00040000UL
+#endif
+
 #if defined(ARM64_BOARD_CONFIG_MSM8994)
 /* AP scratch pointer (B17): the console ring never touches bytes past
  * header + OP2_RAMOOPS_CAPACITY. The AP mirrors its progress crumbs
@@ -881,6 +891,20 @@ static void op2_ramoops_td0(int c)
 	if (op2_usb_putc_hook) {
 		op2_usb_putc_hook(c);
 	}
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * Heartbeat for the hang detector (op2_deadline, see
+	 * pe_identify_machine.c). Any character from any CPU counts as progress,
+	 * including the ones kprintf emits from an IRQ handler, so the timeout
+	 * only ever measures silence.
+	 */
+	{
+		extern volatile uint64_t op2_progress_cycles;
+		uint64_t t;
+		__asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(t));
+		op2_progress_cycles = t;
+	}
+#endif
 	if (!g_ramoops_buf) return;
 	uint32_t start = g_ramoops_buf->start;
 	uint32_t sz = g_ramoops_buf->size;
@@ -1082,6 +1106,25 @@ serial_init(void)
 	}
 
 	if (!gPESF) {
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+		/*
+		 * vivo Y21L: the board serial console IS the ramoops buffer.
+		 *
+		 * There is no reachable UART on this device and the panel surface
+		 * is outside the physmap, so the only sink that both XNU and the
+		 * shim can reach is the persistent log at VIVO_RAMOOPS_BASE. The
+		 * shim writes its own trace there and replays the buffer on the
+		 * next boot, so kernel output lands in the same log, in order.
+		 *
+		 * ml_io_map gives us a device mapping, so the bytes are visible to
+		 * the shim without any cache maintenance.
+		 */
+		g_ramoops_buf = (volatile struct op2_ramoops_buffer *)
+		    ml_io_map(VIVO_RAMOOPS_PA, VIVO_RAMOOPS_MAP_SIZE);
+		if (g_ramoops_buf) {
+			gPESF = &op2_ramoops_serial_functions;
+		}
+#else
 		if (DTFindEntry("name", "op2-fbcon", &entryP) == kSuccess) {
 			DTGetProperty(entryP, "reg", (void **)&reg_prop, &prop_size);
 			g_ramoops_buf = (volatile struct op2_ramoops_buffer *)ml_io_map(*reg_prop, *(reg_prop + 1));
@@ -1089,6 +1132,7 @@ serial_init(void)
 				gPESF = &op2_ramoops_serial_functions;
 			}
 		}
+#endif
 	}
 
 	if (!gPESF) {

@@ -509,9 +509,12 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		}
 	}
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 //
-//	OnePlus 2 (MSM8994): root on a GPT partition of the internal eMMC 5.0 (bsd/dev/op2_emmc.c)
+//	OnePlus 2 (MSM8994) / vivo Y21L (MSM8916): root on a GPT partition of the
+//	internal eMMC (bsd/dev/op2_emmc.c). The boot arg is emmcroot0 either way;
+//	which partition it resolves to comes from the `emmcroot` boot argument
+//	(default "userdata").
 //
 	if (strcmp(rdBootVar, "emmcroot0") == 0) {
 		extern int op2_emmc_rootdev(dev_t *dev);

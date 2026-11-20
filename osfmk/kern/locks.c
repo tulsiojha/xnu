@@ -57,6 +57,7 @@
 #define ATOMIC_PRIVATE 1
 #define LOCK_PRIVATE 1
 
+#include <arm/vivo_bc.h>
 #include <mach_ldebug.h>
 #include <debug.h>
 
@@ -149,6 +150,7 @@ lck_mod_init(
 	if (!PE_parse_boot_argn("lcks", &LcksOpts, sizeof(LcksOpts))) {
 		LcksOpts = 0;
 	}
+	VIVO_BC(2, 0x88b0);	/* past lcks boot-arg */
 
 
 #if (DEVELOPMENT || DEBUG) && defined(__x86_64__)
@@ -158,6 +160,7 @@ lck_mod_init(
 #endif /* (DEVELOPMENT || DEBUG) && defined(__x86_64__) */
 
 	queue_init(&lck_grp_queue);
+	VIVO_BC(2, 0x88b1);	/* past queue_init */
 
 	/*
 	 * Need to bootstrap the LockCompatGroup instead of calling lck_grp_init() here. This avoids
@@ -166,6 +169,7 @@ lck_mod_init(
 
 	bzero(&LockCompatGroup, sizeof(lck_grp_t));
 	(void) strncpy(LockCompatGroup.lck_grp_name, "Compatibility APIs", LCK_GRP_MAX_NAME);
+	VIVO_BC(2, 0x88b2);	/* past bzero+strncpy of LockCompatGroup */
 
 	LockCompatGroup.lck_grp_attr = LCK_ATTR_NONE;
 	if (LcksOpts & enaLkStat) {
@@ -179,11 +183,15 @@ lck_mod_init(
 
 	enqueue_tail(&lck_grp_queue, (queue_entry_t)&LockCompatGroup);
 	lck_grp_cnt = 1;
+	VIVO_BC(2, 0x88b3);	/* past enqueue_tail */
 
 	lck_grp_attr_setdefault(&LockDefaultGroupAttr);
 	lck_attr_setdefault(&LockDefaultLckAttr);
+	VIVO_BC(2, 0x88b4);	/* past attr defaults */
 
+	VIVO_BC(2, 0x88b5);	/* about to run lck_mtx_init_ext */
 	lck_mtx_init_ext(&lck_grp_lock, &lck_grp_lock_ext, &LockCompatGroup, &LockDefaultLckAttr);
+	VIVO_BC(2, 0x88b6);	/* past lck_mtx_init_ext */
 }
 
 /*

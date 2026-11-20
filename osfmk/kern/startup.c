@@ -91,6 +91,7 @@
 #if CONFIG_SCHED_SFI
 #include <kern/sfi.h>
 #endif
+#include <arm/vivo_bc.h>
 #include <kern/startup.h>
 #include <kern/task.h>
 #include <kern/thread.h>
@@ -245,17 +246,22 @@ kernel_bootstrap_thread_log(const char *message)
 void
 kernel_early_bootstrap(void)
 {
+	VIVO_BC(2, 0x88a1);	/* kernel_early_bootstrap: true entry */
 	/* serverperfmode is needed by timer setup */
 	if (PE_parse_boot_argn("serverperfmode", &serverperfmode, sizeof(serverperfmode))) {
 		serverperfmode = 1;
 	}
+	VIVO_BC(2, 0x88a2);	/* past PE_parse_boot_argn(serverperfmode) */
 
+	VIVO_BC(2, 0x8896);	/* kernel_early_bootstrap entry */
 	lck_mod_init();
+	VIVO_BC(2, 0x8897);	/* past lck_mod_init */
 
 	/*
 	 * Initialize the timer callout world
 	 */
 	timer_call_init();
+	VIVO_BC(2, 0x8898);	/* past timer_call_init */
 
 #if CONFIG_SCHED_SFI
 	/*

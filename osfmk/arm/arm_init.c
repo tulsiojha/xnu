@@ -198,6 +198,8 @@ rebase_threaded_starts(uint32_t *threadArrayStart, uint32_t *threadArrayEnd,
 extern uint32_t __thread_starts_sect_start[] __asm("section$start$__TEXT$__thread_starts");
 extern uint32_t __thread_starts_sect_end[]   __asm("section$end$__TEXT$__thread_starts");
 
+#include <arm/vivo_bc.h>
+
 void
 arm_init(
 	boot_args       *args)
@@ -207,6 +209,8 @@ arm_init(
 	uint64_t        xmaxmem;
 	thread_t        thread;
 	processor_t     my_master_proc;
+
+	VIVO_BC(0, 0x8888);	/* entered C with the MMU on */
 
 	// rebase and sign jops
 	if (&__thread_starts_sect_end[0] != &__thread_starts_sect_start[0]) {
@@ -218,12 +222,15 @@ arm_init(
 	}
 
 	/* If kernel integrity is supported, use a constant copy of the boot args. */
+	VIVO_BC(0, 0x8889);	/* past rebase_threaded_starts */
 	const_boot_args = *args;
 	BootArgs = args = &const_boot_args;
 
 	cpu_data_init(&BootCpuData);
+	VIVO_BC(0, 0x888a);	/* past cpu_data_init */
 
 	PE_init_platform(FALSE, args); /* Get platform expert set up */
+	VIVO_BC(0, 0x888b);	/* past PE_init_platform */
 
 #if __arm64__
 
@@ -296,6 +303,7 @@ arm_init(
 #endif
 
 	ml_parse_cpu_topology();
+	VIVO_BC(0, 0x888c);	/* past ml_parse_cpu_topology */
 
 	master_cpu = ml_get_boot_cpu_number();
 	assert(master_cpu >= 0 && master_cpu <= ml_get_max_cpu_number());
@@ -321,6 +329,7 @@ arm_init(
 	    - (uintptr_t)(args->virtBase)));
 
 	thread_bootstrap();
+	VIVO_BC(0, 0x888d);	/* past thread_bootstrap */
 	thread = current_thread();
 	/*
 	 * Preemption is enabled for this thread so that it can lock mutexes without
@@ -345,16 +354,21 @@ arm_init(
 	BootCpuData.cpu_processor->processor_data.thread_timer = &thread->system_timer;
 
 	cpu_bootstrap();
+	VIVO_BC(0, 0x888e);	/* past cpu_bootstrap */
 
 	rtclock_early_init();
+	VIVO_BC(0, 0x888f);	/* past rtclock_early_init */
 
 	kernel_early_bootstrap();
+	VIVO_BC(0, 0x8890);	/* past kernel_early_bootstrap */
 
 	cpu_init();
+	VIVO_BC(0, 0x8891);	/* past cpu_init */
 
 	EntropyData.index_ptr = EntropyData.buffer;
 
 	processor_bootstrap();
+	VIVO_BC(1, 0x8892);	/* past processor_bootstrap */
 	my_master_proc = master_processor;
 
 	(void)PE_parse_boot_argn("diag", &arm_diag, sizeof(arm_diag));
@@ -390,7 +404,9 @@ arm_init(
 	__builtin_arm_wsr("pan", 1);
 #endif  /* __ARM_PAN_AVAILABLE__ */
 
+	VIVO_BC(1, 0x8893);	/* about to run arm_vm_init */
 	arm_vm_init(xmaxmem, args);
+	VIVO_BC(1, 0x8894);	/* past arm_vm_init */
 
 	uint32_t debugmode;
 	if (PE_parse_boot_argn("debug", &debugmode, sizeof(debugmode)) &&
@@ -399,7 +415,9 @@ arm_init(
 	}
 
 	printf_init();
+	VIVO_BC(1, 0x8895);	/* past printf_init */
 	panic_init();
+	VIVO_BC(1, 0x8899);	/* past panic_init */
 #if __arm64__
 	/* Enable asynchronous exceptions */
 	__builtin_arm_wsr("DAIFClr", DAIFSC_ASYNCF);
@@ -409,11 +427,14 @@ arm_init(
 #endif
 
 	PE_consistent_debug_inherit();
+	VIVO_BC(1, 0x889a);	/* past PE_consistent_debug_inherit */
 
 	/* setup debugging output if one has been chosen */
 	PE_init_kprintf(FALSE);
+	VIVO_BC(1, 0x889b);	/* past PE_init_kprintf */
 
 	kprintf("kprintf initialized\n");
+	VIVO_BC(1, 0x889c);	/* past the first kprintf */
 
 	extern unsigned long gPhysBase, gPhysSize;
 	extern vm_size_t mem_size;
@@ -428,6 +449,7 @@ arm_init(
 	kprintf("[MEM_DEBUG] mem_size=0x%lx, sane_size=0x%llx, max_mem=0x%llx\n", (unsigned long)mem_size, sane_size, max_mem);
 	kprintf("[MEM_DEBUG] avail_start=0x%lx, avail_end=0x%llx, real_avail_end=0x%llx, first_avail=0x%lx\n",
 	        (unsigned long)avail_start, (uint64_t)avail_end, (uint64_t)real_avail_end, (unsigned long)first_avail);
+	VIVO_BC(1, 0x889d);	/* past the [MEM_DEBUG] kprintfs */
 
 	serialmode = 0;                                                      /* Assume normal keyboard and console */
 	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) { /* Do we want a serial
@@ -448,23 +470,29 @@ arm_init(
 	if (kern_feature_override(KF_SERIAL_OVRD)) {
 		serialmode = 0;
 	}
+	VIVO_BC(1, 0x889e);	/* past the serial-mode boot-arg handling */
 
 	if (serialmode & SERIALMODE_OUTPUT) {                 /* Start serial if requested */
 		(void)switch_to_serial_console(); /* Switch into serial mode */
 		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
 	}
+	VIVO_BC(1, 0x889f);	/* past switch_to_serial_console */
 	PE_create_console();
+	VIVO_BC(1, 0x88a0);	/* past PE_create_console */
 
 	/* setup console output */
 	PE_init_printf(FALSE);
+	VIVO_BC(1, 0x88a7);	/* past PE_init_printf */
 
 #if __arm64__
 #if DEBUG
 	dump_kva_space();
+	VIVO_BC(1, 0x88a8);	/* past dump_kva_space */
 #endif
 #endif
 
 	cpu_machine_idle_init(TRUE);
+	VIVO_BC(1, 0x88a9);	/* past cpu_machine_idle_init */
 
 #if     (__ARM_ARCH__ == 7)
 	if (arm_diag & 0x8000) {

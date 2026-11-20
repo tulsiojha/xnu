@@ -43,8 +43,14 @@ CFLAGS+= -include meta_features.h -DDRIVER_PRIVATE \
 	-DBSD_KERNEL_PRIVATE -DLP64_DEBUG=0
 SFLAGS+= -include meta_features.h
 
-# This provider is built into MSM8994; other boards use their normal kext.
-ifeq ($(CURRENT_MACHINE_CONFIG),MSM8994)
+# This provider is built into MSM8994 and MSM8916; other boards use their normal kext.
+#
+# The guard used to name MSM8994 alone, so on MSM8916 op2_pthread_init.c was
+# compiled without these include paths. That went unnoticed only because the
+# file body was #if'd out for MSM8916 too; enabling it produced
+# "fatal error: 'TargetConditionals.h' file not found" from osfmk/kern/debug.h.
+# Keep the two in step.
+ifneq ($(filter $(CURRENT_MACHINE_CONFIG),MSM8994 MSM8916),)
 OP2_PTHREAD_ROOT = $(SRCROOT)/bsd/pthread/op2_libpthread
 OP2_PTHREAD_INC = -I$(OP2_PTHREAD_ROOT) -I$(OP2_PTHREAD_ROOT)/private -I$(OP2_PTHREAD_ROOT)/sys 
 op2_pthread_init.o_INCFLAGS = $(OP2_PTHREAD_INC) 

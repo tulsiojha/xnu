@@ -541,6 +541,50 @@ start_cpu:
 .endmacro
 
 /*
+ * vivo Y21L bring-up breadcrumb.
+ *
+ * Stores a tag (or a raw register) to a fixed physical address that the boot
+ * shim replays on the next boot. The MMU is off on this path, so the address
+ * is used as a physical one. This is the only channel that survives a wedge:
+ * XNU's own console (the ramoops ring) is not initialised until well after
+ * the code instrumented below.
+ *
+ *   x27 - scratch base (0x90000000), x28 - tag/value
+ */
+.macro BC_TAG val
+	mov	x27, #0x9000
+	lsl	x27, x27, #16
+	mov	x28, #\val
+	str	x28, [x27, #0x00]
+.endm
+
+.macro BC_VAL reg, off
+	mov	x27, #0x9000
+	lsl	x27, x27, #16
+	str	\reg, [x27, #\off]
+.endm
+
+/*
+ * BC_TAG_SYNC - breadcrumb for use once the D-cache is live.
+ *
+ * BC_TAG above relies on the store landing in DDR by itself, which is only
+ * true while the caches are off. After MSR_SCTLR_EL1_X0 the line sits dirty
+ * in L1/L2 and a watchdog reset discards it, so the next boot's shim (which
+ * reads with the MMU off) would see stale memory and we would wrongly
+ * conclude that the MMU never came up. Clean the line to the point of
+ * coherency so the value is actually in DRAM.
+ */
+.macro BC_TAG_SYNC val
+	mov	x27, #0x9000
+	lsl	x27, x27, #16
+	mov	x28, #\val
+	str	x28, [x27, #0x00]
+	dsb	sy
+	dc	civac, x27
+	dsb	sy
+.endm
+
+/*
  * _start_first_cpu
  * Cold boot init routine.  Called from __start
  *   x0 - Boot args
@@ -550,9 +594,11 @@ start_cpu:
 LEXT(start_first_cpu)
 
 	// Unlock the core for debugging
+	BC_TAG		0x1111					// breadcrumb: reached start_first_cpu
 	msr		OSLAR_EL1, xzr
 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
 	mov		x20, x0
+	BC_VAL		x20, 0x08				// boot_args PA
 	mov		x21, #0
 
 	// Set low reset vector before attempting any loads
@@ -567,6 +613,15 @@ LEXT(start_first_cpu)
 	ldr		x24, [x20, BA_MEM_SIZE]				// Get the physical memory size
 	ldr		x25, [x20, BA_TOP_OF_KERNEL_DATA]	// Get the top of the kernel data
 	ldr		x26, [x20, BA_BOOT_FLAGS]			// Get the kernel boot flags
+
+	/* Record what boot_args actually says. The bootstrap-mapping code below
+	 * derives its bases from these, so these four words settle whether the
+	 * loader's virtBase/physBase contract matches what XNU expects. */
+	BC_VAL		x22, 0x10				// virtBase
+	BC_VAL		x23, 0x18				// physBase
+	BC_VAL		x24, 0x20				// memSize
+	BC_VAL		x25, 0x28				// topOfKernelData
+	BC_TAG		0x2222
 
 	// Clear the register that will be used to store the userspace thread pointer and CPU number.
 	// We may not actually be booting from ordinal CPU 0, so this register will be updated
@@ -595,6 +650,12 @@ LEXT(start_first_cpu)
 	sub		x0, x0, x23
 	msr		SPSel, #0							// Set SP_EL0 to interrupt stack
 	mov		sp, x0
+
+	/* Record the stack pointer the KVA conversion produced: if this is not a
+	 * mapped address the very first push after the MMU comes on faults. */
+	mov		x28, sp
+	BC_VAL		x28, 0x30
+	BC_TAG		0x3333
 
 	// Load address to the C init routine into link register
 	adrp	lr, EXT(arm_init)@page
@@ -722,6 +783,7 @@ Linvalidate_bootstrap:							// do {
  *	TPIDRRO_EL0 - CPU number
  */
 common_start:
+	BC_TAG		0x4444					// breadcrumb: bootstrap tables built
 #if defined(ARM64_BOARD_CONFIG_MSM8994)
 	OP2_PARK_IF_EQ 4
 #endif
@@ -851,8 +913,17 @@ Lop2_dinv_skip:
 	mov		x0, #(SCTLR_EL1_DEFAULT & 0xFFFF)
 	mov		x1, #(SCTLR_EL1_DEFAULT & 0xFFFF0000)
 	orr		x0, x0, x1
+	BC_TAG		0x5555					// breadcrumb: about to enable the MMU
 	MSR_SCTLR_EL1_X0
 	isb		sy
+
+	/* Post-MMU probe. The bootstrap V=P table maps the kernel window
+	 * identity, so this plain address is valid with the MMU on; if 0x5555
+	 * is the last tag, the MMU never came up.
+	 *
+	 * Note the sync: this is the first store executed with the D-cache
+	 * enabled, so without the clean it would never reach DDR. */
+	BC_TAG_SYNC	0x6666
 
 #if defined(ARM64_BOARD_CONFIG_MSM8994)
 	/* Site 6 (post-MMU): MMU is on with V=P + kernel mappings; convert
@@ -1125,6 +1196,11 @@ Lskip_skye_post_a1_workarounds:
 	mov	x0, x20
 	mov	lr, x21
 #endif
+
+	/* Last instruction executed at a physical address. The ret below jumps
+	 * to the KVA of arm_init, so this tag brackets the V=P -> KVA switch:
+	 * 0x7777 without 0x8888 means the kernel mapping itself is unusable. */
+	BC_TAG_SYNC	0x7777
 
 	// Return to arm_init()
 	ret

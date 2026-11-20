@@ -99,6 +99,23 @@ const char * gIOKernelConfigTables =
     "     'IONameMatch'     = ('i2c2', 'op2,i2c2');"
     "     'IOProbeScore'    = 10000:32;"
     "   },"
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+/*
+ * MSM8916 is a SIBLING of the MSM8994 block above, not a nested case.
+ *
+ * It used to be nested inside it, which meant an MSM8916-only build -- one that
+ * defines ARM64_BOARD_CONFIG_MSM8916 and nothing else -- compiled the entire
+ * table away. Only the IOPanicPlatform fallback at the bottom survived, so the
+ * root IOPlatformExpertDevice had no candidate to match, IOPanicPlatform won by
+ * default and every boot ended in
+ *
+ *   panic: "Unable to find driver for this platform: \"N56AP\"."
+ *
+ * immediately after "PE_init_iokit: StartIOKit returned". Keep the two blocks
+ * siblings; the classes they name are mutually exclusive (OP2PlatformExpert and
+ * VivoPlatformExpert both claim N56AP at probe score 10000, so nesting them, or
+ * compiling both in, would make the winner arbitrary).
+ */
 #if defined(ARM64_BOARD_CONFIG_MSM8916)
     "   {"
     "     'IOClass'         = VivoPlatformExpert;"
@@ -133,8 +150,7 @@ const char * gIOKernelConfigTables =
     "     'IONameMatch'     = ('disp0', 'vivo,display');"
     "     'IOProbeScore'    = 10000:32;"
     "   },"
-#endif
-#endif
+#endif /* ARM64_BOARD_CONFIG_MSM8916 */
     "   {"
     "     'IOClass'         = IOPanicPlatform;"
     "     'IOProviderClass' = IOPlatformExpertDevice;"

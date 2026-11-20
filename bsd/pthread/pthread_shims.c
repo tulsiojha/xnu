@@ -313,7 +313,13 @@ psynch_wait_wakeup(uintptr_t kwq, struct ksyn_waitq_element *kwe,
 void
 pthread_init(void)
 {
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/*
+	 * MSM8916 needs the same built-in provider registration as MSM8994.
+	 * Without it pthread_functions stays NULL and pthread_init() panics --
+	 * which is exactly where the vivo boot went silent, one line after
+	 * "bsd_init: calling pthread_init".
+	 */
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 	if (!pthread_functions) {
 		extern void op2_pthread_register(void);
 		op2_pthread_register();

@@ -41,6 +41,7 @@
 #include <arm/cpuid.h>
 #include <arm/caches_internal.h>
 #include <arm/cpu_data_internal.h>
+#include <arm/vivo_bc.h>
 #include <arm/cpu_internal.h>
 #include <arm/misc_protos.h>
 #include <arm/machine_cpu.h>
@@ -430,7 +431,9 @@ cpu_init(void)
 	cpu_data_t     *cdp = getCpuDatap();
 	arm_cpu_info_t *cpu_info_p;
 
+	VIVO_BC(0, 0x889a);	/* cpu_init entry */
 	assert(exception_stack_pointer() != 0);
+	VIVO_BC(0, 0x889b);	/* past exception_stack_pointer assert */
 
 	if (cdp->cpu_type != CPU_TYPE_ARM64) {
 		cdp->cpu_type = CPU_TYPE_ARM64;
@@ -440,8 +443,11 @@ cpu_init(void)
 
 		if (cdp == &BootCpuData) {
 			do_cpuid();
+			VIVO_BC(0, 0x889c);	/* past do_cpuid */
 			do_cacheid();
+			VIVO_BC(0, 0x889d);	/* past do_cacheid */
 			do_mvfpid();
+			VIVO_BC(0, 0x889e);	/* past do_mvfpid */
 		} else {
 			/*
 			 * We initialize non-boot CPUs here; the boot CPU is
@@ -451,6 +457,7 @@ cpu_init(void)
 		}
 		/* ARM_SMP: Assuming identical cpu */
 		do_debugid();
+		VIVO_BC(0, 0x889f);	/* past do_debugid */
 
 		cpu_info_p = cpuid_info();
 
@@ -467,6 +474,7 @@ cpu_init(void)
 		}
 
 		cdp->cpu_threadtype = CPU_THREADTYPE_NONE;
+		VIVO_BC(0, 0x88a0);	/* past cpu subtype switch */
 	}
 	cdp->cpu_stat.irq_ex_cnt_wake = 0;
 	cdp->cpu_stat.ipi_cnt_wake = 0;

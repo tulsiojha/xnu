@@ -62,7 +62,25 @@ MACHINE_FLAGS_ARM64_T8010 = -DARM64_BOARD_CONFIG_T8010 -mcpu=hurricane
 MACHINE_FLAGS_ARM64_T8011 = -DARM64_BOARD_CONFIG_T8011 -mcpu=hurricane
 MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
 MACHINE_FLAGS_ARM64_MSM8994 = -DARM64_BOARD_CONFIG_MSM8994 -march=armv8-a
-MACHINE_FLAGS_ARM64_MSM8916 = -DARM64_BOARD_CONFIG_MSM8916 -march=armv8-a
+#
+# -mcpu=generic, not -march=armv8-a.
+#
+# The host toolchain is a current Xcode, and for a Darwin arm64 triple the
+# driver picks its default CPU from the SDK's deployment target rather than
+# from anything we pass.  Here it resolves to apple-m1, so clang turns on
+# +lse, +crc, +dotprod, +rcpc, +fp16 and the rest of the v8.1-v8.5 feature
+# set.  -march=armv8-a is accepted and then ignored (it is not the Darwin
+# way of selecting a CPU), which is why it silently had no effect.
+#
+# The MSM8916 in this device is a Cortex-A53: ARMv8.0-A, no LSE.  With the
+# m1 default, every __atomic_* compiled to ldadd/ldset/ldclr/swp/cas and
+# every one of those is an undefined-instruction trap on real hardware.  The
+# first one the boot reached was hw_atomic_add() inside lck_grp_reference(),
+# which is exactly where the kernel appeared to die.
+#
+# -mcpu=generic pins the baseline to ARMv8.0-A and produces the ldaxr/stlxr
+# loops the A53 can actually execute.
+MACHINE_FLAGS_ARM64_MSM8916 = -DARM64_BOARD_CONFIG_MSM8916 -mcpu=generic
 
 
 #

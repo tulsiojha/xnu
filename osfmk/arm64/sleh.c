@@ -1537,7 +1537,25 @@ sleh_irq(arm_saved_state_t *state)
 	int preemption_level = get_preemption_level();
 #endif
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * MSM8916 uses the same in-line GICv2 dispatch as MSM8994.
+ *
+ * The generic path below calls cdp->interrupt_handler() unconditionally, and
+ * nothing installs one here: ml_install_interrupt_handler() is a platform
+ * driver entry point, called from IOKit once the interrupt-controller nub
+ * matches -- which is long after kernel_bootstrap. This port, however, enables
+ * the GIC and arms CNTV from pe_arm_init_interrupts(), i.e. far earlier, so the
+ * first vtimer interrupt arrives while interrupt_handler is still NULL. The
+ * blr lands on address 0 and the kernel takes an instruction fetch abort:
+ *
+ *   panic(cpu 0): Kernel instruction fetch abort
+ *     pc: 0x0  esr: 0x86000005  far: 0x0  lr: sleh_irq+0x44
+ *
+ * which is exactly what happened right after "kernel_bootstrap_thread:
+ * sched_startup". Reading GICC_IAR ourselves and handling the vtimer in place
+ * keeps the clock running without depending on a driver that does not exist.
+ */
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 	if (op2_gic_cpu_base != 0) {
 		volatile uint32_t *gicc = (volatile uint32_t *)op2_gic_cpu_base;
 		uint32_t iar = gicc[0x000c / 4]; // GICC_IAR

@@ -43,6 +43,7 @@
 #include <arm64/lowglobals.h>
 #include <arm/cpu_data_internal.h>
 #include <arm/misc_protos.h>
+#include <arm/vivo_bc.h>
 #include <pexpert/arm64/boot.h>
 #include <pexpert/device_tree.h>
 
@@ -1103,6 +1104,21 @@ arm_vm_prot_init(boot_args * args)
 	/* DATA segment will remain RWNX */
 	arm_vm_page_granular_RWNX(segDATAB, segSizeDATA, FALSE);
 
+	/*
+	 * Map the 16 KB gap below __TEXT.
+	 *
+	 * Nothing in the kernel needs it, but the early-boot breadcrumb cell
+	 * (see osfmk/arm/vivo_bc.h) lives at gVirtBase, and the bootstrap tables
+	 * map it while these new tables did not. The breadcrumbs before the
+	 * TTBR1 switch kept working off stale bootstrap TLB entries, so the first
+	 * store after flush_mmu_tlb() took a translation fault and looked exactly
+	 * like "XNU dies at the TTBR1 switch". Mapping the page makes the
+	 * breadcrumbs survive the switch and say what really happens next.
+	 *
+	 * Debug-only: remove together with the breadcrumb instrumentation.
+	 */
+	arm_vm_page_granular_RWNX(gVirtBase, PAGE_MAX_SIZE, FALSE);
+
 	arm_vm_page_granular_RWNX(segBOOTDATAB, segSizeBOOTDATA, TRUE);
 	arm_vm_page_granular_RNX((vm_offset_t)&intstack_low_guard, PAGE_MAX_SIZE, TRUE);
 	arm_vm_page_granular_RNX((vm_offset_t)&intstack_high_guard, PAGE_MAX_SIZE, TRUE);
@@ -1347,10 +1363,12 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	gPhysBase = args->physBase;
 	gPhysSize = args->memSize;
 	mem_size = args->memSize;
+	VIVO_BC(1, 0x88e0);	/* arm_vm_init entered */
 	if ((memory_size != 0) && (mem_size > memory_size))
 		mem_size = memory_size;
 	if (mem_size >= ((VM_MAX_KERNEL_ADDRESS - VM_MIN_KERNEL_ADDRESS) / 4))
 		panic("Unsupported memory configuration %lx\n", mem_size);
+	VIVO_BC(1, 0x88e1);	/* past the memory-size sanity panics */
 
 	physmap_base = phystokv(args->topOfKernelData) + BOOTSTRAP_TABLE_SIZE;
 
@@ -1361,6 +1379,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	physmap_base += physmap_slide;
 
 	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+	VIVO_BC(1, 0x88e2);	/* past early_random + physmap_base */
 #if KASAN
 	/* add the KASAN stolen memory to the physmap */
 	dynamic_memory_begin = static_memory_end + (shadow_ptop - shadow_pbase);
@@ -1390,6 +1409,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	 *  TTBR1 L1, TTBR1 L2 - kernel mapping
 	 */
 	avail_start = boot_ttep + BOOTSTRAP_TABLE_SIZE;
+	VIVO_BC(1, 0x88e3);	/* past the bootstrap-table sanity check */
 
 #if defined(KERNEL_INTEGRITY_KTRR)
 	arm_replace_identity_map(args);
@@ -1415,6 +1435,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	cpu_ttep = kvtophys((vm_offset_t)cpu_tte);
 	bzero(cpu_tte, ARM_PGBYTES);
 	avail_end = gPhysBase + mem_size;
+	VIVO_BC(1, 0x88e4);	/* past invalid_tte/cpu_tte allocation */
 
 #if KASAN
 	real_avail_end = avail_end + (shadow_ptop - shadow_pbase);
@@ -1456,6 +1477,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	/* Expand the page tables to prepare for the EL0 mappings. */
 	arm_vm_expand_kernel_el0_mappings();
 #endif /* __ARM_KERNEL_PROTECT__ */
+	VIVO_BC(1, 0x88e5);	/* past the KVA L1 table build */
 
 	/*
 	 * Now retrieve addresses for end, edata, and etext from MACH-O headers
@@ -1510,8 +1532,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 
 	vm_prelink_sdata = segPRELINKDATAB;
 	vm_prelink_edata = segPRELINKDATAB + segSizePRELINKDATA;
+	VIVO_BC(1, 0x88e6);	/* past the Mach-O segment lookups */
 
 	arm_vm_prot_init(args);
+	VIVO_BC(1, 0x88e7);	/* past arm_vm_prot_init */
 
 
 	/*
@@ -1530,6 +1554,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	ptpage_vaddr = alloc_ptpage(TRUE);
 	*cpu_l2_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | ARM_TTE_TABLE_PXN | ARM_TTE_TABLE_XN;
 	bzero((void *)ptpage_vaddr, ARM_PGBYTES);
+	VIVO_BC(1, 0x88e8);	/* past the low-globals L2 page setup */
 
 	/*
 	 * Initialize l2 page table pages :
@@ -1568,14 +1593,20 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 
 	set_tbi();
 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+	VIVO_BC(1, 0x88e9);	/* past the dynamic L1 build, TTBR0 set to invalid_tte */
 
 	arm_vm_physmap_init(args, physmap_base, dynamic_memory_begin);
+	VIVO_BC(1, 0x88ea);	/* past arm_vm_physmap_init */
+
 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
+	VIVO_BC(1, 0x88ee);	/* TTBR1 now points at cpu_tte */
 	flush_mmu_tlb();
+	VIVO_BC(1, 0x88ef);	/* past flush_mmu_tlb */
 	kva_active = TRUE;
 	// global table pointers may need to be different due to physical aperture remapping
 	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
 	invalid_tte = (tt_entry_t*)(phystokv(invalid_ttep));
+	VIVO_BC(1, 0x88f0);	/* past the phystokv re-derivation */
 
 	sane_size = mem_size - (avail_start - gPhysBase);
 	max_mem = mem_size;
@@ -1586,11 +1617,15 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	assert(segDATACONSTB == segTEXTB + segSizeTEXT);
 	assert(segTEXTEXECB == segDATACONSTB + segSizeDATACONST);
 	vm_kernel_etext = segTEXTB + segSizeTEXT + segSizeDATACONST + segSizeTEXTEXEC;
+	VIVO_BC(1, 0x88f1);	/* past the segment-layout asserts */
 
 	dynamic_memory_begin = ROUND_TWIG(dynamic_memory_begin);
+	VIVO_BC(1, 0x88f2);	/* about to run pmap_bootstrap */
 	pmap_bootstrap(dynamic_memory_begin);
+	VIVO_BC(1, 0x88eb);	/* past pmap_bootstrap */
 
 	disable_preemption();
+	VIVO_BC(1, 0x88ec);	/* past disable_preemption */
 
 	/*
 	 * Initialize l3 page table pages :
@@ -1733,5 +1768,6 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	first_avail = avail_start;
 	patch_low_glo_static_region(args->topOfKernelData, avail_start - args->topOfKernelData);
 	enable_preemption();
+	VIVO_BC(1, 0x88ed);	/* arm_vm_init complete */
 }
 

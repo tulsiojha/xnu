@@ -793,7 +793,11 @@ bsd_init(void)
 	bsd_init_kprintf("calling psem_lock_init\n");
 	psem_lock_init();
 
+	/* pthread_init() had no trace of its own, so a hang inside it looked like
+	 * a hang in psem_lock_init -- which is where the MSM8916 boot goes silent. */
+	bsd_init_kprintf("calling pthread_init\n");
 	pthread_init();
+	bsd_init_kprintf("after pthread_init\n");
 	/* POSIX Shm and Sem */
 	bsd_init_kprintf("calling pshm_cache_init\n");
 	pshm_cache_init();
