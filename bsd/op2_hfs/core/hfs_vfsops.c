@@ -222,7 +222,14 @@ hfs_mount(struct mount *mp, vnode_t devvp, user_addr_t data, vfs_context_t conte
 		/* Change to a read-only file system. */
 		if (((hfsmp->hfs_flags & HFS_READ_ONLY) == 0) &&
 		    vfs_isrdonly(mp)) {
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
+			/*
+			 * iOS's own mount_hfs (userspace) re-mounts root with
+			 * MNT_RDONLY during boot. On a device with no separate
+			 * data volume that makes /var unwritable, so launchd
+			 * fails every listener and unix socket with EROFS and
+			 * the boot stops. Refuse the downgrade unless rootrw=0.
+			 */
 			uint32_t rootrw = 1;
 			PE_parse_boot_argn("rootrw", &rootrw, sizeof(rootrw));
 			if (rootrw) {

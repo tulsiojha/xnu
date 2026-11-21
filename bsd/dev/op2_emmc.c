@@ -1004,18 +1004,17 @@ op2_emmc_dma_selftest(void)
 	op2_emmc_dma_ok = 0;
 	if (!en) {
 		/*
-		 * DMA is opt-in, not default.
+		 * DMA stays opt-in (pass op2_emmc_dma=1).
 		 *
 		 * op2_dma_setup() asks IOMallocContiguous() for 132 KB
-		 * (4 KB descriptors + 256 x 512 B bounce buffer) and this
-		 * selftest runs during vfs_mountroot, before there is a pager
-		 * or a healthy free-page list. That allocation blocks there:
-		 * the mount reaches "multi-block reads enabled", then goes
-		 * completely silent with no print from this function at all --
-		 * not even the "no contiguous memory" path, because it never
-		 * returns. PIO multi-block reads are verified working by the
-		 * self-test immediately above, so stay on PIO and revisit DMA
-		 * once the VM can serve a contiguous allocation this early.
+		 * (4 KB descriptors + 256 x 512 B bounce buffer). That
+		 * allocation cannot be served during vfs_mountroot -- no pager,
+		 * no healthy free-page list -- and blocks forever if attempted
+		 * there. So the caller only reaches this function once
+		 * op2_bsd_root_mounted is set (see bsd_init.c), which is why
+		 * this is now safe to try; it stays opt-in because PIO
+		 * multi-block reads are already verified working and there is
+		 * no reason to change the default without a measured win.
 		 */
 		printf("OP2 eMMC: DMA reads off (PIO; pass op2_emmc_dma=1 to try ADMA2)\n");
 		return;
@@ -1227,6 +1226,13 @@ static int op2_emmc_find_partition(const char *want)
 }
 
 static int op2_emmc_writable = 0;
+
+/*
+ * Set by bsd_init once the root mount has completed. Until then the VM cannot
+ * serve the contiguous allocation the ADMA2 setup needs, so the DMA self-test
+ * must wait (see bsd_init.c and op2_emmc_dma_selftest below).
+ */
+int op2_bsd_root_mounted = 0;
 
 static int op2_emmc_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
 {
@@ -1450,7 +1456,8 @@ static void op2_emmc_strategy(buf_t bp)
 			}
 			printf("OP2 eMMC: multi-block reads %s\n", op2_emmc_multi_ok ? "enabled" : "disabled");
 		}
-		if ((buf_flags(bp) & B_READ) && op2_emmc_dma_ok < 0 && op2_emmc_multi_ok > 0) {
+		if ((buf_flags(bp) & B_READ) && op2_emmc_dma_ok < 0 && op2_emmc_multi_ok > 0 &&
+		    op2_bsd_root_mounted) {
 			op2_emmc_dma_selftest();
 		}
 		if ((buf_flags(bp) & B_READ) && op2_emmc_dma_ok > 0 && chunk == EMMC_SECTOR_SIZE &&

@@ -436,6 +436,56 @@ bsd_early_init(void)
  * used like any other.
  */
 
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+/*
+ * Liveness probe for the post-early-boot phase.
+ *
+ * The vtimer tick is useless for this: arm64 XNU goes tickless when the system
+ * is idle, so the tick counter stops advancing exactly when the boot is quiet
+ * -- which is the moment worth observing. In the B42 run only 10 ticks fired
+ * across a 300 s boot, so "no tick output" meant nothing at all.
+ *
+ * This thread sleeps on its own timer instead, so it keeps reporting while the
+ * system is waiting. What it prints distinguishes the two failure shapes that
+ * otherwise look identical: a rising read counter is "working, just slow"; a
+ * frozen counter with tasks still present is "blocked on something".
+ *
+ * Its own prints must not count as forward progress (op2_progress_suppress),
+ * otherwise it would keep op2_deadline alive forever; op2_maxboot is what
+ * bounds the run.
+ */
+static void
+op2_probe_thread(void *param __unused, wait_result_t wr __unused)
+{
+	extern uint64_t op2_emmc_blocks_read(void);
+	extern volatile int op2_progress_suppress;
+	uint32_t interval = 5;
+	uint64_t last_reads = 0;
+
+	PE_parse_boot_argn("op2_probe", &interval, sizeof(interval));
+	if (interval == 0) {
+		thread_terminate(current_thread());
+	}
+
+	for (;;) {
+		uint64_t reads;
+		uint64_t now;
+
+		IOSleep(interval * 1000);
+		reads = op2_emmc_blocks_read();
+		now = mach_absolute_time();
+		op2_progress_suppress++;
+		kprintf("OP2 PROBE: t=%llus reads=%llu (+%llu) procs=%d\n",
+		    (unsigned long long)(now / 19200000ULL),
+		    (unsigned long long)reads,
+		    (unsigned long long)(reads - last_reads),
+		    nprocs);
+		op2_progress_suppress--;
+		last_reads = reads;
+	}
+}
+#endif /* ARM64_BOARD_CONFIG_MSM8916 */
+
 void
 bsd_init(void)
 {
@@ -970,6 +1020,30 @@ bsd_init(void)
 	}
 
 	IOSecureBSDRoot(rootdevice);
+
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * Root is up, so the VM can now serve a contiguous allocation. The eMMC
+	 * driver deliberately skips its ADMA2 self-test before this point:
+	 * op2_dma_setup() asks IOMallocContiguous() for 132 KB, and doing that
+	 * inside vfs_mountroot -- before there is a pager or a healthy free
+	 * page list -- never returns. Deferring it to the first read after
+	 * mount keeps the mount path on the proven PIO path and still lets
+	 * ADMA2 take over for the much heavier userspace reads.
+	 */
+	{
+		extern int op2_bsd_root_mounted;
+		thread_t probe_th;
+
+		op2_bsd_root_mounted = 1;
+
+		/* Started here rather than earlier: it needs a working scheduler
+		 * and IOSleep, both of which only exist once BSD is up. */
+		if (kernel_thread_start(op2_probe_thread, NULL, &probe_th) == KERN_SUCCESS) {
+			thread_deallocate(probe_th);
+		}
+	}
+#endif
 
 	context.vc_thread = current_thread();
 	context.vc_ucred = kernproc->p_ucred;

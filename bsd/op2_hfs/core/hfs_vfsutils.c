@@ -202,10 +202,24 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 	/* don't mount a writable volume if its dirty, it must be cleaned by fsck_hfs */
 	if ((hfsmp->hfs_flags & HFS_READ_ONLY) == 0 && hfsmp->jnl == NULL &&
 	    (SWAP_BE32(vhp->attributes) & kHFSVolumeUnmountedMask) == 0) {
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 		/*
 		 * OnePlus 2 has no clean shutdown yet, and there is no fsck_hfs
 		 * before the root mount: take it anyway.
+		 *
+		 * This matters much more on MSM8916 than it first appears. A
+		 * read-write mount clears kHFSVolumeUnmountedMask, and this port
+		 * never shuts down cleanly -- every boot ends in a watchdog
+		 * reset. So the volume is dirty from the first rw mount onward
+		 * and, without this, can never be mounted again:
+		 *
+		 *   hfs_mounthfsplus: cannot mount dirty non-journaled volumes
+		 *   hfs_mountfs: encountered failure 22
+		 *   cannot mount root, errno = 19
+		 *
+		 * bsd_init then retries vfs_mountroot in a loop and the boot
+		 * never reaches anything (B42: mount(49), mount(50), ... until
+		 * the hard cap fired).
 		 */
 		if (vfs_flags(hfsmp->hfs_mp) & MNT_ROOTFS) {
 			printf("hfs_mounthfsplus: OP2: mounting dirty non-journaled root read-write\n");
@@ -215,7 +229,7 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
 			printf("hfs_mounthfsplus: cannot mount dirty non-journaled volumes\n");
 		}
 		return (EINVAL);
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 		}
 #endif
 	}

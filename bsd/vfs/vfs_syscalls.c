@@ -790,7 +790,13 @@ mount_common(char *fstypename, vnode_t pvp, vnode_t vp,
 
 update:
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * Root is never mounted read-only on these boards: /private/var lives
+	 * on it, and iOS cannot finish booting without a writable /var. Drop
+	 * the flag before it reaches the per-filesystem mount below, so the
+	 * request never looks like a downgrade in the first place.
+	 */
 	if (mp->mnt_flag & MNT_ROOTFS) {
 		flags &= ~MNT_RDONLY;
 	}
@@ -984,7 +990,7 @@ update:
 			vnode_put(device_vnode);
 			device_vnode = NULLVP;
 			if (error != 0) {
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 				if ((vfs_flags(mp) & MNT_ROOTFS) && error == EROFS) {
 					/* Root disk is read-only hardware; ignore write upgrade and stay ro */
 					mp->mnt_kern_flag &= ~MNTK_WANTRDWR;

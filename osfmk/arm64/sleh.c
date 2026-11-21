@@ -2418,13 +2418,31 @@ sleh_irq(arm_saved_state_t *state)
 			 * Diagnostic rate. The old rule (first 10, then every
 			 * 10000th) printed nothing at all over a 200 s run, which
 			 * made "system idle" and "system wedged" look identical.
-			 * Every 500th tick is enough to measure the real tick rate
-			 * and to see whether ticks survive the post-early-boot
-			 * quiet period, while still only costing a few hundred
-			 * lines across a 200 s boot.
+			 * Every 100th tick answers two questions during the
+			 * post-early-boot silence: is the timer still firing, and
+			 * is storage I/O still making progress? A rising tick
+			 * with frozen read counters means the system is blocked
+			 * in userspace; both frozen means the CPU is wedged.
 			 */
-			if (op2_timer_ticks <= 10 || (op2_timer_ticks % 500) == 0) {
-				kprintf("timer tick: %llu\n", (unsigned long long)op2_timer_ticks);
+			if (op2_timer_ticks <= 10 || (op2_timer_ticks % 100) == 0) {
+				extern uint64_t op2_emmc_blocks_read(void);
+				extern uint64_t op2_emmc_multi_count(void);
+				extern volatile int op2_progress_suppress;
+
+				/*
+				 * This print must not refresh the silence
+				 * detector: it fires on a timer, so counting
+				 * it as progress would mean op2_deadline could
+				 * never fire and a real hang would look like
+				 * a healthy boot.
+				 */
+				op2_progress_suppress++;
+				kprintf("timer tick: %llu reads=%llu multi=%llu pc=0x%llx\n",
+				    (unsigned long long)op2_timer_ticks,
+				    (unsigned long long)op2_emmc_blocks_read(),
+				    (unsigned long long)op2_emmc_multi_count(),
+				    (unsigned long long)get_saved_state_pc(state));
+				op2_progress_suppress--;
 			}
 
 			rtclock_intr(TRUE);

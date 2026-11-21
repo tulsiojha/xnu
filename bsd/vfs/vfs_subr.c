@@ -111,6 +111,7 @@
 
 #include <string.h>
 #include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>	/* PE_parse_boot_argn: emmcrw for the root mount */
 
 #include <kern/assert.h>
 #include <mach/kern_return.h>
@@ -1117,12 +1118,35 @@ vfs_mountroot(void)
 
 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
 		mp->mnt_devvp = rootvp;
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 		/*
-		 * OnePlus 2 has no data volume: /private/var lives on the root, so
-		 * always mount it read-write from the start.
+		 * No separate data volume on these boards: /private/var lives on
+		 * the root, so iOS cannot get past early boot unless the root is
+		 * writable. launchd fails every listener and unix socket with
+		 * EROFS (assertion 0x1e) and services that need /var/db,
+		 * /var/log or the keybag store never become ready.
+		 *
+		 * OnePlus 2 mounts rw unconditionally because its eMMC write path
+		 * is proven. On MSM8916 the write path (CMD24) is newer, so make
+		 * it opt-in via the same emmcrw=1 the driver uses -- one switch
+		 * controls both the driver's writable flag and this mount flag,
+		 * so they can never disagree.
 		 */
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
 		mp->mnt_flag &= ~MNT_RDONLY;
+#else
+		{
+			int root_rw = 0;
+
+			PE_parse_boot_argn("emmcrw", &root_rw, sizeof(root_rw));
+			if (root_rw != 0) {
+				mp->mnt_flag &= ~MNT_RDONLY;
+				printf("vfs_mountroot: root mounted READ-WRITE (emmcrw=1)\n");
+			} else {
+				printf("vfs_mountroot: root mounted READ-ONLY\n");
+			}
+		}
+#endif
 #endif
 
 		if (vfsp->vfc_mountroot) {

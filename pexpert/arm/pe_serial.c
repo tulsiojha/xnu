@@ -897,12 +897,23 @@ static void op2_ramoops_td0(int c)
 	 * pe_identify_machine.c). Any character from any CPU counts as progress,
 	 * including the ones kprintf emits from an IRQ handler, so the timeout
 	 * only ever measures silence.
+	 *
+	 * The one exception is a diagnostic print that fires on a timer. A
+	 * "timer tick" line every second would refresh this counter forever and
+	 * the detector could never fire, so a periodic probe would silently
+	 * disable hang detection for the whole boot. Anything counting as a
+	 * liveness signal rather than as forward progress bumps
+	 * op2_progress_suppress around its kprintf.
 	 */
 	{
 		extern volatile uint64_t op2_progress_cycles;
+		extern volatile int op2_progress_suppress;
 		uint64_t t;
-		__asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(t));
-		op2_progress_cycles = t;
+
+		if (op2_progress_suppress == 0) {
+			__asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(t));
+			op2_progress_cycles = t;
+		}
 	}
 #endif
 	if (!g_ramoops_buf) return;

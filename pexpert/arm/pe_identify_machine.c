@@ -330,6 +330,12 @@ volatile uint32_t *op2_wdt_reg = NULL;
 
 static uint64_t op2_start_cycles = 0;
 static uint32_t op2_deadline_sec = 0;
+/*
+ * Unconditional wall-clock cap, independent of op2_deadline. Storage I/O now
+ * counts as progress, so a boot that keeps reading is never called hung -- but
+ * a test cycle still has to terminate. This is that backstop.
+ */
+static uint32_t op2_maxboot_sec = 0;
 static boolean_t op2_deadline_parsed = FALSE;
 
 /*
@@ -346,6 +352,13 @@ static boolean_t op2_deadline_parsed = FALSE;
  */
 volatile uint64_t op2_progress_cycles = 0;
 
+/*
+ * Non-zero while a diagnostic kprintf is in flight that must NOT count as
+ * forward progress. A periodic liveness probe prints on a timer, so letting it
+ * refresh op2_progress_cycles would disable the silence detector entirely.
+ */
+volatile int op2_progress_suppress = 0;
+
 void
 op2_vtimer_set_decrementer(uint32_t dec_value)
 {
@@ -354,17 +367,23 @@ op2_vtimer_set_decrementer(uint32_t dec_value)
 	if (!op2_deadline_parsed) {
 		op2_deadline_parsed = TRUE;
 		PE_parse_boot_argn("op2_deadline", &op2_deadline_sec, sizeof(op2_deadline_sec));
-		if (op2_deadline_sec > 0) {
+		PE_parse_boot_argn("op2_maxboot", &op2_maxboot_sec, sizeof(op2_maxboot_sec));
+		if (op2_deadline_sec > 0 || op2_maxboot_sec > 0) {
 			__asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(op2_start_cycles));
-			kprintf("OP2: hang timeout armed: reset after %u s of silence (start_cycle=0x%llx)\n",
-			    op2_deadline_sec, op2_start_cycles);
+			if (op2_deadline_sec > 0) {
+				kprintf("OP2: hang timeout armed: reset after %u s of silence (start_cycle=0x%llx)\n",
+				    op2_deadline_sec, op2_start_cycles);
+			}
+			if (op2_maxboot_sec > 0) {
+				kprintf("OP2: hard boot cap %u s\n", op2_maxboot_sec);
+			}
 		}
 	}
 	uint64_t tpidr = 0;
 	__asm__ volatile("mrs %0, TPIDR_EL1" : "=r"(tpidr));
 	/* TPIDR 0 on a not-yet-attached AP: cpu_number() would deref NULL
 	 * (B19 lesson). Only cpu0 ever has a zero cpu number anyway. */
-	if (op2_deadline_sec > 0 && tpidr != 0 && cpu_number() == 0) {
+	if ((op2_deadline_sec > 0 || op2_maxboot_sec > 0) && tpidr != 0 && cpu_number() == 0) {
 		uint64_t now, freq, base;
 		__asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(now));
 		__asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(freq));
@@ -372,7 +391,40 @@ op2_vtimer_set_decrementer(uint32_t dec_value)
 		if (base == 0) {
 			base = op2_start_cycles;
 		}
-		if (now > base && (now - base) > (freq * (uint64_t)op2_deadline_sec)) {
+		/* Hard wall-clock cap: always ends the boot, regardless of progress. */
+		if (op2_maxboot_sec > 0 && now > op2_start_cycles &&
+		    (now - op2_start_cycles) > (freq * (uint64_t)op2_maxboot_sec)) {
+			extern void op2_cpu_dump_status(void);
+			op2_cpu_dump_status();
+			panic("OP2: hard boot cap %u s reached; resetting\n", op2_maxboot_sec);
+		}
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+		/*
+		 * Storage I/O counts as progress too.
+		 *
+		 * Console silence is a poor hang signal once iOS is loading the
+		 * system domain: launchd reads several hundred property lists
+		 * and binaries without printing anything, and on this part every
+		 * read is PIO at 512 bytes per command. A healthy boot can be
+		 * quiet for minutes while it is demonstrably working.
+		 *
+		 * Treating advancing block reads as progress keeps the detector
+		 * meaningful (a true hang stops reading as well as printing)
+		 * without needing a multi-minute timeout.
+		 */
+		{
+			extern uint64_t op2_emmc_blocks_read(void);
+			static uint64_t op2_last_reads = 0;
+			uint64_t reads = op2_emmc_blocks_read();
+
+			if (reads != op2_last_reads) {
+				op2_last_reads = reads;
+				base = now;
+			}
+		}
+#endif
+		if (op2_deadline_sec > 0 && now > base &&
+		    (now - base) > (freq * (uint64_t)op2_deadline_sec)) {
 #if defined(ARM64_BOARD_CONFIG_MSM8994)
 			extern void op2_dump_exit_ring(void);
 			extern void op2_dump_spawn_ring(void);
