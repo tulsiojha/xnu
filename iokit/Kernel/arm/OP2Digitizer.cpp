@@ -16,7 +16,18 @@
 
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * MSM8916 is included because this driver needs no hardware at all: it
+ * publishes a built-in HID digitizer service and injects events through an
+ * IOSharedDataQueue, so it is a synthetic input source rather than a reader
+ * for the Synaptics panel. That is exactly what this port needs -- SpringBoard
+ * sits in its Mach run loop waiting for input before it will draw anything,
+ * and the real touch controller is on a different I2C bus here (BLSP I2C5,
+ * see the ADT). The OnePlus 2 port's M7 milestone ("OP2Buttons ... delivers
+ * Home button events directly into SpringBoard's Mach runloop, waking the
+ * Lock Screen") is reached the same way.
+ */
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOSharedDataQueue.h>
@@ -215,6 +226,24 @@ OSDefineMetaClassAndStructors(OP2Buttons, IOHIDEventService);
 
 static OP2Buttons *gOP2Buttons = NULL;
 
+/*
+ * Delivery telemetry.
+ *
+ * The whole input path hinges on one question we could not answer from a log:
+ * did anything in userland actually MAP the shared queue, and is it draining?
+ * "posted key" only proves we enqueued. If nobody maps the queue the events go
+ * nowhere and SpringBoard keeps waiting -- and the 4 KB queue silently fills
+ * after ~68 events, so "no queue full yet" is not evidence either way.
+ *
+ * These counters are printed from the digitizer's poll timer, i.e. late in the
+ * boot, so they survive the ramoops ring wrapping past the early driver-start
+ * lines.
+ */
+static uint32_t gOP2BtnMapCount = 0;   /* clientMemoryForType(0) calls */
+static uint32_t gOP2DigMapCount = 0;
+static uint64_t gOP2BtnEnq = 0;
+static uint64_t gOP2BtnDrop = 0;
+
 class OP2ButtonsUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(OP2ButtonsUserClient);
 
@@ -308,12 +337,20 @@ OP2Digitizer::start(IOService *provider)
 	fSenderID = getRegistryEntryID();
 	fTapStep = 0;
 
-	/* Setup test tap timer to wake / unlock SpringBoard (fallback fires at T=220s if userland does not reschedule) */
+	/*
+	 * First tap after 40 s, not 220 s.
+	 *
+	 * 220 s was tuned for the OnePlus 2, whose boot took 5-6 minutes; the
+	 * point is to fire after backboardd has taken the display over so the
+	 * Home pulse is not lost before there is a screen to light. On this
+	 * port the hand-off completes around t=35 s (see the OP2 FB present
+	 * lines), so 220 s would simply never happen inside a test cycle.
+	 */
 	fWorkLoop = IOWorkLoop::workLoop();
 	if (fWorkLoop) {
 		fTapTimer = IOTimerEventSource::timerEventSource(this, &OP2Digitizer::tapTimerFired);
 		if (fTapTimer && fWorkLoop->addEventSource(fTapTimer) == kIOReturnSuccess) {
-			fTapTimer->setTimeoutMS(220000);
+			fTapTimer->setTimeoutMS(40000);
 		}
 	}
 
@@ -362,10 +399,17 @@ extern "C" void op2_home_button_post(uint32_t down);
 extern "C" void
 op2_home_button_post(uint32_t down)
 {
+	/*
+	 * Exactly one delivery path. postHomeButtonEvent() already owns the
+	 * op2_homepath selection and, in mode 1 (the default), posts through
+	 * OP2Buttons and returns. Calling gOP2Buttons->key() again here posted
+	 * every press TWICE, which iOS reads as a double-click Home -- the
+	 * app-switcher gesture. B102 showed "posted key 0x40 DOWN" twice per
+	 * pulse for exactly this reason.
+	 */
 	if (gOP2Digitizer != NULL) {
 		gOP2Digitizer->postHomeButtonEvent(down);
-	}
-	if (gOP2Buttons != NULL) {
+	} else if (gOP2Buttons != NULL) {
 		gOP2Buttons->key(0x0040, down);
 	}
 }
@@ -507,9 +551,99 @@ OP2Digitizer::postHomeButtonEvent(uint32_t down)
 /* External display synchronization getters from OP2Framebuffer */
 extern "C" uint32_t op2_fb_get_last_shown(void);
 extern "C" uint32_t op2_fb_get_last_nz(void);
+extern "C" uint32_t op2_fb_get_last_content_w(void);
+extern "C" uint32_t op2_fb_get_last_content_h(void);
+extern "C" uint32_t op2_fb_get_last_width(void);
 extern "C" bool op2_fb_is_power_off(void);
 
 static bool sHandsOnUnlocked = false;
+
+/*
+ * "Is the Lock Screen actually lit?"
+ *
+ * The OnePlus 2 port used a hardcoded `last_nz >= 500` here, and its lock
+ * screen genuinely measures nz~618 on a black wallpaper
+ * (docs/milestone-19-lockscreen-homescreen-verified.md:84).
+ *
+ * This port originally lowered that to 32 because B103 measured 456 "with the
+ * display genuinely being drawn". **That reading was wrong.** B111/B112 showed
+ * the frame is byte-identical across boots (same nz, same bbox), which no real
+ * lock screen can be, and the exhaustive bbox scan put all of its content in
+ * 194x237 at the centre of a 1242x2208 surface -- exactly the raw size of
+ * apple_logo_alpha. So 456 is the ProgressUI boot splash, not the lock screen.
+ *
+ * That matters because 456 (splash) and 618 (real lock screen) overlap: no nz
+ * threshold can separate them, and firing on the splash is actively harmful --
+ * it stops the phase-0 Home pulse after a single attempt, so nothing ever
+ * wakes the display. Hence the extent test in op2_lock_screen_lit() below.
+ *
+ * nz still earns its place as a cheap first check: a handful of stray pixels
+ * should not count as content. op2_litnz overrides.
+ */
+#define OP2_LIT_NZ_DEFAULT 32
+
+static uint32_t
+op2_lit_nz_threshold(void)
+{
+	static uint32_t sThreshold = 0;
+	if (sThreshold == 0) {
+		sThreshold = OP2_LIT_NZ_DEFAULT;
+		PE_parse_boot_argn("op2_litnz", &sThreshold, sizeof(sThreshold));
+		if (sThreshold == 0) {
+			sThreshold = OP2_LIT_NZ_DEFAULT;
+		}
+	}
+	return sThreshold;
+}
+
+/*
+ * Width of the content in the last presented frame, as a percentage of the
+ * surface width. See the long note in OP2Framebuffer.cpp for why a pixel
+ * count alone is not enough.
+ *
+ * Boot splash: 194 px wide in a 1242 px surface = 15.6%.
+ * Lock screen: the clock and date span most of the width.
+ *
+ * Default 30% sits clear of the splash with room to spare, and any real
+ * SpringBoard UI (lock screen, alert, home screen) clears it easily. Override
+ * with op2_litw=<percent>; 0 disables the extent test entirely and restores
+ * the old nz-only behaviour.
+ */
+#define OP2_LIT_W_DEFAULT 30
+
+static uint32_t
+op2_lit_w_threshold(void)
+{
+	static uint32_t sPercent = 0;
+	if (sPercent == 0) {
+		uint32_t v = OP2_LIT_W_DEFAULT;
+		PE_parse_boot_argn("op2_litw", &v, sizeof(v));
+		sPercent = v + 1;	/* +1 so a parsed 0 is distinguishable */
+	}
+	return sPercent - 1;
+}
+
+static bool
+op2_lock_screen_lit(void)
+{
+	if (op2_fb_get_last_shown() < 2) {
+		return false;
+	}
+	if (op2_fb_get_last_nz() < op2_lit_nz_threshold()) {
+		return false;
+	}
+	uint32_t pct = op2_lit_w_threshold();
+	if (pct == 0) {
+		return true;		/* extent test disabled */
+	}
+	uint32_t sw = op2_fb_get_last_width();
+	if (sw == 0) {
+		return false;
+	}
+	/* content_w * 100 >= sw * pct, without overflowing 32 bits */
+	uint64_t need = (uint64_t)sw * pct;
+	return (uint64_t)op2_fb_get_last_content_w() * 100 >= need;
+}
 
 /* Unattended synthetic user: op2_tapms=N re-arms a periodic center-ish
  * tap every N ms after the one-shot setup sequence (default off = single
@@ -615,10 +749,24 @@ OP2Digitizer::tapTimerFired(OSObject *owner, IOTimerEventSource *sender)
 		 */
 		static uint32_t sPollCycles = 0;
 		sPollCycles++;
-		if (op2_fb_get_last_shown() >= 2 && op2_fb_get_last_nz() >= 500) {
-			IOLog("OP2 Digitizer: === LOCK SCREEN DETECTED: SpringBoard surface %u active (nz=%u) ===\n",
+		/*
+		 * Printed from the timer, not from service start: the ramoops ring
+		 * had already wrapped past the driver-start lines by the time B102
+		 * was captured, so anything logged at probe time is unrecoverable.
+		 * btn_map == 0 means no userland process ever mapped the queue and
+		 * the events are going nowhere.
+		 */
+		if ((sPollCycles % 3) == 0) {
+			IOLog("OP2 HID: btn_map=%u dig_map=%u enq=%llu drop=%llu shown=%u nz=%u\n",
+			    gOP2BtnMapCount, gOP2DigMapCount, gOP2BtnEnq, gOP2BtnDrop,
 			    op2_fb_get_last_shown(), op2_fb_get_last_nz());
-			/* Lock Screen clock, date, and wallpaper are actively rendering! Proceed to interaction. */
+		}
+		if (op2_lock_screen_lit()) {
+			IOLog("OP2 Digitizer: === USERLAND UI LIT: surface %u content %ux%u in %u wide (nz=%u) ===\n",
+			    op2_fb_get_last_shown(), op2_fb_get_last_content_w(),
+			    op2_fb_get_last_content_h(), op2_fb_get_last_width(),
+			    op2_fb_get_last_nz());
+			/* Surface carries full-width content: proceed to interaction. */
 			me->fTapStep = 1;
 			sender->setTimeoutMS(2500);
 			break;
@@ -822,7 +970,7 @@ OP2Digitizer::tapTimerFired(OSObject *owner, IOTimerEventSource *sender)
 
 	case 18:
 		op2_home_button_post(0);
-		if (op2_fb_get_last_shown() >= 2 && op2_fb_get_last_nz() >= 500) {
+		if (op2_lock_screen_lit()) {
 			me->fTapStep = (op2_autoinput_mode == 1) ? (sHandsOnUnlocked ? 7 : 1) : 15;
 		} else {
 			me->fTapStep = 0;
@@ -945,6 +1093,7 @@ OP2DigitizerUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, 
 			char name[32] = {0};
 			proc_selfname(name, sizeof(name));
 			IOLog("OP2 Digitizer: %s mapped data queue memory (%llu bytes)\n", name, (uint64_t)md->getLength());
+			gOP2DigMapCount++;
 			return kIOReturnSuccess;
 		}
 	}
@@ -1159,9 +1308,11 @@ OP2Buttons::key(uint32_t usage, uint32_t down)
 	IOLockUnlock(fLock);
 
 	if (ok) {
+		gOP2BtnEnq++;
 		IOLog("OP2 Buttons: posted key 0x%x %s [sender 0x%llx]\n",
 		    usage, down ? "DOWN" : "UP", fSenderID);
 	} else {
+		gOP2BtnDrop++;
 		IOLog("OP2 Buttons: queue full, key event dropped\n");
 	}
 }
@@ -1249,6 +1400,7 @@ OP2ButtonsUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IO
 	if (options) {
 		*options = 0;
 	}
+	gOP2BtnMapCount++;
 	return kIOReturnSuccess;
 }
 
@@ -1322,4 +1474,4 @@ OP2ButtonsUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 	}
 }
 
-#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+#endif /* ARM64_BOARD_CONFIG_MSM8994 || ARM64_BOARD_CONFIG_MSM8916 */

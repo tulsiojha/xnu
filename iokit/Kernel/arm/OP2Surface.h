@@ -10,7 +10,7 @@
 
 #include <pexpert/arm64/board_config.h>
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSObject.h>
@@ -66,6 +66,16 @@ uint32_t op2_surface_get_seed(OP2Surface *s);
 OP2Surface *op2_surface_create_physical(uint64_t phys, uint32_t width,
     uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
 
+/*
+ * Same shape, but the pixels come from a kernel buffer instead of a physical
+ * carveout. For boards where the panel memory is not reachable (MSM8916: the
+ * LK splash carveout is outside the physmap), this still gives CoreAnimation
+ * something to render into and AppleCLCD something to composite from, without
+ * pretending the result can be scanned out.
+ */
+OP2Surface *op2_surface_create_heap(uint32_t width, uint32_t height,
+    uint32_t bytesPerRow, uint32_t pixelFormat);
+
 /* Phase 8 MDP5 Direct Scanout Carveout Allocator */
 #define OP2_CARVEOUT_BASE             0x03400000ULL
 #define OP2_CARVEOUT_SIZE             (34ULL << 20) /* 34 MiB reserved by LK (up to 0x05600000) */
@@ -81,5 +91,5 @@ extern "C" void op2_gpu_pool_give(uint64_t off, uint64_t len);
 /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
 mach_port_name_t op2_surface_port_in_task(OP2Surface *surface, task_t task);
 
-#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+#endif /* ARM64_BOARD_CONFIG_MSM8994 || ARM64_BOARD_CONFIG_MSM8916 */
 #endif /* _OP2_SURFACE_H */

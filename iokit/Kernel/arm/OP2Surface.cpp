@@ -23,7 +23,7 @@
  */
 #include "OP2Surface.h"
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
@@ -429,6 +429,41 @@ op2_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
 		}
 	}
 	if (s->memory == NULL || !op2_surface_publish(s)) {
+		s->release();
+		return NULL;
+	}
+	return s;
+}
+
+/*
+ * Heap-backed surface for boards with no reachable panel memory (MSM8916).
+ * Same shape as op2_surface_create_physical, but the pixels come from a kernel
+ * buffer instead of a physical carveout.
+ */
+OP2Surface *
+op2_surface_create_heap(uint32_t width, uint32_t height, uint32_t bytesPerRow,
+    uint32_t pixelFormat)
+{
+	OP2Surface *s = op2_surface_alloc();
+	if (s == NULL) {
+		return NULL;
+	}
+	s->width = width;
+	s->height = height;
+	s->bytesPerRow = bytesPerRow;
+	s->bytesPerElement = 4;
+	s->elementWidth = s->elementHeight = 1;
+	s->pixelFormat = pixelFormat;
+	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
+	s->memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+	    kIODirectionInOut, s->allocSize, PAGE_SIZE);
+	s->mapCache = kIOMapDefaultCache;
+	if (s->memory != NULL) {
+		IOBufferMemoryDescriptor *buf = (IOBufferMemoryDescriptor *)s->memory;
+		buf->prepare(kIODirectionInOut);
+		s->kernelBuffer = buf->getBytesNoCopy();
+	}
+	if (s->memory == NULL || s->kernelBuffer == NULL || !op2_surface_publish(s)) {
 		s->release();
 		return NULL;
 	}
@@ -1428,4 +1463,4 @@ IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 in
 	*targetP = this;
 	return &op2_surface_traps[index];
 }
-#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+#endif /* ARM64_BOARD_CONFIG_MSM8994 || ARM64_BOARD_CONFIG_MSM8916 */

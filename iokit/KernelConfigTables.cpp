@@ -150,6 +150,29 @@ const char * gIOKernelConfigTables =
     "     'IONameMatch'     = ('disp0', 'vivo,display');"
     "     'IOProbeScore'    = 10000:32;"
     "   },"
+    /*
+     * Synthetic HID input. Both are hardware-free: they publish built-in HID
+     * services and inject events through an IOSharedDataQueue, so they work
+     * on MSM8916 even though the real touch controller is on a different I2C
+     * bus. SpringBoard parks in its Mach run loop until something arrives, so
+     * without these it never draws -- B101 showed it idle with 2 threads at
+     * both t=60 and t=120 while every daemon waited normally.
+     *
+     * These are only useful because the config table is a STRING: a class
+     * that is not compiled in fails silently at match time rather than
+     * erroring, so leaving them out looks exactly like "the driver never
+     * probed".
+     */
+    "   {"
+    "     'IOClass'         = OP2Digitizer;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = OP2Digitizer;"
+    "   },"
+    "   {"
+    "     'IOClass'         = OP2Buttons;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = OP2Buttons;"
+    "   },"
 #endif /* ARM64_BOARD_CONFIG_MSM8916 */
     "   {"
     "     'IOClass'         = IOPanicPlatform;"

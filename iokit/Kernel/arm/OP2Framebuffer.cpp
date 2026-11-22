@@ -29,7 +29,7 @@
 #include "OP2GPU.h"
 #include "op2_rpm.h"
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
@@ -43,6 +43,58 @@
 #include <kern/thread.h>
 #include <sys/proc.h>
 #include "apple_logo.h"
+
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+/*
+ * MSM8916 has none of the MSM8994 subsystems this driver was written against.
+ * Rather than delete the OP2 call sites -- they are the reference for how the
+ * display stack is meant to work, and we want them reviewable against the
+ * OnePlus port -- satisfy the linker with stubs and compile the *executing*
+ * 8994 hardware blocks out of AppleCLCD::start().
+ *
+ * None of these are reachable on this board:
+ *   - the clock/RPM block in start() is 8994-only, so the boost thread that
+ *     would call op2_rpm_set_corner is never started;
+ *   - there is no Adreno driver here, so nothing owns a GPU memory pool and
+ *     surfaces fall back to IOBufferMemoryDescriptor;
+ *   - op2_snapshot.c (which owns op2_temp_throttled and op2_threaddump_start)
+ *     is MSM8994-only; the 8916 hang detector is op2_deadline.
+ */
+extern "C" bool
+op2_gpu_pool_take(uint64_t bytes, IOMemoryDescriptor **desc, void **kaddr,
+    uint64_t *off, uint64_t *len)
+{
+	(void)bytes;
+	(void)desc;
+	(void)kaddr;
+	(void)off;
+	(void)len;
+	return false;
+}
+
+extern "C" void
+op2_gpu_pool_give(uint64_t off, uint64_t len)
+{
+	(void)off;
+	(void)len;
+}
+
+extern "C" bool
+op2_rpm_set_corner(uint32_t rsc_type, uint32_t rsc_id, uint32_t corner)
+{
+	(void)rsc_type;
+	(void)rsc_id;
+	(void)corner;
+	return false;
+}
+
+extern "C" int op2_temp_throttled = 0;
+
+extern "C" void
+op2_threaddump_start(void)
+{
+}
+#endif /* ARM64_BOARD_CONFIG_MSM8916 */
 
 /*
  * G5b: with CoreAnimation on the GPU (metal=2 or more), a surface's pages are written by the GPU, which does not see
@@ -97,10 +149,41 @@ static uint64_t op2_fb_kick_count = 0;
 static uint64_t op2_fb_present_count; /* moved up: vsyncFired timeline reads it */
 class AppleCLCD; /* fwd: full type below, before use */
 static AppleCLCD *op2_fb_instance = NULL; /* set in start(), for deadline dump */
+/*
+ * Which MDP5 pipe the scanout probe picked. Kept in a file-scope static so the
+ * late "AppleCLCD ..." IOLog can report it: the early log lines inside start()
+ * are overwritten by the ramoops ring before the boot finishes, so anything
+ * that has to survive to the captured log must be printed near the end.
+ */
+static const char *op2_fb_pipe_name = "none";
+/* The active pipe's CTL_FLUSH bit; op2_fb_kick_panel is defined before the
+ * AppleCLCD class, so it cannot read the member directly. */
+static uint32_t op2_fb_flush_bit = 0;
 static uint32_t op2_fb_last_shown = 0;    /* mirror of present()'s sLastShown */
 static uint64_t op2_fb_last_direct_phys = 0; /* physical address of presented surface */
+/*
+ * Copy-path telemetry.
+ *
+ * B104 proved the pipe is still reading fPixels (active == fphys) and that
+ * direct scanout is impossible by construction: directOK demands
+ * s->width == fWidth, but the surface is 1242x2208 and the panel 480x854.
+ * So every frame must go through the CPU copy -- and nothing arrived.
+ *
+ * The copy branch has four silent guards (src == 0, bpe != 4, dstPixels == 0,
+ * and a memory-length bound). Any of them returning early looks identical from
+ * the outside. Record the surface geometry plus which guard fired, and print it
+ * from the late TL line, because every present-time log line is lost when the
+ * ramoops ring wraps.
+ */
+static uint32_t op2_fb_dbg_w = 0, op2_fb_dbg_h = 0, op2_fb_dbg_bpr = 0;
+static uint32_t op2_fb_dbg_dst_nz = 0;
+static uint64_t op2_fb_dbg_off = 0, op2_fb_dbg_len = 0;
+static uint64_t op2_fb_n_copy = 0, op2_fb_n_skip_src = 0, op2_fb_n_skip_bounds = 0;
 static uint8_t op2_fb_last_rec[0x278];    /* last swap record, for deadline dump */
 static uint32_t op2_fb_last_nz = 0;       /* its sampled content */
+static uint32_t op2_fb_last_cx0 = 0, op2_fb_last_cx1 = 0;   /* content extent */
+static uint32_t op2_fb_last_cy0 = 0, op2_fb_last_cy1 = 0;
+static uint32_t op2_fb_last_cw = 0;       /* surface width it was measured in */
 static uint64_t op2_fb_last_pc = 0;
 
 static void
@@ -128,7 +211,21 @@ op2_fb_kick_panel(volatile uint32_t *ctl)
 	op2_fb_kick_count++;
 
 	__asm__ volatile("dsb sy" ::: "memory");
-	ctl[0x18 / 4] = 0x00020041;              /* CTL0_FLUSH: VIG0 (bit 0) | LM0 (bit 6) | CTL (bit 17) */
+	/*
+	 * CTL_FLUSH. This used to be the constant 0x00020041, i.e. VIG0 (bit 0)
+	 * | LM0 (bit 6) | CTL (bit 17). That only works when the active pipe
+	 * happens to be VIG0: on MSM8916 LK may leave RGB0 or DMA0 scanning, and
+	 * flushing a pipe bit that does not belong to the active pipe means the
+	 * SRC0/size/stride writes above never latch -- the pipe keeps its old
+	 * configuration and the panel shows a stride-mismatched smear.
+	 *
+	 * Use the pipe's own flush bit instead, keeping the LM and CTL bits.
+	 */
+	uint32_t flushBit = 0x1u;   /* VIG0, the MSM8994 default */
+	if (op2_fb_flush_bit != 0) {
+		flushBit = op2_fb_flush_bit;
+	}
+	ctl[0x18 / 4] = 0x00020040u | flushBit;
 	__asm__ volatile("dsb sy" ::: "memory");
 	ctl[0x1c / 4] = 1;                       /* CTL0_START: kick DSI command-mode transfer */
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -184,10 +281,24 @@ AGXAccelerator::newUserClient(task_t owningTask, void *securityID,
     UInt32 type, OSDictionary *properties,
     IOUserClient **handler)
 {
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
 	OP2GPU *gpu = OP2GPU::getInstance();
 	if (gpu) {
 		return gpu->newUserClient(owningTask, securityID, type, properties, handler);
 	}
+#else
+	/*
+	 * MSM8916: OP2GPU.cpp is MSM8994-only, so there is no Adreno driver in
+	 * this build for the accelerator to forward to. Refuse the client
+	 * instead of pretending to have a GPU -- QuartzCore then stays on the
+	 * CPU renderer, which is exactly what AppleCLCD composites.
+	 */
+	(void)owningTask;
+	(void)securityID;
+	(void)type;
+	(void)properties;
+	(void)handler;
+#endif
 	return kIOReturnNotReady;
 }
 
@@ -311,18 +422,98 @@ public:
 
 OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
 
+/*
+ * Size of the splash Apple logo for a given panel width.
+ *
+ * The asset is 194x237. The correct on-screen size is not a matter of taste:
+ * it is whatever iOS's own ProgressUI draws, because the kernel splash is
+ * supposed to hand over to that logo without the image visibly changing size.
+ *
+ * Measured from the first userland frame (B99):
+ *
+ *   OP2 FB: userland content bbox x 524..717 y 929..1165 in 1242x2208
+ *
+ * That is 194x237 pixels inside backboardd's 1242x2208 surface -- iOS draws
+ * the asset at 1x, not at the 3x the "194x237 @3x" comment used to imply.
+ * So the target width on any panel is panelW * 194 / 1242, which on this
+ * 480-wide panel is 75 px. The splash used to draw the raw 194 px, i.e. 2.6x
+ * too wide; an earlier attempt to copy the OnePlus 2's 194/1080 proportion
+ * gave 86 px, still 15% too large, because OP2's panel is a different width
+ * from iOS's render surface.
+ *
+ * op2fb_logo_w overrides the width in panel pixels.
+ *
+ * Shared by the splash renderer and drawProgressBar so the bar stays anchored
+ * under the logo at whatever size it ends up.
+ */
+static void
+op2_fb_logo_size(uint32_t panelW, uint32_t *outW, uint32_t *outH)
+{
+	uint32_t wantW = 0;
+
+	PE_parse_boot_argn("op2fb_logo_w", &wantW, sizeof(wantW));
+	if (wantW == 0) {
+		wantW = (uint32_t)(((uint64_t)panelW * APPLE_LOGO_WIDTH) / 1242);
+	}
+	if (wantW < 48) {
+		wantW = 48;
+	}
+	if (wantW > panelW) {
+		wantW = panelW;
+	}
+
+	*outW = wantW;
+	*outH = (uint32_t)(((uint64_t)APPLE_LOGO_HEIGHT * (uint64_t)wantW) / APPLE_LOGO_WIDTH);
+	if (*outH < 1) {
+		*outH = 1;
+	}
+}
+
+/*
+ * Vertical centre of the boot logo, as a fraction of panel height.
+ *
+ * From the same bbox: the logo spans y 929..1165 of 2208, so its centre sits
+ * at 1047/2208 = 47.4%. The old 850/1920 = 44.3% was OP2-calibrated and put
+ * our splash ~27 px too high on an 854-tall panel.
+ */
+static int32_t
+op2_fb_logo_center_y(uint32_t panelH)
+{
+	return (int32_t)(((uint64_t)panelH * 1047) / 2208);
+}
+
 void
 AppleCLCD::drawProgressBar(uint32_t percent)
 {
 	if (fPixels == 0) return;
 	uint8_t *fb = (uint8_t *)fPixels;
 
-	int32_t bar_w = 440;
-	int32_t bar_h = 12;
-	int32_t bx0 = (int32_t)(fWidth / 2) - (bar_w / 2); /* 540 - 220 = 320 */
-	int32_t by0 = 1030;
-	int32_t bx1 = bx0 + bar_w;                          /* 760 */
-	int32_t by1 = by0 + bar_h;                          /* 1042 */
+	/*
+	 * These were all calibrated for the OnePlus 2's 1080x1920 panel:
+	 * a 440-wide bar at y=1030. On our 480x854 panel y=1030 is past the
+	 * bottom edge, so the bar was drawn entirely off-screen and never
+	 * appeared. Anchor it to the logo instead of using literals: the logo
+	 * is a fixed 194x237 pixels, so its bottom edge is
+	 * logoCentre + 237/2, and on the OP2 the bar sat 62 px below that.
+	 */
+	int32_t bar_w = (int32_t)(((int64_t)fWidth * 440) / 1080);
+	int32_t bar_h = (int32_t)(((int64_t)fHeight * 12) / 1920);
+	if (bar_w > (int32_t)fWidth - 32) bar_w = (int32_t)fWidth - 32;
+	if (bar_w < 40) bar_w = 40;
+	if (bar_h < 6) bar_h = 6;
+
+	int32_t logoCenterY = op2_fb_logo_center_y(fHeight);
+	int32_t gapY = (int32_t)(((int64_t)fHeight * 62) / 1920);
+
+	/* Anchor under the logo at its actual (scaled) height, not the raw asset. */
+	uint32_t logoW_unused = 0, logoH_now = APPLE_LOGO_HEIGHT;
+	op2_fb_logo_size(fWidth, &logoW_unused, &logoH_now);
+	(void)logoW_unused;
+
+	int32_t bx0 = (int32_t)(fWidth / 2) - (bar_w / 2);
+	int32_t by0 = logoCenterY + ((int32_t)logoH_now / 2) + gapY;
+	int32_t bx1 = bx0 + bar_w;
+	int32_t by1 = by0 + bar_h;
 	if (percent > 100) percent = 100;
 	int32_t fill_x = bx0 + (bar_w * (int32_t)percent) / 100;
 
@@ -589,6 +780,18 @@ AppleCLCD::start(IOService *provider)
 		uint32_t mhz = op2_measure_cpu_mhz();
 		IOLog("OP2 CPU: effective clock ~%u MHz (A53 Fmax 1555; 0 = not measured)\n", mhz);
 	}
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/*
+	 * MSM8916: compile this whole clock/RPM block out.
+	 *
+	 * These are MSM8994's c0_pll (0xf9015000), c0_mux (0xf900d000) and APC0
+	 * SAW2 (0xf9065000). On MSM8916 those addresses are unrelated or secure
+	 * peripherals, so even the "read-only dump" below is a bad idea -- an
+	 * access to an unclocked or protected block is an external abort, i.e.
+	 * a panic. The CPU boost that follows is 8994-specific too (PM8994 S8
+	 * FTS2 + SAW2 VCTL + PLL0 super-turbo); there is no 8916 equivalent
+	 * here, so it is not started rather than started and aborted.
+	 */
 	{
 		/* READ-ONLY dump of the A53 clock tree and APC0 voltage controller,
 		 * to plan the 767 -> 1555 MHz bring-up from real register values. */
@@ -625,7 +828,46 @@ AppleCLCD::start(IOService *provider)
 			thread_deallocate(bth);
 		}
 	}
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
 	PE_current_console(&video);
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * MSM8916: PE_current_console carries no panel geometry on this board --
+	 * its console is the ramoops buffer (pe_serial.c), not a framebuffer.
+	 * Take the panel size from the disp0 node instead: it is the same
+	 * provider whose canvas-width/canvas-height backboardd's
+	 * IOMobileFramebuffer client reads, so the two cannot disagree.
+	 *
+	 * vivo Y21L panel is 480x854 and the ADT publishes exactly that.
+	 *
+	 * fPhys stays 0: the LK continuous-splash carveout is outside the
+	 * physmap on this part, so there is no scanout buffer we may publish.
+	 * The panel surface below is heap-backed instead -- enough for the
+	 * display stack to exist and for CoreAnimation to render into, which is
+	 * what __sb__mainDisplayConfiguration() actually needs.
+	 */
+	{
+		OSData *cw = OSDynamicCast(OSData, provider->getProperty("canvas-width"));
+		OSData *ch = OSDynamicCast(OSData, provider->getProperty("canvas-height"));
+		fWidth = (cw != NULL && cw->getLength() >= sizeof(uint32_t))
+		    ? *(const uint32_t *)cw->getBytesNoCopy() : 480;
+		fHeight = (ch != NULL && ch->getLength() >= sizeof(uint32_t))
+		    ? *(const uint32_t *)ch->getBytesNoCopy() : 854;
+	}
+	{
+		uint32_t ov = 0;
+		if (PE_parse_boot_argn("op2fb_w", &ov, sizeof(ov)) && ov >= 64) {
+			fWidth = ov;
+		}
+		if (PE_parse_boot_argn("op2fb_h", &ov, sizeof(ov)) && ov >= 64) {
+			fHeight = ov;
+		}
+	}
+	fPhys = 0;
+	fRowBytes = fWidth * 4;
+	IOLog("OP2 FB: msm8916 panel %ux%u stride=%u (heap-backed, no scanout)\n",
+	    fWidth, fHeight, fRowBytes);
+#else
 	fPhys = video.v_baseAddr;
 	fWidth = (uint32_t)video.v_width;
 	fHeight = (uint32_t)video.v_height;
@@ -636,7 +878,16 @@ AppleCLCD::start(IOService *provider)
 		fHeight = OP2_FB_DEFAULT_HEIGHT;
 		fRowBytes = OP2_FB_DEFAULT_ROWBYTES;
 	}
+#endif /* ARM64_BOARD_CONFIG_MSM8916 */
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	/*
+	 * MSM8994 MDSS. None of these addresses mean anything on MSM8916, and
+	 * ml_io_map of an unclocked or protected block faults on first access,
+	 * so the whole map-and-reprogram sequence is compiled out there. The
+	 * MSM8916 branch below leaves every pointer NULL, which makes each
+	 * present path take its software-only branch.
+	 */
 	volatile uint32_t *mmcc = (volatile uint32_t *)ml_io_map(0xfd8c0000, 0x6000);
 	fMdpCtl                 = (volatile uint32_t *)ml_io_map(0xfd902000, 0x1000);
 	volatile uint32_t *vig0 = (volatile uint32_t *)ml_io_map(0xfd905000, 0x1000);
@@ -755,10 +1006,126 @@ AppleCLCD::start(IOService *provider)
 			fMdpCtl[0x00 / 4] = 1 << 9; /* RGB0 stage BASE on LM0 */
 		}
 	}
+#else /* ARM64_BOARD_CONFIG_MSM8916 */
+	/*
+	 * MSM8916 MDSS.
+	 *
+	 * The register offsets are identical to MSM8994's -- only the block base
+	 * differs (0x1a00000 here vs 0xfd900000 there) -- so every address below
+	 * is OP2's with the base substituted. Cross-checked against upstream
+	 * msm8916.dtsi: mdss@1a00000, mdp@1a01000 (size 0x89000), dsi@1a98000.
+	 * The offset that clinches it is DSI0: OP2's 0xfd998000 maps to
+	 * 0x1a98000, which is exactly the dsi node's address.
+	 *
+	 * Opt-in: op2fb_scanout=1. Reading MDSS while its GDSC/clocks are off is
+	 * an external abort, i.e. a panic, so the software-only path stays the
+	 * default and this is enabled deliberately per run.
+	 */
+	fMdpCtl = NULL;
+	fMdpPP = NULL;
+	fDsi0 = NULL;
+	fActivePipe = NULL;
+	fPipeFlushBit = 0;
+	fPipeHasScaler = false;
+
+	{
+		int scanout = 0;
+		PE_parse_boot_argn("op2fb_scanout", &scanout, sizeof(scanout));
+		if (scanout) {
+			volatile uint32_t *vig0 = (volatile uint32_t *)ml_io_map(0x1a05000, 0x1000);
+			volatile uint32_t *rgb0 = (volatile uint32_t *)ml_io_map(0x1a15000, 0x1000);
+			volatile uint32_t *dma0 = (volatile uint32_t *)ml_io_map(0x1a25000, 0x1000);
+			fMdpCtl = (volatile uint32_t *)ml_io_map(0x1a02000, 0x1000);
+			fMdpPP = (volatile uint32_t *)ml_io_map(0x1a71000, 0x1000);
+			fDsi0 = (volatile uint32_t *)ml_io_map(0x1a98000, 0x1000);
+
+			/*
+			 * Which pipe did LK leave scanning out? SRC0 is at +0x14 and
+			 * holds the framebuffer address the bootloader programmed, so
+			 * this discovers both the pipe and the splash buffer without
+			 * having to know either in advance.
+			 */
+			struct {
+				const char *name;
+				volatile uint32_t *p;
+				uint32_t flushBit;
+				bool scaler;
+			} pipes[3] = {
+				{ "RGB0", rgb0, 1u << 3, false },
+				{ "VIG0", vig0, 1u << 0, true },
+				{ "DMA0", dma0, 1u << 6, false },
+			};
+			for (unsigned i = 0; i < 3; i++) {
+				if (pipes[i].p == NULL) {
+					IOLog("OP2 FB: msm8916 pipe %s unmapped\n", pipes[i].name);
+					continue;
+				}
+				uint32_t src0 = pipes[i].p[0x14 / 4];
+				uint32_t size = pipes[i].p[0x00 / 4];
+				uint32_t stride = pipes[i].p[0x24 / 4];
+				IOLog("OP2 FB: msm8916 pipe %s src0=0x%08x size=0x%08x stride=%u\n",
+				    pipes[i].name, src0, size, stride);
+				if (src0 != 0 && fActivePipe == NULL) {
+					fActivePipe = pipes[i].p;
+					fPipeFlushBit = pipes[i].flushBit;
+					fPipeHasScaler = pipes[i].scaler;
+					fPhys = src0;
+					op2_fb_pipe_name = pipes[i].name;
+					op2_fb_flush_bit = pipes[i].flushBit;
+					IOLog("OP2 FB: msm8916 active pipe is %s\n", pipes[i].name);
+				}
+			}
+
+			if (fActivePipe != NULL) {
+				/*
+				 * Retarget the pipe at our panel geometry and 32bpp BGRA,
+				 * keeping LK's framebuffer address. Same register writes as
+				 * the MSM8994 path, which is why the offsets carry over.
+				 */
+				fActivePipe[0x00 / 4] = (fHeight << 16) | fWidth;
+				fActivePipe[0x04 / 4] = (fHeight << 16) | fWidth;
+				fActivePipe[0x08 / 4] = 0;
+				fActivePipe[0x0c / 4] = (fHeight << 16) | fWidth;
+				fActivePipe[0x10 / 4] = 0;
+				fActivePipe[0x14 / 4] = (uint32_t)fPhys;
+				fActivePipe[0x24 / 4] = fRowBytes;
+				fActivePipe[0x30 / 4] = 0x000236ffu;
+				fActivePipe[0x34 / 4] = 0x03020001u;
+				if (fPipeHasScaler) {
+					fActivePipe[0x204 / 4] = 0;
+				}
+				__asm__ volatile("dsb sy" ::: "memory");
+				IOLog("OP2 FB: msm8916 scanout ON %ux%u stride=%u at 0x%llx flush=0x%x\n",
+				    fWidth, fHeight, fRowBytes, fPhys, fPipeFlushBit);
+			} else {
+				IOLog("OP2 FB: msm8916 no active pipe; software-only\n");
+				fPhys = 0;
+			}
+		} else {
+			IOLog("OP2 FB: msm8916 scanout disabled (op2fb_scanout=0)\n");
+		}
+	}
+#endif /* ARM64_BOARD_CONFIG_MSM8994 */
 
 	fLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * If the scanout probe found LK's framebuffer, render straight into it
+	 * so composited frames are what the pipe is reading. Otherwise fall back
+	 * to a heap buffer: CoreAnimation still gets a default surface, the
+	 * frames are just discarded instead of displayed.
+	 */
+	if (fPhys != 0) {
+		fSurface = op2_surface_create_physical(fPhys, fWidth, fHeight,
+		    fRowBytes, OP2_FB_FORMAT_BGRA);
+	} else {
+		fSurface = op2_surface_create_heap(fWidth, fHeight, fRowBytes,
+		    OP2_FB_FORMAT_BGRA);
+	}
+#else
 	fSurface = op2_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, OP2_FB_FORMAT_BGRA);
+#endif
 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
 	fWorkLoop = IOWorkLoop::workLoop();
 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
@@ -791,16 +1158,31 @@ AppleCLCD::start(IOService *provider)
 		bzero(fb, (size_t)fHeight * fRowBytes);
 
 		/* 2. Official Apple Retina Boot Logo from ProgressUI (194x237 @3x) */
-		int32_t lx0 = (int32_t)(fWidth / 2) - (APPLE_LOGO_WIDTH / 2);   /* 540 - 97 = 443 */
-		int32_t ly0 = 850 - (APPLE_LOGO_HEIGHT / 2);                    /* 850 - 118 = 732 */
+		/* Scaled to the panel by op2_fb_logo_size(); see the note there. */
+		int32_t logoW = APPLE_LOGO_WIDTH;
+		int32_t logoH = APPLE_LOGO_HEIGHT;
+		{
+			uint32_t lw = 0, lh = 0;
+			op2_fb_logo_size(fWidth, &lw, &lh);
+			logoW = (int32_t)lw;
+			logoH = (int32_t)lh;
+		}
+		int32_t lx0 = (int32_t)(fWidth / 2) - (logoW / 2);
+		int32_t logoCenterY = op2_fb_logo_center_y(fHeight);
+		int32_t ly0 = logoCenterY - (logoH / 2);
 
-		for (int32_t ly = 0; ly < APPLE_LOGO_HEIGHT; ly++) {
+		IOLog("OP2 FB: splash logo %dx%d (asset %dx%d) at %d,%d on %ux%u\n",
+		    logoW, logoH, APPLE_LOGO_WIDTH, APPLE_LOGO_HEIGHT, lx0, ly0, fWidth, fHeight);
+
+		for (int32_t ly = 0; ly < logoH; ly++) {
 			int32_t y = ly0 + ly;
 			if (y < 0 || y >= (int32_t)fHeight) continue;
 			uint32_t *row = (uint32_t *)(void *)(fb + (uint32_t)y * fRowBytes);
-			const uint8_t *alpha_row = &apple_logo_alpha[ly * APPLE_LOGO_WIDTH];
-			for (int32_t lx = 0; lx < APPLE_LOGO_WIDTH; lx++) {
-				uint8_t a = alpha_row[lx];
+			uint32_t sy = (uint32_t)(((uint64_t)ly * APPLE_LOGO_HEIGHT) / (uint64_t)logoH);
+			const uint8_t *alpha_row = &apple_logo_alpha[sy * APPLE_LOGO_WIDTH];
+			for (int32_t lx = 0; lx < logoW; lx++) {
+				uint32_t sx = (uint32_t)(((uint64_t)lx * APPLE_LOGO_WIDTH) / (uint64_t)logoW);
+				uint8_t a = alpha_row[sx];
 				if (a != 0) {
 					int32_t x = lx0 + lx;
 					if (x >= 0 && x < (int32_t)fWidth) {
@@ -885,6 +1267,12 @@ AppleCLCD::start(IOService *provider)
 	registerService();
 	IOLog("OP2 FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, flush every %u vsyncs, client-ui %s\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fFlushTicks, fClientUI ? "on" : "off");
+	/*
+	 * Printed here, next to the line above, so it survives the ring: the
+	 * probe's own IOLog happens far too early to reach the captured log.
+	 */
+	IOLog("OP2 FB: scanout pipe %s flushbit 0x%x double %s buf1 0x%llx\n",
+	    op2_fb_pipe_name, fPipeFlushBit, fDoubleBuffer ? "on" : "off", fBufPhys[1]);
 	op2_fb_instance = this;
 
 	/*
@@ -916,7 +1304,33 @@ AppleCLCD::start(IOService *provider)
 			accelerator->release();
 		}
 	} else {
-		IOLog("OP2 FB: metal disabled; using native CPU software rasterization\n");
+		/*
+		 * No Metal accelerator, but CoreAnimation still needs the two
+		 * bundle-name properties to exist.
+		 *
+		 * OP2 hit this as a hard SIGSEGV: SpringBoard's
+		 * _gfxInitializeLibrary queries the IORegistry for
+		 * IOGLESBundleName / IOGLESMetalBundleName, got NULL for both,
+		 * and died in CFStringGetLength(NULL)
+		 * (docs/milestone-16-phase6-springboard-metal-accelerated.md:26).
+		 * They fixed it by publishing the names from the accelerator.
+		 *
+		 * That left the impression the properties need an accelerator to
+		 * live on. They do not: the query is a registry search, so any
+		 * service carrying them satisfies it. Publishing them here keeps
+		 * the fix without registering an AGXAccelerator -- which matters,
+		 * because OP2 also documented the opposite failure: once a Metal
+		 * accelerator exists, CoreAnimation routes drawing to it, and with
+		 * no working PM4 encoder that yields entirely black frames
+		 * (docs/milestone-19-lockscreen-homescreen-verified.md:57).
+		 *
+		 * So: name present, no device behind it. CoreAnimation falls back
+		 * to the software path the framebuffer already implements.
+		 */
+		setProperty("IOGLESBundleName", "AGXGLDriver");
+		setProperty("IOGLESMetalBundleName", "AGXGLDriver");
+		IOLog("OP2 FB: metal disabled; published IOGLESBundleName=AGXGLDriver "
+		    "(no accelerator), using native CPU software rasterization\n");
 	}
 
 	return true;
@@ -948,9 +1362,33 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			}
 			tl_n++;
 		}
-		IOLog("OP2 FB TL min%llu: presents=%llu kicks=%llu shown=%u panel_nz=%u\n",
+		/*
+		 * panel_nz samples fPixels, but fPixels is only meaningful if the
+		 * pipe actually scans it out. With op2fb_scanout=1 the pipe may be
+		 * pointed straight at the presented surface instead (direct_phys),
+		 * in which case panel_nz reads a stale shadow buffer and a black
+		 * reading says nothing about what the user sees. B103 had
+		 * nz(surface)=456 alongside panel_nz=4, so print the three
+		 * addresses together and let the next run settle it.
+		 */
+		uint32_t tl_active = (op2_fb_instance->fActivePipe != NULL) ?
+		    op2_fb_instance->fActivePipe[0x14 / 4] : 0;
+		IOLog("OP2 FB TL min%llu: presents=%llu kicks=%llu shown=%u panel_nz=%u "
+		    "surface_nz=%u active=0x%08x direct=0x%llx fphys=0x%llx off=%d\n",
 		    count / 3600, op2_fb_present_count, op2_fb_kick_count,
-		    op2_fb_last_shown, tl_nz);
+		    op2_fb_last_shown, tl_nz, op2_fb_last_nz, tl_active,
+		    op2_fb_last_direct_phys, op2_fb_instance->fPhys,
+		    (int)op2_fb_instance->fPowerOff);
+		/*
+		 * Copy-path verdict. surf= is the presented surface geometry and
+		 * len= its memory length, so a bounds rejection is visible as
+		 * off + (h-1)*bpr + w*4 > len without needing another boot.
+		 */
+		IOLog("OP2 FB CP: copy=%llu skip_src=%llu skip_bounds=%llu "
+		    "surf=%ux%u bpr=%u off=0x%llx len=0x%llx dst_nz=%u\n",
+		    op2_fb_n_copy, op2_fb_n_skip_src, op2_fb_n_skip_bounds,
+		    op2_fb_dbg_w, op2_fb_dbg_h, op2_fb_dbg_bpr,
+		    op2_fb_dbg_off, op2_fb_dbg_len, op2_fb_dbg_dst_nz);
 	}
 
 	/* Animate authentic Apple boot progress bar smoothly until real userland UI takes over */
@@ -1128,14 +1566,30 @@ get32(const uint8_t *p, uint32_t off)
 }
 
 /*
- * Strided non-zero sample of a surface's pixels (every 8th pixel, capped).
- * Tells "userland renders blanks" apart from "kernel copies the wrong
- * memory". Fully bounds-checked; safe for any userland-created surface.
+ * Content extent of the most recent op2_fb_sample_nz() call.
+ *
+ * nz alone cannot tell the ProgressUI boot splash apart from a real lock
+ * screen. Measured: our splash logo (apple_logo_alpha at its raw 194x237,
+ * centred) samples nz~456, and OP2's genuine iOS 12 lock screen samples
+ * nz~618 on a black wallpaper (docs/milestone-19-lockscreen-homescreen-
+ * verified.md:84). Those two ranges overlap, so any threshold that rejects
+ * the logo also rejects the lock screen.
+ *
+ * What does separate them is where the content sits: the splash is one small
+ * blob in the vertical middle (bbox x 524..717 y 929..1165 of 1242x2208,
+ * i.e. 16% of the width), while a lock screen's clock and date span the
+ * upper area at most of the width. Tracking the extent costs nothing -- the
+ * sampler already visits these pixels.
  */
+static uint32_t op2_fb_samp_x0, op2_fb_samp_x1;
+static uint32_t op2_fb_samp_y0, op2_fb_samp_y1;
+
 static uint32_t
 op2_fb_sample_nz(OP2Surface *s, uint32_t cap)
 {
 	uint32_t nz = 0;
+	op2_fb_samp_x0 = 0xffffffffu; op2_fb_samp_x1 = 0;
+	op2_fb_samp_y0 = 0xffffffffu; op2_fb_samp_y1 = 0;
 	if (s == NULL) {
 		return 0;
 	}
@@ -1151,9 +1605,16 @@ op2_fb_sample_nz(OP2Surface *s, uint32_t cap)
 		const uint32_t *row = (const uint32_t *)(psrc + s->offset +
 		    (uint64_t)y * s->bytesPerRow);
 		for (uint32_t x = 0; x < s->width; x += 8) {
-			if ((row[x] & 0x00ffffff) != 0 && ++nz > cap) {
+			if ((row[x] & 0x00ffffff) == 0) {
+				continue;
+			}
+			if (++nz > cap) {
 				break;
 			}
+			if (x < op2_fb_samp_x0) op2_fb_samp_x0 = x;
+			if (x > op2_fb_samp_x1) op2_fb_samp_x1 = x;
+			if (y < op2_fb_samp_y0) op2_fb_samp_y0 = y;
+			if (y > op2_fb_samp_y1) op2_fb_samp_y1 = y;
 		}
 	}
 	return nz;
@@ -1540,6 +2001,58 @@ AppleCLCD::present(const uint8_t *rec)
 
 	uint32_t shown_nz = op2_fb_sample_nz(s, 5000);
 	op2_fb_last_nz = shown_nz;
+	/*
+	 * Snapshot the extent measured by the call above, so the digitizer can
+	 * tell the boot splash apart from a real lock screen. Copied here rather
+	 * than read from the sampler's statics because op2_fb_sample_nz is also
+	 * called on candidate surfaces elsewhere in this function.
+	 */
+	op2_fb_last_cx0 = op2_fb_samp_x0;
+	op2_fb_last_cx1 = op2_fb_samp_x1;
+	op2_fb_last_cy0 = op2_fb_samp_y0;
+	op2_fb_last_cy1 = op2_fb_samp_y1;
+	op2_fb_last_cw  = s->width;
+
+	/*
+	 * One-shot: measure the bounding box of the first full-screen userland
+	 * frame.
+	 *
+	 * The kernel splash draws apple_logo_alpha at its raw 194x237 pixels,
+	 * which on a 480-wide panel is 40% of the width -- visually far larger
+	 * than the logo iOS's own ProgressUI draws into its 1242x2208 surface.
+	 * The two are supposed to be the same asset at the same size so the
+	 * handoff is seamless; instead the screen visibly shrinks when userland
+	 * takes over.
+	 *
+	 * Measuring the real userland logo gives the exact size to draw the
+	 * splash at, rather than guessing a scale factor. Costs one 2.7 M-pixel
+	 * scan, once per boot.
+	 */
+	{
+		static bool sBBoxDone = false;
+		if (!sBBoxDone && shown_nz > 0 && s->width >= fWidth && s->height >= fHeight) {
+			uintptr_t base = s->kernelAddress();
+			if (base != 0) {
+				sBBoxDone = true;
+				uint32_t minx = s->width, maxx = 0, miny = s->height, maxy = 0, hits = 0;
+				for (uint32_t yy = 0; yy < s->height; yy++) {
+					const uint32_t *row = (const uint32_t *)(base + s->offset +
+					    (uint64_t)yy * s->bytesPerRow);
+					for (uint32_t xx = 0; xx < s->width; xx++) {
+						if ((row[xx] & 0x00FFFFFFu) != 0) {
+							if (xx < minx) minx = xx;
+							if (xx > maxx) maxx = xx;
+							if (yy < miny) miny = yy;
+							if (yy > maxy) maxy = yy;
+							hits++;
+						}
+					}
+				}
+				IOLog("OP2 FB: userland content bbox x %u..%u y %u..%u in %ux%u (%u px)\n",
+				    minx, maxx, miny, maxy, s->width, s->height, hits);
+			}
+		}
+	}
 
 	if (pc <= 10 || (pc % 30) == 0) {
 		setProperty("OP2PresentCount", pc, 64);
@@ -1659,6 +2172,29 @@ AppleCLCD::present(const uint8_t *rec)
 
 		uintptr_t src = s->kernelAddress();
 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+
+		/* Record what the copy path actually saw, for the late TL line. */
+		op2_fb_dbg_w = s->width;
+		op2_fb_dbg_h = s->height;
+		op2_fb_dbg_bpr = s->bytesPerRow;
+		op2_fb_dbg_off = (uint64_t)s->offset;
+		op2_fb_dbg_len = (s->memory != NULL) ? (uint64_t)s->memory->getLength() : 0;
+
+		/*
+		 * Evaluate the copy branch's silent guards here, independently of the
+		 * branch itself, so counting them cannot change control flow.
+		 */
+		if (src == 0 || bpe != 4 || dstPixels == 0) {
+			op2_fb_n_skip_src++;
+		}
+		if (s->memory != NULL && s->width > 0 && s->height > 0) {
+			uint64_t lastb = (uint64_t)s->offset +
+			    (uint64_t)(s->height - 1) * s->bytesPerRow +
+			    (uint64_t)s->width * 4;
+			if (lastb > s->memory->getLength()) {
+				op2_fb_n_skip_bounds++;
+			}
+		}
 		if (src != 0 && op2_gpu_renders() && s->memory != NULL && s->offset < s->memory->getLength()) {
 			uint64_t len = (uint64_t)s->bytesPerRow * s->height;
 			if (s->offset + len > s->memory->getLength())
@@ -1666,7 +2202,22 @@ AppleCLCD::present(const uint8_t *rec)
 			op2_civac((vm_offset_t)(src + s->offset), (vm_size_t)len);
 		}
 		if (src != 0 && bpe == 4 && dstPixels != 0) {
-			if (s->width == 1242 && s->height == 2208) {
+			op2_fb_n_copy++;
+			/*
+			 * The 54-block/20-pixel downsampler below is OP2-specific: it
+			 * maps a 1242x2208 render surface onto a 1080x1920 panel and
+			 * writes exactly 1080 pixels per row.
+			 *
+			 * It used to be selected on the SOURCE geometry alone. On the
+			 * vivo's 480x854 panel the source is also 1242x2208, so the
+			 * branch fired and wrote 1080 pixels into a 1920-BYTE (480 px)
+			 * row stride: a 2400-byte overrun per row that overwrote the
+			 * following rows and ran 2.4 KB past the end of the panel
+			 * buffer. Gate it on the destination too, and give every other
+			 * geometry a mapping that writes exactly fWidth pixels per row.
+			 */
+			if (s->width == 1242 && s->height == 2208 &&
+			    fWidth == 1080 && fHeight == 1920) {
 				static uint32_t sy_map[1920];
 				static bool maps_ready = false;
 				if (!maps_ready) {
@@ -1732,19 +2283,66 @@ AppleCLCD::present(const uint8_t *rec)
 					}
 				}
 			} else {
-				int32_t w = (int32_t)s->width;
-				int32_t h = (int32_t)s->height;
-				if (w > (int32_t)fWidth) w = (int32_t)fWidth;
-				if (h > (int32_t)fHeight) h = (int32_t)fHeight;
-				uint64_t last = (uint64_t)s->offset + (uint64_t)(h - 1) * s->bytesPerRow + (uint64_t)w * 4;
-				if (w > 0 && h > 0 && s->memory != NULL && last <= s->memory->getLength()) {
-					uint32_t line_bytes = (uint32_t)w * 4;
-					for (int32_t y = 0; y < h; y++) {
-						const void *src_line = (const void *)(src + s->offset + (uint64_t)y * s->bytesPerRow);
-						void *dst_line = (void *)(dstPixels + (uint64_t)y * fRowBytes);
-						memcpy(dst_line, src_line, line_bytes);
+				/*
+				 * Generic path. A render surface is almost always larger
+				 * than the panel, and cropping the top-left would show
+				 * only the corner of the UI (on a 480x854 panel that is
+				 * the top-left 39% x 39% of SpringBoard's 1242x2208
+				 * frame). Scale down by nearest-neighbour instead.
+				 *
+				 * Every store is bounded by fWidth, so this can never
+				 * overrun a row the way the OP2 block path did.
+				 */
+				uint64_t last = (uint64_t)s->offset +
+				    (uint64_t)(s->height - 1) * s->bytesPerRow +
+				    (uint64_t)s->width * 4;
+				if (s->width > 0 && s->height > 0 && s->memory != NULL &&
+				    last <= s->memory->getLength()) {
+					if (s->width > fWidth || s->height > fHeight) {
+						for (int32_t y = 0; y < (int32_t)fHeight; y++) {
+							uint32_t sy_coord = (uint32_t)(((uint64_t)y * s->height) / fHeight);
+							const uint32_t *src_row = (const uint32_t *)(src + s->offset +
+							    (uint64_t)sy_coord * s->bytesPerRow);
+							uint32_t *dst_row = (uint32_t *)(dstPixels + (uint64_t)y * fRowBytes);
+							for (int32_t x = 0; x < (int32_t)fWidth; x++) {
+								dst_row[x] = src_row[(uint32_t)(((uint64_t)x * s->width) / fWidth)];
+							}
+						}
+					} else {
+						uint32_t line_bytes = (uint32_t)s->width * 4;
+						for (int32_t y = 0; y < (int32_t)s->height; y++) {
+							const void *src_line = (const void *)(src + s->offset + (uint64_t)y * s->bytesPerRow);
+							void *dst_line = (void *)(dstPixels + (uint64_t)y * fRowBytes);
+							memcpy(dst_line, src_line, line_bytes);
+						}
 					}
 				}
+			}
+		}
+
+		/*
+		 * Diagnostic: sample what actually landed in the panel buffer.
+		 *
+		 * panel_nz is reported only once per boot, from the deadline dump,
+		 * so on its own it cannot distinguish "the copy wrote nothing"
+		 * from "the copy wrote, and something cleared the buffer later".
+		 * That ambiguity is exactly what made B95 hard to read.
+		 */
+		{
+			static uint32_t sDstLog = 0;
+			if (++sDstLog <= 6 || (sDstLog % 60) == 0) {
+				const uint32_t *dpx = (const uint32_t *)dstPixels;
+				uint64_t total = (uint64_t)fWidth * fHeight;
+				uint32_t dnz = 0, ns = 0;
+				for (uint64_t i = 0; i < total && ns < 2000; i += 997) {
+					if ((dpx[i] & 0x00FFFFFFu) != 0) {
+						dnz++;
+					}
+					ns++;
+				}
+				op2_fb_dbg_dst_nz = dnz;
+				IOLog("OP2 FB: copy %ux%u -> %ux%u stride %u dst_nz=%u/%u\n",
+				    s->width, s->height, fWidth, fHeight, fRowBytes, dnz, ns);
 			}
 		}
 
@@ -1865,6 +2463,9 @@ op2_fb_thumb(OP2Surface *s, uint64_t pc)
  */
 extern "C" uint32_t op2_fb_get_last_shown(void);
 extern "C" uint32_t op2_fb_get_last_nz(void);
+extern "C" uint32_t op2_fb_get_last_content_w(void);
+extern "C" uint32_t op2_fb_get_last_content_h(void);
+extern "C" uint32_t op2_fb_get_last_width(void);
 
 uint32_t
 op2_fb_get_last_shown(void)
@@ -1876,6 +2477,38 @@ uint32_t
 op2_fb_get_last_nz(void)
 {
 	return op2_fb_last_nz;
+}
+
+/*
+ * Horizontal / vertical extent of the content in the last presented frame.
+ *
+ * This is what distinguishes the ProgressUI boot splash from a real lock
+ * screen. The splash is a single 194x237 blob centred in a 1242-wide surface
+ * (16% of the width); a lock screen's clock and date span most of the width.
+ * Returns 0 when nothing was lit.
+ */
+uint32_t
+op2_fb_get_last_content_w(void)
+{
+	if (op2_fb_last_cx1 < op2_fb_last_cx0) {
+		return 0;
+	}
+	return op2_fb_last_cx1 - op2_fb_last_cx0 + 1;
+}
+
+uint32_t
+op2_fb_get_last_content_h(void)
+{
+	if (op2_fb_last_cy1 < op2_fb_last_cy0) {
+		return 0;
+	}
+	return op2_fb_last_cy1 - op2_fb_last_cy0 + 1;
+}
+
+uint32_t
+op2_fb_get_last_width(void)
+{
+	return op2_fb_last_cw;
 }
 
 extern "C" bool op2_fb_is_power_off(void);
@@ -2226,4 +2859,4 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	}
 	return ret;
 }
-#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+#endif /* ARM64_BOARD_CONFIG_MSM8994 || ARM64_BOARD_CONFIG_MSM8916 */
