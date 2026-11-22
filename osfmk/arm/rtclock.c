@@ -80,6 +80,42 @@ uint32_t absolute_time_validation = 0;
 #endif
 
 /*
+ * MAT monotonicity telemetry (see the check in mach_absolute_time below).
+ *
+ * The DEVELOPMENT-only assertion there used to panic when ml_get_timebase()
+ * went backwards. On MSM8916 it does go backwards, and the panic is worse
+ * than useless: it destroys the boot at the exact instant the evidence
+ * appears. B107 died at t=483 s with
+ *
+ *     mach_absolute_time returning non-monotonically increasing value 0x0
+ *     (old value 0x229377a49)
+ *
+ * i.e. ml_get_timebase() returned 0 after 483 s of correct values, so the run
+ * ended there instead of reaching its 600 s cap. Because B106's cap was 150 s
+ * the same event could never be seen, which is why it looked like a new bug.
+ *
+ * ml_get_timebase() is ml_get_hwclock() + cpu_base_timebase, and
+ * cpu_base_timebase is a single global (rtclock_base_abstime, arm64/cpu.c:711)
+ * shared by every CPU, so a sum of zero cannot come from the offset: the
+ * *hardware read* returned zero on whichever CPU made the call. This port
+ * reads CNTVCT_EL0 rather than CNTPCT_EL0 precisely because CNTPCT reads 0
+ * from non-secure EL1 on this part (machine_routines.c), which makes a
+ * reprogrammed CNTVOFF on a restarted CPU the prime suspect.
+ *
+ * So record the event instead of dying on it, clamp the return value so the
+ * rest of the kernel still sees a monotonic clock, and let op2_probe.c print
+ * the snapshot. That converts a fatal assertion into the measurement that
+ * decides the fix: clamp MAT, or repair secondary-CPU timer init.
+ */
+uint32_t op2_mat_bad_cnt;       /* how many regressions have been seen */
+uint32_t op2_mat_bad_cpumask;   /* bit N set = CPU N produced one */
+uint32_t op2_mat_bad_cpu;       /* CPU of the most advanced sample */
+uint64_t op2_mat_bad_new;       /* the value that came back (usually 0) */
+uint64_t op2_mat_bad_old;       /* the value it regressed from */
+uint64_t op2_mat_bad_hw;        /* ml_get_hwclock() at that moment */
+uint64_t op2_mat_bad_base;      /* cpu_base_timebase at that moment */
+
+/*
  * Configure the real-time clock device at boot
  */
 void
@@ -201,8 +237,31 @@ mach_absolute_time(void)
 		} while (attempts < MAX_TIMEBASE_TRIES && !OSCompareAndSwap64(old_absolute_time, new_absolute_time, &s_last_absolute_time));
 
 		if (attempts < MAX_TIMEBASE_TRIES && old_absolute_time > new_absolute_time) {
-			panic("mach_absolute_time returning non-monotonically increasing value 0x%llx (old value 0x%llx\n)\n",
-			    new_absolute_time, old_absolute_time);
+			cpu_data_t *cdp = getCpuDatap();
+			uint64_t    regressed_from = new_absolute_time;
+
+			op2_mat_bad_cnt++;
+			op2_mat_bad_cpu = cdp->cpu_number;
+			if (cdp->cpu_number < 32) {
+				op2_mat_bad_cpumask |= (1u << cdp->cpu_number);
+			}
+			/* Keep the most advanced sample: it says how late in the
+			 * boot the counter reset, which is the whole diagnosis. */
+			if (old_absolute_time >= op2_mat_bad_old) {
+				op2_mat_bad_old  = old_absolute_time;
+				op2_mat_bad_new  = regressed_from;
+				op2_mat_bad_hw   = ml_get_hwclock();
+				op2_mat_bad_base = cdp->cpu_base_timebase;
+			}
+			/*
+			 * Never hand a caller a clock that went backwards, and put
+			 * the floor back. The CAS in the loop above stored the bad
+			 * value; leaving it there would make every later read look
+			 * monotonic against a poisoned floor and hide the bug.
+			 */
+			new_absolute_time = old_absolute_time;
+			(void)OSCompareAndSwap64(regressed_from, old_absolute_time,
+			    &s_last_absolute_time);
 		}
 		return new_absolute_time;
 	} else {

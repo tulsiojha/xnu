@@ -58,6 +58,7 @@
 
 #include <kern/sched.h>
 #include <kern/sched_prim.h>
+#include <pexpert/pexpert.h>
 
 static boolean_t
     sched_traditional_use_pset_runqueue = FALSE;
@@ -236,8 +237,27 @@ sched_traditional_init(void)
 static void
 sched_traditional_with_pset_runqueue_init(void)
 {
+	int nopset = 0;
+
 	sched_timeshare_init();
-	sched_traditional_use_pset_runqueue = TRUE;
+
+	/*
+	 * OP2 (MSM8916 port): A/B switch for the run queue mode.
+	 *
+	 * In this mode sched_runq() returns the processor set run queue, so
+	 * every runnable thread lands in one shared queue and processors pull
+	 * from it. The boot wedges with threads parked in that queue while the
+	 * only CPU idles, so being able to fall back to per-processor run
+	 * queues at boot time separates "the pset dispatch path is broken"
+	 * from "something else is wrong".
+	 *
+	 * The flag has to be set here, before any processor or pset is
+	 * initialised: sched_traditional_processor_init() only initialises the
+	 * per-processor run queue when the flag is already FALSE, and moving
+	 * threads between queue styles after the fact is not safe.
+	 */
+	PE_parse_boot_argn("op2_nopset", &nopset, sizeof(nopset));
+	sched_traditional_use_pset_runqueue = (nopset == 0);
 }
 
 static void

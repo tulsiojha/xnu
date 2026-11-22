@@ -76,6 +76,32 @@ VivoInterruptController::start(IOService *provider)
 		return false;
 	}
 
+	/*
+	 * SGIs (interrupt IDs 0-15) are the only way one core can wake another
+	 * here, and GICv2 resets ISENABLER0 to zero -- every SGI disabled.
+	 * OP2CPU::signalCPU() pokes GICD_SGIR with SGI 1 for the scheduler's
+	 * cross-CPU wakeups, so if nothing ever enables SGI 1 that write lands
+	 * on a disabled line and is dropped without an error. The visible
+	 * symptom is a thread that has been handed a Mach message but never
+	 * becomes runnable, i.e. exactly the launchd/xpcproxy stall: the
+	 * message is delivered straight to the waiting thread (so the port
+	 * queue reads empty) but the wakeup IPI goes nowhere.
+	 *
+	 * Print the reset state and then enable all 16 SGIs. The LK bootloader
+	 * may have left some enabled, so the "before" value says whether this
+	 * was already handled elsewhere.
+	 */
+	if (msm8916_gic_dist_base != 0) {
+		volatile uint32_t *isen =
+		    (volatile uint32_t *)(msm8916_gic_dist_base + 0x0100);
+		uint32_t before = isen[0];
+
+		isen[0] = 0x0000FFFFU;
+		__asm__ volatile("dmb sy" ::: "memory");
+		IOLog("VivoInterruptController: ISENABLER0 before=0x%08x after=0x%08x\n",
+		    before, isen[0]);
+	}
+
 	registerService();
 	return true;
 }

@@ -1647,9 +1647,40 @@ ml_get_hwclock()
 	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
 	// "Reads of CNTPCT[_EL0] can occur speculatively and out of order relative
 	// to other instructions executed on the same processor."
+#if defined(ARM64_BOARD_CONFIG_MSM8916) || defined(ARM64_BOARD_CONFIG_MSM8994)
+	/*
+	 * Read the *virtual* counter, not the physical one.
+	 *
+	 * Every decrementer path in this port arms CNTV_TVAL_EL0, so the counter
+	 * that has to measure those intervals is CNTVCT_EL0. On MSM8916
+	 * CNTPCT_EL0 reads a constant 0 from non-secure EL1 (the secure monitor
+	 * does not grant EL1PCTEN), while CNTVCT_EL0 advances normally. B76
+	 * proves it from a single line: cntpct=0x0 in every sample, while the
+	 * same function's t= field, taken from CNTVCT, climbed 10 -> 80 s.
+	 *
+	 * A frozen mach_absolute_time() is silent and total. timer_intr()
+	 * compares queue deadlines against it, so no timer callout ever
+	 * expires: assert_wait_deadline(), IOSleep(), mach_msg timeouts and
+	 * every watchdog stop working at once. Worse, timer_resync_deadlines()
+	 * then keeps re-arming the same ~10 ms decrementer value faster than
+	 * the timer can reach zero, so the interrupt rate collapses too --
+	 * B76 shows ticks frozen at 329 with vtval pinned at 0x2eddb.
+	 *
+	 * The physical timer is also visibly dead here: CNTP_CTL reads 0x5
+	 * (ENABLE|ISTATUS, i.e. expired and never serviced) and its PPI 3
+	 * sits pending in GICD_ISPENDR forever.
+	 *
+	 * MSM8994 does allow CNTPCT, and CNTVOFF is 0 there, so CNTVCT equals
+	 * CNTPCT and this change is a no-op for the OnePlus 2 reference.
+	 */
+	__asm__ volatile ("isb\n"
+                          "mrs %0, CNTVCT_EL0"
+                          : "=r"(timebase));
+#else
 	__asm__ volatile ("isb\n"
                           "mrs %0, CNTPCT_EL0"
                           : "=r"(timebase));
+#endif
 
 	return timebase;
 }

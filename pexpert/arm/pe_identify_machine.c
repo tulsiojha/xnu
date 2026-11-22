@@ -362,7 +362,29 @@ volatile int op2_progress_suppress = 0;
 void
 op2_vtimer_set_decrementer(uint32_t dec_value)
 {
-	__asm__ volatile("msr CNTV_TVAL_EL0, %0" : : "r"((uint64_t)dec_value));
+	/*
+	 * Call accounting. If the decrementer is being written faster than
+	 * dec_value ticks can elapse, the timer never reaches zero and never
+	 * fires -- a livelock that looks exactly like a dead timer. B77 showed
+	 * CNTV_TVAL pinned at ~192000 (10 ms) with ISTATUS clear across 170 s,
+	 * which is only possible if something rewrites it at >100 Hz.
+	 */
+	static uint64_t op2_sd_calls = 0;
+	static uint32_t op2_sd_last = 0;
+	op2_sd_calls++;
+	op2_sd_last = dec_value;
+
+	/*
+	 * The write to CNTV_TVAL is deliberately at the *end* of this function,
+	 * not here.
+	 *
+	 * B78 sampled the timer right after arming it and therefore always saw
+	 * a healthy freshly-armed timer: vtval pinned at ~192000, ISTATUS
+	 * clear, PPI not pending. That is a property of the observation, not
+	 * of the timer. Arming last means the diagnostics below read whatever
+	 * state accumulated during the ~110 ms since the previous arm -- which
+	 * is the interval where an expiry and a lost interrupt would show up.
+	 */
 
 	if (!op2_deadline_parsed) {
 		op2_deadline_parsed = TRUE;
@@ -391,6 +413,87 @@ op2_vtimer_set_decrementer(uint32_t dec_value)
 		if (base == 0) {
 			base = op2_start_cycles;
 		}
+
+		/*
+		 * Timer/GIC health, sampled from the only code that still runs
+		 * once the timer dies.
+		 *
+		 * B74 lost the architected timer at tick 10: "timer tick: 10"
+		 * was the last one ever printed, the probe thread blocked in
+		 * IOSleep(5000) never woke again, and yet this function kept
+		 * being called for another 280 s because the scheduler invokes
+		 * it on every context switch. Any sampler that depends on a
+		 * timer is silent exactly when it is needed, so this one lives
+		 * here. kprintf is safe from this context -- the hard-cap panic
+		 * below already prints op2_cpu_dump_status() from the same
+		 * point and produced clean output in B74.
+		 *
+		 * The registers distinguish the plausible causes:
+		 *   CNTV_CTL.ENABLE=0      -> nothing re-armed the timer
+		 *   CNTV_CTL.ISTATUS=1     -> it fired and nobody acknowledged
+		 *   GICD_ISPENDR bit set   -> pending but never taken: CPU
+		 *                             interface masked, or one interrupt
+		 *                             is stuck active
+		 *   GICD_ISACTIVER bit set -> taken and never EOI'd
+		 *   DAIF.I=1               -> interrupts globally disabled
+		 */
+		{
+			extern uint64_t op2_timer_tick_count;
+			static uint64_t op2_hc_last = 0;
+			static int op2_hc_n = 0;
+
+			if (op2_hc_last == 0) {
+				op2_hc_last = now;
+			} else if (op2_hc_n < 40 &&
+			    (now - op2_hc_last) > (freq * 10ULL)) {
+				uint64_t ctl, tval, cval, cntpct, daif;
+				uint64_t pctl, ptval;
+				uint32_t hppir = 0, isp = 0, isa = 0, ise = 0;
+				volatile uint32_t *gicd = (volatile uint32_t *)op2_gic_dist_base;
+				volatile uint32_t *gicc = (volatile uint32_t *)op2_gic_cpu_base;
+
+				op2_hc_last = now;
+				op2_hc_n++;
+
+				__asm__ volatile("mrs %0, CNTV_CTL_EL0" : "=r"(ctl));
+				__asm__ volatile("mrs %0, CNTV_TVAL_EL0" : "=r"(tval));
+				__asm__ volatile("mrs %0, CNTV_CVAL_EL0" : "=r"(cval));
+				__asm__ volatile("mrs %0, CNTP_CTL_EL0" : "=r"(pctl));
+				__asm__ volatile("mrs %0, CNTP_TVAL_EL0" : "=r"(ptval));
+				__asm__ volatile("isb; mrs %0, CNTPCT_EL0" : "=r"(cntpct));
+				__asm__ volatile("mrs %0, DAIF" : "=r"(daif));
+				if (gicd != 0) {
+					isp = gicd[0x0200 / 4];      /* GICD_ISPENDR0 */
+					isa = gicd[0x0300 / 4];      /* GICD_ISACTIVER0 */
+					ise = gicd[0x0100 / 4];      /* GICD_ISENABLER0 */
+				}
+				if (gicc != 0) {
+					hppir = gicc[0x0018 / 4];    /* GICC_HPPIR */
+				}
+
+				op2_progress_suppress++;
+				{
+					extern uint64_t ml_get_timebase(void);
+					kprintf("OP2 H: t=%llus ticks=%llu vctl=0x%llx vtval=0x%x vcval=0x%llx pctl=0x%llx ptval=0x%x cntpct=0x%llx tb=0x%llx sd=%llu sdlast=%u daif=0x%llx hppir=%u isp=0x%x isa=0x%x ise=0x%x\n",
+					    (unsigned long long)((now - op2_start_cycles) /
+					    (freq ? freq : 1)),
+					    (unsigned long long)op2_timer_tick_count,
+					    (unsigned long long)ctl,
+					    (uint32_t)tval,
+					    (unsigned long long)cval,
+					    (unsigned long long)pctl,
+					    (uint32_t)ptval,
+					    (unsigned long long)cntpct,
+					    (unsigned long long)ml_get_timebase(),
+					    (unsigned long long)op2_sd_calls,
+					    op2_sd_last,
+					    (unsigned long long)daif,
+					    hppir & 0x3ff, isp, isa, ise);
+				}
+				op2_progress_suppress--;
+			}
+		}
+
 		/* Hard wall-clock cap: always ends the boot, regardless of progress. */
 		if (op2_maxboot_sec > 0 && now > op2_start_cycles &&
 		    (now - op2_start_cycles) > (freq * (uint64_t)op2_maxboot_sec)) {
@@ -440,6 +543,9 @@ op2_vtimer_set_decrementer(uint32_t dec_value)
 			panic("OP2: no console output for %u s; resetting\n", op2_deadline_sec);
 		}
 	}
+
+	/* Arm last -- see the comment at the top of this function. */
+	__asm__ volatile("msr CNTV_TVAL_EL0, %0" : : "r"((uint64_t)dec_value));
 }
 
 uint32_t
@@ -922,7 +1028,25 @@ pe_arm_init_timer(void *args)
 			/* Configure CPU interface */
 			gicc[0x0004 / 4] = 0xf0; /* PMR: unmask priority 0x80 */
 			gicc[0x0008 / 4] = 0;    /* BPR: binary point 0 */
-			gicc[0x0000 / 4] = 0xf;  /* CTLR: EnableGrp0, EnableGrp1, AckCtl, FIQEn */
+			/*
+			 * CTLR: EnableGrp0 | EnableGrp1 | AckCtl, and NOT FIQEn.
+			 *
+			 * This used to be 0xf, which also sets FIQEn (bit 3). The
+			 * vtimer is put in Group 1 above (IGROUPR0 bit 20), and
+			 * with FIQEn set, Group 1 interrupts are signalled as FIQ
+			 * instead of IRQ. That silently swallowed the timer: B76
+			 * and B78 both froze at ~320 ticks with the timer armed and
+			 * ISTATUS clear at every sample, while the system kept
+			 * running on the last time it had.
+			 *
+			 * Nothing in this port can handle an FIQ -- tbd_fiq_handler
+			 * is NULL for msm8994_funcs, and the arm64 vectors branch
+			 * to fleh_fiq/fleh_fiq_sp1, which are not defined anywhere
+			 * in this tree. LK's own known-good value here was 0x1,
+			 * i.e. FIQEn clear.
+			 */
+			gicc[0x0000 / 4] = 0x7;  /* CTLR: EnableGrp0, EnableGrp1, AckCtl */
+
 
 			/* Arm and enable CNTV */
 			uint32_t init_tick = (uint32_t)(gPEClockFrequencyInfo.timebase_frequency_hz / 100); /* 10ms */
@@ -952,8 +1076,22 @@ pe_arm_init_timer(void *args)
 	return 1;
 }
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
-void op2_secondary_cpu_init(void);
+/*
+ * Per-CPU timer bring-up for secondary CPUs.
+ *
+ * This was MSM8994-only, and that omission is what stalled the boot.
+ * GICD_ISENABLER0 and GICC_* are banked per CPU, so enabling the vtimer
+ * PPI from CPU 0 does nothing for CPU 1. Without this, CPU 1 came up with
+ * no vtimer interrupt at all -- and because the XNU timer queue lives in
+ * cpu_data (cpu_data_ptr->rtclock_timer), a thread that blocked on CPU 1
+ * left its timeout stranded in a queue that could never expire.
+ *
+ * B79 shows the result: the probe printed t=5s, completed that whole
+ * iteration, then never woke from IOSleep(5000). By t=20 the decrementer
+ * on CPU 0 was armed to DECREMENTER_MAX (vtval=0x7fdb622e) because its
+ * queue was empty, while the probe's timer sat unreachable on CPU 1.
+ */
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 
 void op2_secondary_cpu_init(void)
 {
@@ -979,7 +1117,10 @@ void op2_secondary_cpu_init(void)
 		volatile uint32_t *gicc = (volatile uint32_t *)op2_gic_cpu_base;
 		gicc[0x0004 / 4] = 0xf0;
 		gicc[0x0008 / 4] = 0;
-		gicc[0x0000 / 4] = 0xf;
+		/* 0x7, not 0xf: FIQEn must stay clear or the Group 1
+		 * vtimer is signalled as FIQ, which nothing here handles.
+		 * Must match the boot CPU's GICC_CTLR. */
+		gicc[0x0000 / 4] = 0x7;
 		__asm__ volatile("dmb sy" ::: "memory");
 		op2_ramoops_ap_write("APG4\n");
 	}

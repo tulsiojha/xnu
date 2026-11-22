@@ -842,7 +842,7 @@ static volatile struct op2_ramoops_buffer *g_ramoops_buf = NULL;
 #define VIVO_RAMOOPS_MAP_SIZE  0x00040000UL
 #endif
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 /* AP scratch pointer (B17): the console ring never touches bytes past
  * header + OP2_RAMOOPS_CAPACITY. The AP mirrors its progress crumbs
  * here (device mapping = uncached = DRAM-visible without cleaning),

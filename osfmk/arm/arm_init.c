@@ -552,7 +552,7 @@ arm_init_cpu(
 	 * valid. TPIDR_EL1 is 0 until this runs (B19 lesson). */
 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 	if (cpu_data_ptr != &BootCpuData) {
 		extern void op2_secondary_cpu_init(void);
 		op2_secondary_cpu_init();

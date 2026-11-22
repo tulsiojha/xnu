@@ -326,14 +326,22 @@ LEXT(LowExceptionVectorBase)
 .globl EXT(bootstrap_instructions)
 LEXT(bootstrap_instructions)
 #endif /* defined(KERNEL_INTEGRITY_KTRR)*/
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
+	/* AP entry point handed to firmware (PSCI_CPU_ON entry, or the SCM
+	 * boot address on MSM8916). It runs with MMU and caches off, so it
+	 * may only branch PC-relatively into the low-vector page, which is
+	 * linked VA == PA. LowResetVectorBase then matches MPIDR_EL1 Aff0
+	 * against CpuDataEntries and branches to that entry's
+	 * cpu_reset_handler (start_cpu), which turns the MMU on. */
 	.align 2
 	.globl EXT(op2_secondary_entry)
 LEXT(op2_secondary_entry)
 	msr		DAIFSet, #0xf
 	msr		SPSel, #1
 	b		EXT(LowResetVectorBase)
+#endif /* MSM8994 || MSM8916 */
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
 	/* AP mailbox scratch: MMU-off, position-independent, no stack.
 	 * Stores one magic to the mailbox and sleeps. The mailbox lives
 	 * in normal __DATA; the store address is PC-relative (adrp+add),

@@ -48,17 +48,13 @@ volatile uint64_t op2_ap_crumbs[8] __attribute__((aligned(64)));
  * Non-static: read by the gated parks in start.s. */
 volatile uint32_t op2_ap_parksel __attribute__((aligned(64)));
 /* Ramoops AP scratch (B17): survives resets; readable from recovery. */
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
 extern "C" volatile uint64_t *op2_ramoops_scratch(void);
-#endif
 
 
 extern "C" {
 extern int master_cpu;
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
 extern uintptr_t op2_secondary_entry;
 extern uintptr_t op2_ap_probe;
-#endif
 extern vm_address_t start_cpu_paddr;
 extern uint64_t cpu_ttep;
 extern void start_cpu(void);
@@ -66,6 +62,7 @@ extern void LowResetVectorBase(void);
 extern struct op2_cpu_data_entry CpuDataEntries[];
 extern struct op2_reset_handler_data ResetHandlerData;
 kern_return_t processor_start(processor_t processor);
+kern_return_t processor_shutdown(processor_t processor);
 vm_offset_t ml_static_vtop(vm_offset_t va);
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 void flush_dcache(vm_offset_t addr, unsigned size, boolean_t phys_flag);
@@ -152,10 +149,19 @@ op2_psci_call(uint64_t func, uint64_t a1, uint64_t a2, uint64_t a3)
 	register uint64_t x2 __asm__("x2") = a2;
 	register uint64_t x3 __asm__("x3") = a3;
 
+	/*
+	 * x1..x3 must be "+r" (read-write), not plain inputs. SMC is an
+	 * ordinary call into firmware and may return anything in the argument
+	 * registers, but an input-only constraint tells the compiler they are
+	 * preserved -- so a value it had parked in x1..x3 across this call
+	 * silently came back clobbered. B62 showed it: `mpidr` printed as 0
+	 * instead of 0x80000001, because firmware zeroed the register it was
+	 * living in.
+	 */
 	__asm__ volatile(
 		"smc #0\n"
-		: "+r"(x0)
-		: "r"(x1), "r"(x2), "r"(x3)
+		: "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+		:
 		: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
 		  "x13", "x14", "x15", "x16", "x17", "cc", "memory"
 	);
@@ -332,6 +338,7 @@ OP2CPU::startAll(void *arg __unused, wait_result_t result __unused)
 
 	uint32_t count = __atomic_load_n(&op2_cpus_registered, __ATOMIC_ACQUIRE);
 	if (count > target_cpus) count = target_cpus;
+	uint32_t online = 0;
 
 	for (uint32_t i = 0; i < count; i++) {
 		OP2CPU *cpu = __atomic_load_n(&op2_cpus[i], __ATOMIC_ACQUIRE);
@@ -353,9 +360,25 @@ OP2CPU::startAll(void *arg __unused, wait_result_t result __unused)
 		}
 		if (__atomic_load_n(&cpu->cpu_initialized, __ATOMIC_ACQUIRE) != 0) {
 			IOLog("OP2CPU(%u): came online successfully!\n", i);
+			online++;
 			if (i < OP2_MAX_CPUS) {
 				__atomic_store_n(&op2_ap_online[i], 1, __ATOMIC_RELEASE);
 			}
+		} else {
+			/*
+			 * processor_start() always reports success: arm64
+			 * cpu_start() discards PE_cpu_start()'s result and
+			 * returns KERN_SUCCESS unconditionally. A core that
+			 * never checked in is therefore still sitting in the
+			 * processor set in state PROCESSOR_RUNNING, and the
+			 * scheduler will keep handing it threads that can
+			 * never run (B61: cpus=4, one real core, launchd
+			 * queued at pri 37 on a run queue that idles). Take
+			 * it back out so the set describes reality.
+			 */
+			kern_return_t sr = processor_shutdown(cpu->machProcessor);
+			IOLog("OP2CPU(%u): core never came up; removed from processor set (rc=%d), %u online\n",
+			    i, sr, online);
 		}
 		/* Mailbox + ACC report (mailbox mode): invalidate our
 		 * stale-zero mailbox copy first (the AP wrote straight to
@@ -401,7 +424,7 @@ OP2CPU::startAll(void *arg __unused, wait_result_t result __unused)
 	if (op2_cpus[0]) {
 		op2_cpus[0]->cpusRunning();
 	}
-	IOLog("OP2CPU: all %u CPUs online and running!\n", count);
+	IOLog("OP2CPU: %u of %u CPUs online and running\n", online, count);
 	thread_terminate(current_thread());
 }
 
@@ -435,24 +458,183 @@ OP2CPU::quiesceCPU(void)
 }
 
 kern_return_t
-OP2CPU::startCPU(vm_offset_t /*start_paddr*/, vm_offset_t /*arg_paddr*/)
+OP2CPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
 {
 	IOLog("OP2CPU(%u): startCPU called!\n", cpu_num);
-
-#if !defined(ARM64_BOARD_CONFIG_MSM8994)
-	/* MSM8916 first bring-up runs cpu0 only (cpus=1). The secondary
-	 * path below is still the MSM8994 OP2/SCM sequence and has not
-	 * been ported; refuse rather than branch into it. */
-	if (cpu_num != (UInt32)master_cpu) {
-		IOLog("OP2CPU(%u): secondary bring-up not ported to MSM8916\n",
-		    cpu_num);
-		return KERN_FAILURE;
-	}
-	return KERN_SUCCESS;
-#else
 	if (cpu_num == (UInt32)master_cpu) {
 		return KERN_SUCCESS;
 	}
+
+#if !defined(ARM64_BOARD_CONFIG_MSM8994)
+	/*
+	 * MSM8916 secondary bring-up.
+	 *
+	 * The device tree advertises enable-method "qcom,arm-cortex-acc", and
+	 * B61 proved why: PSCI_VERSION (0x84000000) returns -1 here, so this
+	 * firmware has no PSCI at all. The working sequence is therefore the
+	 * Qualcomm one, the same shape the MSM8994 branch below uses:
+	 *
+	 *   1. SCM BOOT_SET_ADDR_MC tells TrustZone where a released core
+	 *      should start. cpu_start() passes NULL here by design; the
+	 *      platform supplies its own entry, and that entry is
+	 *      op2_secondary_entry, which runs MMU-off and branches into the
+	 *      low-vector page.
+	 *   2. The per-core ACC block is walked through its power/reset
+	 *      sequence: assert reset and clamp, gate the core, drop the
+	 *      memory clamp, drop the clamp, release reset, power up.
+	 *   3. SEV wakes it. It enters at op2_secondary_entry, matches its
+	 *      MPIDR against CpuDataEntries, and branches to start_cpu.
+	 *
+	 * PSCI is still probed first because it is cheap and, if a future
+	 * firmware enables it, it is the better contract.
+	 */
+	{
+		uint64_t mpidr = 0x80000000ULL | ((uint64_t)phys_id & 0xFFULL);
+		vm_offset_t boot_addr =
+		    ml_static_vtop((vm_offset_t)&op2_secondary_entry);
+		int64_t ver = op2_psci_call(0x84000000ULL, 0, 0, 0);
+		/*
+		 * PSCI returns a 32-bit status. NOT_SUPPORTED is -1 in 32 bits,
+		 * so it arrives as 0x00000000ffffffff, and testing `ver < 0` on
+		 * the 64-bit value sees +4294967295 instead. Sign-extend the low
+		 * word before deciding: B61 and B62 both fell through into a
+		 * pointless PSCI_CPU_ON because of this.
+		 */
+		int32_t v32 = (int32_t)(uint32_t)ver;
+		int64_t rc;
+
+		IOLog("OP2CPU(%u): PSCI_VERSION rc=0x%llx (%d)\n", cpu_num,
+		    (unsigned long long)ver, v32);
+		if (v32 >= 0) {
+			rc = op2_psci_call(0xC4000003ULL, mpidr,
+			    (uint64_t)boot_addr, 0);
+			IOLog("OP2CPU(%u): PSCI_CPU_ON mpidr=0x%llx entry=0x%lx rc=%lld\n",
+			    cpu_num, (unsigned long long)mpidr,
+			    (unsigned long)boot_addr, (long long)rc);
+			if ((int32_t)(uint32_t)rc == 0) {
+				return KERN_SUCCESS;
+			}
+		}
+		IOLog("OP2CPU(%u): PSCI absent, using qcom,arm-cortex-acc\n",
+		    cpu_num);
+
+		/* The AP enters with caches off, so the trampoline and the
+		 * reset-vector page must be in DRAM before it runs. cpu_start()
+		 * has already cleaned the data the AP reads. */
+		CleanPoC_DcacheRegion_Force((vm_offset_t)&op2_secondary_entry, 256);
+		CleanPoC_DcacheRegion_Force((vm_offset_t)&LowResetVectorBase, 16384);
+		__asm__ volatile("dsb sy; isb" ::: "memory");
+
+		/* 1. SCM: boot address for every CPU in every affinity level.
+		 * args[1..4] == ~0 is what the MSM8916 SMP implementations
+		 * pass; the MSM8994 branch instead targets a single core with
+		 * affinity masks, which this firmware rejects. */
+		{
+			struct scm_desc_32 desc;
+			int32_t src;
+
+			bzero(&desc, sizeof(desc));
+			desc.args[0] = (uint32_t)boot_addr;
+			desc.args[1] = ~0U;
+			desc.args[2] = ~0U;
+			desc.args[3] = ~0U;
+			desc.args[4] = ~0U;
+			desc.args[5] = 0x3;	/* AARCH64 | COLDBOOT */
+			desc.arginfo = 6;
+
+			src = op2_scm_call2_armv8_32(0x02000111, &desc);
+			if (src != 0) {
+				IOLog("OP2CPU(%u): SCM 32-bit boot-addr rc=%d, trying 64-bit\n",
+				    cpu_num, src);
+				src = op2_scm_call2_armv8_32(0x82000111, &desc);
+			}
+			if (src != 0) {
+				IOLog("OP2CPU(%u): ERROR SCM BOOT_SET_ADDR_MC failed rc=%d\n",
+				    cpu_num, src);
+				return KERN_FAILURE;
+			}
+			IOLog("OP2CPU(%u): SCM boot address set to PA 0x%lx\n",
+			    cpu_num, (unsigned long)boot_addr);
+		}
+
+		/* 2. ACC power/reset sequence. Per-core ACC blocks are 0x10000
+		 * apart, the first at 0xb088000 (cpu0), matching the
+		 * clock-controller@b088000/b098000/b0a8000/b0b8000 nodes and
+		 * their qcom,acc phandles. APCS_CPU_PWR_CTL is at +0x04 and
+		 * APC_PWR_GATE_CTL at +0x14. */
+		{
+			const vm_offset_t acc_phys =
+			    0xb088000UL + (vm_offset_t)phys_id * 0x10000UL;
+			volatile uint8_t *acc;
+			uint32_t v;
+
+#define OP2_ACC_PWR_CTL        0x04
+#define OP2_ACC_PWR_GATE_CTL   0x14
+#define OP2_ACC_CORE_PWRD_UP   0x80
+#define OP2_ACC_COREPOR_RST    0x20
+#define OP2_ACC_CORE_RST       0x10
+#define OP2_ACC_CORE_MEM_HS    0x08
+#define OP2_ACC_CORE_MEM_CLAMP 0x02
+#define OP2_ACC_CLAMP          0x01
+#define OP2_ACC_GDHS_EN        0x01
+
+			/* Breadcrumbs: B63 hung with CPU 0 inside this block for
+			 * core 2 (last line was "SCM boot address set", then the
+			 * probe stopped and the boot cap fired), so each step is
+			 * tagged to show exactly which access stalls. */
+			IOLog("OP2CPU(%u): ACC map begin 0x%lx\n", cpu_num,
+			    (unsigned long)acc_phys);
+			acc = (volatile uint8_t *)ml_io_map(acc_phys, 0x1000);
+			if (acc == NULL) {
+				IOLog("OP2CPU(%u): ERROR cannot map ACC 0x%lx\n",
+				    cpu_num, (unsigned long)acc_phys);
+				return KERN_FAILURE;
+			}
+			IOLog("OP2CPU(%u): ACC map ok, pwr_ctl before=0x%x\n",
+			    cpu_num,
+			    (unsigned)*(volatile uint32_t *)(acc + OP2_ACC_PWR_CTL));
+
+			/* Assert reset and clamp the core. */
+			v = OP2_ACC_CORE_RST | OP2_ACC_COREPOR_RST |
+			    OP2_ACC_CLAMP | OP2_ACC_CORE_MEM_CLAMP;
+			*(volatile uint32_t *)(acc + OP2_ACC_PWR_CTL) = v;
+			IOLog("OP2CPU(%u): ACC reset asserted (0x%x)\n",
+			    cpu_num, v);
+
+			/* Gate on, GDHS_CNT = 16 XO cycles. */
+			*(volatile uint32_t *)(acc + OP2_ACC_PWR_GATE_CTL) =
+			    OP2_ACC_GDHS_EN | (0x10U << 24);
+			IOLog("OP2CPU(%u): ACC gdhs on\n", cpu_num);
+			IODelay(2);
+
+			v &= ~OP2_ACC_CORE_MEM_CLAMP;
+			*(volatile uint32_t *)(acc + OP2_ACC_PWR_CTL) = v;
+			v |= OP2_ACC_CORE_MEM_HS;
+			*(volatile uint32_t *)(acc + OP2_ACC_PWR_CTL) = v;
+			IODelay(2);
+
+			v &= ~OP2_ACC_CLAMP;
+			*(volatile uint32_t *)(acc + OP2_ACC_PWR_CTL) = v;
+			IODelay(2);
+
+			/* Release reset, then power the core up. */
+			v &= ~(OP2_ACC_CORE_RST | OP2_ACC_COREPOR_RST);
+			*(volatile uint32_t *)(acc + OP2_ACC_PWR_CTL) = v;
+			v |= OP2_ACC_CORE_PWRD_UP;
+			*(volatile uint32_t *)(acc + OP2_ACC_PWR_CTL) = v;
+
+			__asm__ volatile("dsb sy" ::: "memory");
+			IOLog("OP2CPU(%u): ACC 0x%lx released (pwr_ctl=0x%x)\n",
+			    cpu_num, (unsigned long)acc_phys,
+			    (unsigned)*(volatile uint32_t *)(acc + OP2_ACC_PWR_CTL));
+		}
+
+		/* 3. Wake the released core. */
+		__asm__ volatile("sev; dsb sy; isb" ::: "memory");
+		IOLog("OP2CPU(%u): ACC release + SEV complete\n", cpu_num);
+		return KERN_SUCCESS;
+	}
+#else /* ARM64_BOARD_CONFIG_MSM8994 */
 
 	/* 0. The AP starts with MMU/caches off and reads from memory.
 	 * cpu_start() already cleaned all the DATA (CpuDataEntries,
@@ -617,6 +799,16 @@ OP2CPU::signalCPU(IOCPU *target)
 	if (target && op2_gic_dist_base != 0) {
 		uint32_t target_cpu = target->getCPUNumber();
 		uint32_t sgir = ((1U << target_cpu) << 16) | 1U; // SGI 1
+		/*
+		 * Log the first few. Whether this is called at all separates
+		 * "the scheduler never asks for a cross-CPU wakeup" from "it
+		 * asks and the SGI is dropped", and those need opposite fixes.
+		 */
+		static int sgir_logs = 0;
+		if (sgir_logs < 8) {
+			sgir_logs++;
+			IOLog("OP2CPU: SGIR -> cpu%u sgir=0x%x\n", target_cpu, sgir);
+		}
 		*(volatile uint32_t *)(op2_gic_dist_base + 0x0F00) = sgir;
 		__asm__ volatile("dmb sy" ::: "memory");
 	}

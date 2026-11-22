@@ -285,6 +285,7 @@ bitmap_t        sched_preempt_pri[BITMAP_LEN(NRQS)];
 
 const struct sched_dispatch_table *sched_current_dispatch = NULL;
 
+
 /*
  * Statically allocate a buffer to hold the longest possible
  * scheduler description string, as currently implemented.

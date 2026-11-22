@@ -650,9 +650,12 @@ cpu_start(int cpu)
 
 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 		/* The reset stub loads these through physical addresses with caches off.
-		 * Use VA range cleans to PoC. */
+		 * Use VA range cleans to PoC. This applies to MSM8916 exactly as it
+		 * does to MSM8994: the AP enters at op2_secondary_entry with MMU and
+		 * caches off, reads ResetHandlerData to find CpuDataEntries, and would
+		 * otherwise see whatever stale lines happened to reach DRAM. */
 		extern reset_handler_data_t ResetHandlerData;
 		extern uint64_t cpu_ttep;
 		extern sysreg_restore_t sysreg_restore;
