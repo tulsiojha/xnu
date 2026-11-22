@@ -2133,7 +2133,7 @@ op2_probe_thread(void *param __unused, wait_result_t wr __unused)
 				    op2_stat_deliv, op2_stat_twp, op2_stat_fault;
 				extern int op2_stat_last_sig;
 
-				kprintf("OP2 SIGSTAT: b157 t=%ds psig=%lu drop=%lu deliv=%lu twp=%lu fault=%lu last=%d\n",
+				kprintf("OP2 SIGSTAT: b158 t=%ds psig=%lu drop=%lu deliv=%lu twp=%lu fault=%lu last=%d\n",
 				    elapsed, op2_stat_psig, op2_stat_disc,
 				    op2_stat_deliv, op2_stat_twp, op2_stat_fault,
 				    op2_stat_last_sig);

@@ -3095,6 +3095,67 @@ op2_sb_capture_name(user_addr_t msg, char *out, int outn)
  * lock and named after dropping it, because proc_name_kdp() takes proc locks
  * and mixing the two lock orders is how a diagnostic becomes a deadlock.
  */
+/*
+ * Port -> last known owner name.
+ *
+ * B157 showed the limit of naming at send time. SpringBoard's parked request
+ * goes to a port whose receiver space has no task left in the task list, so
+ * op2_name_space_task() can only report <gone>: the corpse had already been
+ * reaped. The name did exist earlier -- the port was alive when SpringBoard
+ * first obtained a send right to it -- but the ring only holds 8 sends and the
+ * last live send to that port is older than that.
+ *
+ * So remember the owner for every port a send resolved successfully, keyed on
+ * the port *pointer*. The pointer is stable for the life of the port; the
+ * mach port name is not, because names are reused after deallocation. When a
+ * later send to the same port finds no task, report <was:NAME> from here.
+ *
+ * 24 slots is comfortably more than the number of distinct services
+ * SpringBoard sends to in a boot, and a hit refreshes in place so a
+ * long-lived correspondent cannot be evicted by a chatty one.
+ */
+#define OP2_SB_OC 24
+static volatile uint64_t op2_sb_oc_port[OP2_SB_OC];
+static volatile char     op2_sb_oc_name[OP2_SB_OC][24];
+static volatile uint32_t op2_sb_oc_pos;
+
+static void
+op2_sb_oc_put(uint64_t portp, const char *nm)
+{
+	uint32_t i, p;
+
+	if (portp == 0 || nm == NULL || nm[0] == '\0' || nm[0] == '<') {
+		return;
+	}
+	for (i = 0; i < OP2_SB_OC; i++) {
+		if (op2_sb_oc_port[i] == portp) {
+			strlcpy((char *)op2_sb_oc_name[i], nm,
+			    sizeof(op2_sb_oc_name[i]));
+			return;
+		}
+	}
+	p = op2_sb_oc_pos;
+	if (p >= OP2_SB_OC) {
+		p = 0;
+	}
+	strlcpy((char *)op2_sb_oc_name[p], nm, sizeof(op2_sb_oc_name[p]));
+	op2_sb_oc_port[p] = portp;
+	op2_sb_oc_pos = (p + 1) % OP2_SB_OC;
+}
+
+static const char *
+op2_sb_oc_get(uint64_t portp)
+{
+	uint32_t i;
+
+	for (i = 0; i < OP2_SB_OC; i++) {
+		if (op2_sb_oc_port[i] == portp && op2_sb_oc_name[i][0] != '\0') {
+			return (const char *)op2_sb_oc_name[i];
+		}
+	}
+	return NULL;
+}
+
 static void
 op2_sb_capture_dst(uint32_t rmt, char *out, int outn)
 {
@@ -3103,6 +3164,7 @@ op2_sb_capture_dst(uint32_t rmt, char *out, int outn)
 	task_t self, owner = TASK_NULL;
 	ipc_space_t rcv_space = IS_NULL;
 	ipc_entry_t e;
+	uint64_t portp = 0;
 
 	out[0] = '\0';
 	if (rmt == 0 || rmt == MACH_PORT_NULL) {
@@ -3117,6 +3179,7 @@ op2_sb_capture_dst(uint32_t rmt, char *out, int outn)
 	if (e != IE_NULL && e->ie_object != IO_NULL) {
 		ipc_port_t pp = (ipc_port_t)e->ie_object;
 
+		portp = (uint64_t)(uintptr_t)pp;
 		if (pp->ip_receiver == IS_NULL) {
 			strlcpy(out, "<dead>", outn);
 		} else if (pp->ip_receiver == ipc_space_kernel) {
@@ -3150,7 +3213,22 @@ op2_sb_capture_dst(uint32_t rmt, char *out, int outn)
 		task_deallocate(owner);
 	} else if (rcv_space != IS_NULL) {
 		op2_name_space_task_extern(rcv_space, out, outn);
-		if (out[0] == '\0') {
+	}
+
+	/*
+	 * A real name refreshes the cache. Anything else -- empty, <dead>,
+	 * <gone>, <kspace> -- is upgraded to the last name this port was seen
+	 * under, if one was ever recorded. That is what turns an unnameable
+	 * destination into "the service that used to own this port".
+	 */
+	if (out[0] != '\0' && out[0] != '<') {
+		op2_sb_oc_put(portp, out);
+	} else if (portp != 0) {
+		const char *was = op2_sb_oc_get(portp);
+
+		if (was != NULL) {
+			snprintf(out, outn, "<was:%s>", was);
+		} else if (out[0] == '\0') {
 			strlcpy(out, "<gone>", outn);
 		}
 	}
