@@ -729,6 +729,21 @@ op2_name_space_task(ipc_space_t is, char *nm, int n)
 	task_deallocate(found);
 }
 
+/*
+ * Non-static entry point for sleh.c's send trace.
+ *
+ * That trace runs in SpringBoard's syscall context and wants to name the
+ * destination of a send whose receiver has already been torn down. It cannot
+ * call the above directly while holding its own IPC space lock -- this
+ * function takes tasks_threads_lock, and nesting the two is how a diagnostic
+ * becomes a deadlock -- so it drops its lock first and calls through here.
+ */
+void
+op2_name_space_task_extern(ipc_space_t is, char *nm, int n)
+{
+	op2_name_space_task(is, nm, n);
+}
+
 static void
 op2_port_report(const char *tag, uint64_t wq, ipc_port_t pp)
 {
@@ -2118,7 +2133,7 @@ op2_probe_thread(void *param __unused, wait_result_t wr __unused)
 				    op2_stat_deliv, op2_stat_twp, op2_stat_fault;
 				extern int op2_stat_last_sig;
 
-				kprintf("OP2 SIGSTAT: b156 t=%ds psig=%lu drop=%lu deliv=%lu twp=%lu fault=%lu last=%d\n",
+				kprintf("OP2 SIGSTAT: b157 t=%ds psig=%lu drop=%lu deliv=%lu twp=%lu fault=%lu last=%d\n",
 				    elapsed, op2_stat_psig, op2_stat_disc,
 				    op2_stat_deliv, op2_stat_twp, op2_stat_fault,
 				    op2_stat_last_sig);

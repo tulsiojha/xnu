@@ -3099,7 +3099,9 @@ static void
 op2_sb_capture_dst(uint32_t rmt, char *out, int outn)
 {
 	extern void proc_name_kdp(task_t t, char *buf, int size);
+	extern void op2_name_space_task_extern(ipc_space_t is, char *nm, int n);
 	task_t self, owner = TASK_NULL;
+	ipc_space_t rcv_space = IS_NULL;
 	ipc_entry_t e;
 
 	out[0] = '\0';
@@ -3124,6 +3126,21 @@ op2_sb_capture_dst(uint32_t rmt, char *out, int outn)
 		} else if (pp->ip_receiver->is_task != TASK_NULL) {
 			owner = pp->ip_receiver->is_task;
 			task_reference(owner);
+		} else {
+			/*
+			 * is_task is cleared while the owning task is torn
+			 * down, but its space is still unique and the task is
+			 * still on the task list until it is reaped. Hand the
+			 * space out and resolve it after dropping the space
+			 * lock, so this never nests the space lock inside
+			 * tasks_threads_lock (or the reverse).
+			 *
+			 * This is the case that made every B15x dump say
+			 * dstowner=[]: the peer SpringBoard is waiting on has
+			 * already exited by the time the send is traced, so
+			 * the name was never recoverable from is_task alone.
+			 */
+			rcv_space = pp->ip_receiver;
 		}
 	}
 	is_read_unlock(self->itk_space);
@@ -3131,6 +3148,11 @@ op2_sb_capture_dst(uint32_t rmt, char *out, int outn)
 	if (owner != TASK_NULL) {
 		proc_name_kdp(owner, out, outn);
 		task_deallocate(owner);
+	} else if (rcv_space != IS_NULL) {
+		op2_name_space_task_extern(rcv_space, out, outn);
+		if (out[0] == '\0') {
+			strlcpy(out, "<gone>", outn);
+		}
 	}
 }
 
