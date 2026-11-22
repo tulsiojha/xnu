@@ -13,6 +13,10 @@
 #include <sys/kauth.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
+#include <sys/vfs_context.h>
+#include <sys/uio.h>
+#include <sys/uio_internal.h>
+#include <sys/dirent.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/socketvar.h>
@@ -246,3 +250,118 @@ op2_amfi_policy_register(void)
 	printf("OP2 MAC: policy register '%s' -> %s (err=%d, handle=%u)\n",
 	       op2_quarantine_mac_conf.mpc_name, err ? "FAILED" : "OK", err, (unsigned int)op2_quarantine_mac_handle);
 }
+
+/*
+ * Resolve a handful of paths and report the errno for each.
+ *
+ * B81 showed launchd failing to exec 22 daemons with "2: No such file or
+ * directory", including SpringBoard and powerd. That message does not say
+ * whether the file is genuinely absent or whether the on-device HFS driver
+ * (bsd/op2_hfs) simply cannot traverse to it, and those two answers lead to
+ * completely different work: staging files versus fixing the filesystem.
+ *
+ * Walking one path component at a time separates them. The first component
+ * that fails names the culprit:
+ *
+ *   /System/Library/CoreServices fails          -> the volume layout itself
+ *   .../CoreServices ok, .../SpringBoard.app bad -> directory entry problem
+ *   .../SpringBoard.app ok, .../SpringBoard bad  -> the file is really absent
+ *
+ * /sbin/launchd and /usr/libexec/xpcproxy are controls: both are known to
+ * have executed by this point, so they must resolve, proving the mechanism.
+ */
+/*
+ * List a directory so we can tell "absent" from "present but unresolvable".
+ *
+ * B83 showed /System/Library/CoreServices, Frameworks, PrivateFrameworks,
+ * Extensions, Fonts and PreferenceBundles all returning ENOENT while
+ * LaunchDaemons and Caches (their siblings) resolved. Two explanations fit:
+ * those trees were never staged, or bsd/op2_hfs cannot look them up even
+ * though they are there. Reading the parent's catalog answers it: if the
+ * name is in the listing but lookup fails, the driver is at fault; if the
+ * name is missing from the listing, the rootfs really does lack it.
+ */
+static char op2_ls_buf[8192];
+
+static void
+op2_list_dir(const char *path, vfs_context_t ctx)
+{
+	vnode_t dvp = NULLVP;
+	uio_t auio;
+	int err, eofflag = 0, numdirent = 0;
+	long used;
+	int pos = 0, shown = 0;
+
+	err = vnode_lookup(path, 0, &dvp, ctx);
+	if (err != 0) {
+		printf("OP2 LS: %s -> %d\n", path, err);
+		return;
+	}
+
+	auio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+	if (auio == NULL) {
+		vnode_put(dvp);
+		printf("OP2 LS: %s no uio\n", path);
+		return;
+	}
+	uio_addiov(auio, (uintptr_t)op2_ls_buf, sizeof(op2_ls_buf));
+
+	err = VNOP_READDIR(dvp, auio, 0, &eofflag, &numdirent, ctx);
+	used = (long)sizeof(op2_ls_buf) - (long)uio_resid(auio);
+	uio_free(auio);
+	vnode_put(dvp);
+
+	printf("OP2 LS: %s -> %d, %ld bytes, %d entries\n",
+	    path, err, used, numdirent);
+
+	while (pos + 12 <= (int)used && shown < 60) {
+		struct dirent *dp = (struct dirent *)(void *)(op2_ls_buf + pos);
+
+		if (dp->d_reclen == 0) {
+			break;
+		}
+		printf("OP2 LS:   %.*s\n", (int)dp->d_namlen, dp->d_name);
+		pos += dp->d_reclen;
+		shown++;
+	}
+}
+
+void op2_rootfs_probe(void);
+
+void
+op2_rootfs_probe(void)
+{
+	static const char *paths[] = {
+		"/System/Library",
+		"/System/Library/LaunchDaemons",
+		"/System/Library/Caches",
+		"/System/Library/CoreServices",
+		"/System/Library/Frameworks",
+		"/System/Library/PrivateFrameworks",
+		NULL
+	};
+	vfs_context_t ctx;
+	int i;
+
+	ctx = vfs_context_create(NULL);
+	if (ctx == NULL) {
+		printf("OP2 FS: no vfs context\n");
+		return;
+	}
+
+	for (i = 0; paths[i] != NULL; i++) {
+		vnode_t vp = NULLVP;
+		int err;
+
+		err = vnode_lookup(paths[i], 0, &vp, ctx);
+		printf("OP2 FS: %s -> %d\n", paths[i], err);
+		if (err == 0 && vp != NULLVP) {
+			vnode_put(vp);
+		}
+	}
+
+	op2_list_dir("/System/Library", ctx);
+
+	vfs_context_rele(ctx);
+}
+

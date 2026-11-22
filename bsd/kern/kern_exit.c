@@ -739,6 +739,45 @@ int
 abort_with_payload(struct proc *cur_proc, struct abort_with_payload_args *args,
     __unused void *retval)
 {
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * OP2: recover the crash message before it is lost.
+	 *
+	 * B143 showed why this is needed. mobileactivationd dies 32 times in one
+	 * boot at the SAME instruction, which otool resolves to the `brk #0x1`
+	 * that follows `bl __os_crash` -- the compiler's unreachable terminator.
+	 * Reaching it means __os_crash returned, and it returns because this
+	 * function only *signals* SIGABRT and then returns 0 (see below); if the
+	 * signal has not been delivered before the caller's next instruction,
+	 * the thread runs on into the trap and dies with SIGTRAP instead.
+	 *
+	 * That race is why the same path shows up as `sig 6` for mediaserverd
+	 * and `sig 5` for mobileactivationd. The practical cost is that every
+	 * fatal error in this port is recorded as an anonymous trap, so the
+	 * reason is unrecoverable after the fact.
+	 *
+	 * reason_string is that reason, and it is a user pointer we can still
+	 * read here. Log it, bounded, before signalling.
+	 */
+	{
+		char op2msg[160];
+		size_t op2len = 0;
+
+		op2msg[0] = '\0';
+		if (args->reason_string != 0) {
+			(void)copyinstr(args->reason_string, op2msg,
+			    sizeof(op2msg) - 1, &op2len);
+			op2msg[sizeof(op2msg) - 1] = '\0';
+		}
+		printf("OP2 OSCRSH: pid=%d[%s] ns=%u code=0x%llx sz=%u msg=%s\n",
+		    cur_proc->p_pid,
+		    (*cur_proc->p_name ? cur_proc->p_name : "?"),
+		    args->reason_namespace,
+		    (unsigned long long)args->reason_code,
+		    args->payload_size, op2msg);
+	}
+#endif
+
 	abort_with_payload_internal(cur_proc, args->reason_namespace,
 	    args->reason_code, args->payload, args->payload_size,
 	    args->reason_string, args->reason_flags, 0);
@@ -750,6 +789,35 @@ int
 os_fault_with_payload(struct proc *cur_proc,
     struct os_fault_with_payload_args *args, __unused int *retval)
 {
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * The last candidate syscall for __os_crash. It shares
+	 * abort_with_payload_internal() but takes the USER_FAULT branch, which
+	 * converts the call into a simulated EXC_GUARD instead of a SIGABRT --
+	 * so it cannot explain the SIGTRAP, but it costs four lines to rule out
+	 * and it is the only remaining way a fatal payload reaches the kernel.
+	 */
+	{
+		char op2msg[160];
+		size_t op2len = 0;
+
+		op2msg[0] = '\0';
+		if (args->reason_string != 0) {
+			(void)copyinstr(args->reason_string, op2msg,
+			    sizeof(op2msg) - 1, &op2len);
+			op2msg[sizeof(op2msg) - 1] = '\0';
+		}
+		extern unsigned long op2_stat_fault;
+		op2_stat_fault++;
+		printf("OP2 FAULT: pid=%d[%s] ns=%u code=0x%llx sz=%u faults=%u msg=%s\n",
+		    cur_proc->p_pid,
+		    (*cur_proc->p_name ? cur_proc->p_name : "?"),
+		    args->reason_namespace,
+		    (unsigned long long)args->reason_code,
+		    args->payload_size, cur_proc->p_user_faults, op2msg);
+	}
+#endif
+
 	return abort_with_payload_internal(cur_proc, args->reason_namespace,
 	           args->reason_code, args->payload, args->payload_size,
 	           args->reason_string, args->reason_flags, OS_REASON_IFLAG_USER_FAULT);

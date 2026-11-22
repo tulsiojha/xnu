@@ -498,6 +498,32 @@ ipc_mqueue_send(
 {
 	int wresult;
 
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * OP2: count arrivals on a watched port.
+	 *
+	 * The whole SpringBoard stall reduces to one question that no amount of
+	 * port-object introspection can answer reliably: does anything ever
+	 * arrive on the port it is waiting on? The port's fields are ambiguous
+	 * -- `ip_receiver` is a union that reads as `data.destination` for a
+	 * send-once right, which made an earlier reading look like a stranded
+	 * message when it may not have been one. Counting is not ambiguous.
+	 *
+	 * The paired receipt counter lives in ipc_mqueue_select_on_thread(),
+	 * so an armed port reports both "was it handed a message" and "did
+	 * anyone take it". Only counters are touched here -- no kprintf, which
+	 * would take the console lock once per message inside the IPC path.
+	 */
+	{
+		extern int op2_watch_active;
+		extern void op2_watch_send(ipc_port_t pp, ipc_kmsg_t kmsg);
+
+		if (__improbable(op2_watch_active)) {
+			op2_watch_send(ip_from_mq(mqueue), kmsg);
+		}
+	}
+#endif
+
 	/*
 	 *  Don't block if:
 	 *	1) We're under the queue limit.
@@ -860,6 +886,32 @@ ipc_mqueue_post(
 		    !(receiver->ith_option & MACH_RCV_LARGE)) {
 			receiver->ith_kmsg = kmsg;
 			receiver->ith_seqno = mqueue->imq_seqno++;
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+			/*
+			 * OP2: the second receipt path.
+			 *
+			 * This is a genuine delivery -- the message goes straight
+			 * into a blocked receiver's ith_kmsg and never touches the
+			 * queue, so it does NOT pass through
+			 * ipc_mqueue_select_on_thread(). Counting only that
+			 * function would report rcv=0 for a port whose messages
+			 * are all delivered this way, which is precisely the
+			 * "receiver is asleep, sender hands it the message"
+			 * pattern a blocked daemon produces.
+			 *
+			 * Without this hook the receipt counter would have
+			 * "proved" launchd was ignoring its ports while it was in
+			 * fact being handed messages directly.
+			 */
+			{
+				extern int op2_watch_active;
+				extern void op2_watch_recv(ipc_port_t pp);
+
+				if (__improbable(op2_watch_active)) {
+					op2_watch_recv(ip_from_mq(mqueue));
+				}
+			}
+#endif
 #if MACH_FLIPC
 			mach_node_t node = kmsg->ikm_node;
 #endif
@@ -1322,6 +1374,30 @@ ipc_mqueue_select_on_thread(
 	}
 
 	ipc_kmsg_rmqueue(&port_mq->imq_messages, kmsg);
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * OP2: count receipts on a watched port.
+	 *
+	 * This is the only place a message is genuinely taken off a port's
+	 * queue, so it is the only place a "received" counter can be honest.
+	 * Placing it in ipc_mqueue_receive() instead would count *attempts*:
+	 * a receiver that blocks on an empty queue, and is later woken, would
+	 * be counted without ever having taken anything.
+	 *
+	 * Note this is reached only on the non-peek path with a message
+	 * actually selected, so a peeking receiver (MACH_PEEK_MSG) does not
+	 * inflate it -- and port_mq is always a port queue here, never a set,
+	 * so ip_from_mq() is well-defined.
+	 */
+	{
+		extern int op2_watch_active;
+		extern void op2_watch_recv(ipc_port_t pp);
+
+		if (__improbable(op2_watch_active)) {
+			op2_watch_recv(ip_from_mq(port_mq));
+		}
+	}
+#endif
 #if MACH_FLIPC
 	if (MACH_NODE_VALID(kmsg->ikm_node) && FPORT_VALID(port_mq->imq_fport)) {
 		flipc_msg_ack(kmsg->ikm_node, port_mq, TRUE);

@@ -3635,6 +3635,111 @@ fg_vn_data_free(void *fgvndata)
  *
  * XXX Need to implement uid, gid
  */
+/*
+ * Failed-open ring.
+ *
+ * B109 pinned lsd's death to a NULL FILE*:
+ *
+ *     USER_FATAL_ABORT pid=497[lsd] pc=libsystem_c+0x3f09c far=0x68
+ *     [pc]=0xf9403668   ->  ldr x8, [x19, #0x68]   with x19 = 0
+ *
+ * Symbol lookup against the dyld cache named the frames: the faulting
+ * function is _flockfile and its caller is _fileno, whose argument is passed
+ * straight through. So lsd calls fileno(NULL) -- it fopen()ed something,
+ * got NULL back, and never checked. _flockfile then dereferences fp->_lock
+ * at offset 0x68, which is exactly the far=0x68 we saw.
+ *
+ * That makes the remaining question a filesystem one: which path did the
+ * open fail on? Nothing in the log answered it, because a failed open is
+ * silent. This ring records the last OP2_OPENFAIL_N failures and dumps the
+ * recent ones *for the process that just crashed*, so the missing path
+ * prints next to the fault that it caused.
+ *
+ * Keyed by comm rather than global on purpose: daemons probe for optional
+ * files constantly, so an unfiltered ring would be full of other processes'
+ * misses by the time lsd dies.
+ */
+#define OP2_OPENFAIL_N     32
+#define OP2_OPENFAIL_PATH  80
+
+struct op2_openfail_ent {
+	uint32_t seq;           /* 1-based; 0 means the slot is unused */
+	int32_t  pid;
+	int32_t  err;
+	char     comm[20];
+	char     path[OP2_OPENFAIL_PATH];
+};
+
+static struct op2_openfail_ent op2_openfail[OP2_OPENFAIL_N];
+static uint32_t op2_openfail_seq;
+
+static void
+op2_openfail_record(proc_t p, int err, const char *path)
+{
+	struct op2_openfail_ent *e;
+	size_t n;
+
+	if (path == NULL) {
+		return;
+	}
+
+	e = &op2_openfail[op2_openfail_seq % OP2_OPENFAIL_N];
+	op2_openfail_seq++;
+	e->seq = op2_openfail_seq;
+	e->pid = (p != NULL) ? p->p_pid : 0;
+	e->err = err;
+
+	/* ni_pathbuf is a fixed buffer, not necessarily NUL-terminated within
+	 * the range we want, so copy bounded rather than strlcpy(). */
+	if (p != NULL) {
+		n = 0;
+		while (n < sizeof(e->comm) - 1 && p->p_comm[n] != '\0') {
+			e->comm[n] = p->p_comm[n];
+			n++;
+		}
+		e->comm[n] = '\0';
+	} else {
+		e->comm[0] = '\0';
+	}
+
+	n = 0;
+	while (n < sizeof(e->path) - 1 && path[n] != '\0') {
+		e->path[n] = path[n];
+		n++;
+	}
+	e->path[n] = '\0';
+}
+
+/* Called from the crash path (osfmk/arm64/sleh.c) with the dying process. */
+void
+op2_openfail_dump_for(const char *comm)
+{
+	uint32_t s;
+	uint32_t shown = 0;
+
+	if (comm == NULL || op2_openfail_seq == 0) {
+		return;
+	}
+
+	for (s = op2_openfail_seq; s != 0 && shown < 4; s--) {
+		struct op2_openfail_ent *e;
+
+		if (op2_openfail_seq - s >= OP2_OPENFAIL_N) {
+			break;          /* walked past everything we still hold */
+		}
+		e = &op2_openfail[(s - 1) % OP2_OPENFAIL_N];
+		if (e->seq != s) {
+			continue;       /* slot was reused */
+		}
+		if (strncmp(e->comm, comm, sizeof(e->comm)) != 0) {
+			continue;
+		}
+		kprintf("OP2 OPENFAIL: pid=%d[%s] err=%d path=%s\n",
+		    e->pid, e->comm, e->err, e->path);
+		shown++;
+	}
+}
+
 int
 open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
     struct vnode_attr *vap, fp_allocfn_t fp_zalloc, void *cra,
@@ -3669,6 +3774,7 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags,
 	uu->uu_dupfd = -indx - 1;
 
 	if ((error = vn_open_auth(ndp, &flags, vap))) {
+		op2_openfail_record(p, error, ndp->ni_pathbuf);
 		if ((error == ENODEV || error == ENXIO) && (uu->uu_dupfd >= 0)) {       /* XXX from fdopen */
 			if ((error = dupfdopen(p->p_fd, indx, uu->uu_dupfd, flags, error)) == 0) {
 				fp_drop(p, indx, NULL, 0);

@@ -133,6 +133,28 @@ extern unsigned int get_useraddr(void);
 extern boolean_t task_did_exec(task_t task);
 extern boolean_t task_is_exec_copy(task_t task);
 
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+/*
+ * OP2 signal-path counters.
+ *
+ * These exist because the events that matter happen before the ramoops ring
+ * wraps: a crash burst at t=88 is long gone by the time a t=420 capture
+ * starts, so the individual lines are unrecoverable. Counters survive.
+ * op2_probe.c's timer prints them, which makes the last line of a boot
+ * self-describing -- the same trick OP2 TREND uses for the census.
+ *
+ * Defined up here rather than next to psignal_internal because
+ * terminate_with_payload() and os_fault_with_payload() are above it in the
+ * file and increment the same counters.
+ */
+unsigned long op2_stat_psig;    /* fatal signals crossing psignal_internal */
+unsigned long op2_stat_disc;    /* ...of those, dropped on the floor        */
+unsigned long op2_stat_deliv;   /* ...of those, actually entered postsig    */
+unsigned long op2_stat_twp;     /* terminate_with_payload (520) calls       */
+unsigned long op2_stat_fault;   /* os_fault_with_payload (529) calls        */
+int op2_stat_last_sig;
+#endif
+
 /*
  * ---
  */
@@ -1772,6 +1794,37 @@ int
 terminate_with_payload(struct proc *cur_proc, struct terminate_with_payload_args *args,
     __unused int32_t *retval)
 {
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * Coverage, not a hypothesis. B144 hooked abort_with_payload (521) and
+	 * caught nothing across 88 breakpoints, so __os_crash is not using it.
+	 * 520 is the documented fallback (the OS_REASON_FLAG_ABORT comment in
+	 * terminate_with_payload_internal describes exactly that fallback), and
+	 * it is a different code path with a different signal (SIGKILL, not
+	 * SIGABRT). Catch it and keep the reason string, which is the whole
+	 * point -- every fatal error in this port currently leaves no trace of
+	 * why it happened.
+	 */
+	{
+		char op2msg[160];
+		size_t op2len = 0;
+
+		op2msg[0] = '\0';
+		if (args->reason_string != 0) {
+			(void)copyinstr(args->reason_string, op2msg,
+			    sizeof(op2msg) - 1, &op2len);
+			op2msg[sizeof(op2msg) - 1] = '\0';
+		}
+		op2_stat_twp++;
+		printf("OP2 TWP: pid=%d[%s] tgt=%d ns=%u code=0x%llx sz=%u msg=%s\n",
+		    cur_proc->p_pid,
+		    (*cur_proc->p_name ? cur_proc->p_name : "?"),
+		    args->pid, args->reason_namespace,
+		    (unsigned long long)args->reason_code,
+		    args->payload_size, op2msg);
+	}
+#endif
+
 	return terminate_with_payload_internal(cur_proc, args->pid, args->reason_namespace, args->reason_code, args->payload,
 	           args->payload_size, args->reason_string, args->reason_flags);
 }
@@ -2226,19 +2279,47 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
 		return;
 	}
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * OP2 baseline (HACKS.md keeps this as instrumentation, not a fix):
+	 * log every fatal signal that crosses psignal_internal.
+	 *
+	 * Ported to MSM8916 because on this chip every fatal error is recorded
+	 * as an anonymous SIGTRAP at a `brk #0x1` instead of the SIGABRT the
+	 * caller asked for, so the reason string is unrecoverable after the
+	 * fact. B144 established that abort_with_payload (521) is never
+	 * entered at all, so the loss is not there -- it is downstream, in the
+	 * decision this function makes.
+	 *
+	 * The MSM8994 original printed only "who signalled whom". That is not
+	 * enough here: a signal can be dropped in three different places below
+	 * (P_REBOOT/P_LEXIT, p_sigignore, kret != KERN_SUCCESS) and the three
+	 * mean completely different things. So print the *inputs* to that
+	 * decision rather than its outcome, which the SIGDROP line supplies.
+	 */
 	if (signum == SIGABRT || signum == SIGKILL || signum == SIGQUIT ||
-	    signum == SIGBUS || signum == SIGSEGV || signum == SIGILL) {
-		extern void kprintf(const char *fmt, ...);
+	    signum == SIGBUS || signum == SIGSEGV || signum == SIGILL ||
+	    signum == SIGTRAP) {
 		proc_t sender = current_proc();
-		kprintf("PSIGNAL: from pid=%d[%s] to target_pid=%d[%s] sig=%d flavor=%d reason_ns=%u code=0x%llx\n",
-		        sender ? sender->p_pid : 0,
-		        sender ? sender->p_comm : "kernel",
-		        sig_proc ? sig_proc->p_pid : 0,
-		        sig_proc ? sig_proc->p_comm : "unknown",
-		        signum, flavor,
-		        signal_reason ? signal_reason->osr_namespace : 0,
-		        signal_reason ? signal_reason->osr_code : 0);
+		/* sig_thread is THREAD_NULL for the process-wide flavour. */
+		struct uthread *duth = (sig_thread != THREAD_NULL) ?
+		    get_bsdthread_info(sig_thread) : NULL;
+
+		op2_stat_psig++;
+		op2_stat_last_sig = signum;
+		printf("OP2 PSIG: from=%d[%s] to=%d[%s] sig=%d fl=0x%x blk=%d wt=%d ign=%d cat=%d reb=%d cur=%d\n",
+		    sender ? sender->p_pid : 0,
+		    (sender && sender->p_name[0]) ? sender->p_name : "kern",
+		    sig_proc ? sig_proc->p_pid : 0,
+		    (sig_proc && sig_proc->p_name[0]) ? sig_proc->p_name : "?",
+		    signum, flavor,
+		    (duth && (duth->uu_sigmask & mask)) ? 1 : 0,
+		    (duth && (duth->uu_sigwait & mask)) ? 1 : 0,
+		    (sig_proc && (sig_proc->p_sigignore & mask)) ? 1 : 0,
+		    (sig_proc && (sig_proc->p_sigcatch & mask)) ? 1 : 0,
+		    (sig_proc && (ISSET(sig_proc->p_flag, P_REBOOT) ||
+		    ISSET(sig_proc->p_lflag, P_LEXIT))) ? 1 : 0,
+		    (sig_thread == current_thread()) ? 1 : 0);
 	}
 #endif
 
@@ -2251,6 +2332,11 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
 	 */
 	if (ISSET(sig_proc->p_flag, P_REBOOT) || ISSET(sig_proc->p_lflag, P_LEXIT)) {
 		DTRACE_PROC3(signal__discard, thread_t, sig_thread, proc_t, sig_proc, int, signum);
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+		op2_stat_disc++;
+		printf("OP2 SIGDROP: pid=%d[%s] sig=%d why=lexit fl=0x%x\n",
+		    sig_proc->p_pid, sig_proc->p_name, signum, flavor);
+#endif
 		os_reason_free(signal_reason);
 		return;
 	}
@@ -2266,6 +2352,11 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
 	/* Don't send signals to a process that has ignored them. */
 	if (((flavor & PSIG_VFORK) == 0) && ((sig_proc->p_lflag & P_LTRACED) == 0) && (sig_proc->p_sigignore & mask)) {
 		DTRACE_PROC3(signal__discard, thread_t, sig_thread, proc_t, sig_proc, int, signum);
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+		op2_stat_disc++;
+		printf("OP2 SIGDROP: pid=%d[%s] sig=%d why=ign fl=0x%x\n",
+		    sig_proc->p_pid, sig_proc->p_name, signum, flavor);
+#endif
 		goto sigout_unlocked;
 	}
 
@@ -2303,6 +2394,24 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
 
 	if (kret != KERN_SUCCESS) {
 		DTRACE_PROC3(signal__discard, thread_t, sig_thread, proc_t, sig_proc, int, signum);
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+		/*
+		 * The one that matters. A fatal signal reaching here is dropped
+		 * silently: the syscall that raised it returns 0, the caller
+		 * runs on, and the process dies of whatever it hits next --
+		 * which is exactly the `brk #0x1` after `bl __os_crash`.
+		 *
+		 * kret tells us which refusal it was. tgt=0 means
+		 * get_signalthread() found no willing thread at all, i.e. every
+		 * thread either blocks the signal or check_actforsig() rejected
+		 * it; that is a very different fault from the caller's thread
+		 * being the only candidate and being masked.
+		 */
+		op2_stat_disc++;
+		printf("OP2 SIGDROP: pid=%d[%s] sig=%d why=kret%d fl=0x%x tgt=%d\n",
+		    sig_proc->p_pid, sig_proc->p_name, signum, (int)kret, flavor,
+		    (sig_thread != THREAD_NULL) ? 1 : 0);
+#endif
 		proc_unlock(sig_proc);
 		goto sigout_unlocked;
 	}
@@ -3169,6 +3278,28 @@ postsig_locked(int signum)
 	int mask, returnmask;
 	struct uthread * ut;
 	os_reason_t ut_exit_reason = OS_REASON_NULL;
+
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * Delivery side of the same trace. OP2 PSIG says a signal was accepted,
+	 * this says it reached the point of being acted on. Without both, a
+	 * missing death is ambiguous: never raised, or raised and never
+	 * delivered. The two have nothing in common as bugs.
+	 *
+	 * Counted at entry rather than after sig_try_locked() because a failed
+	 * sig_try_locked() is itself a loss mode: bsd_ast() has already cleared
+	 * AST_BSD by the time we are called, so the signal stays in uu_siglist
+	 * with no ast pending and is not seen again until the next syscall.
+	 */
+	if (signum == SIGABRT || signum == SIGKILL || signum == SIGQUIT ||
+	    signum == SIGBUS || signum == SIGSEGV || signum == SIGILL ||
+	    signum == SIGTRAP) {
+		op2_stat_deliv++;
+		printf("OP2 SIGDELIV: pid=%d[%s] sig=%d cat=%d\n",
+		    p->p_pid, p->p_name, signum,
+		    (ps->ps_sigact[signum] == SIG_DFL) ? 0 : 1);
+	}
+#endif
 
 #if DIAGNOSTIC
 	if (signum == 0) {

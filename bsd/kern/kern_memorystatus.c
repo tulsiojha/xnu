@@ -4382,6 +4382,49 @@ memorystatus_thread(void *param __unused, wait_result_t wr __unused)
 		uint64_t jetsam_reason_code = JETSAM_REASON_INVALID;
 		os_reason_t jetsam_reason = OS_REASON_NULL;
 
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+		/*
+		 * One line that decides whether this cull is justified.
+		 *
+		 * memorystatus_action_needed() is exactly
+		 * `memorystatus_available_pages <= memorystatus_available_pages_pressure`,
+		 * so the entire question is whether those two numbers are in the
+		 * same unit. B153 caught a 76-process cull in the early window:
+		 * `memorystatus_available_pages: 19505` on every kill line, while
+		 * the probe's own vm_page_free_count read 77948 at the same
+		 * moment -- a factor of exactly four. That is the signature of
+		 * one side counting 16 KiB pages and the other 4 KiB.
+		 *
+		 * The threshold is built as
+		 *   delta = delta_percentage * atop_64(max_mem) / 100
+		 *   pressure = (pressure_threshold_percentage / delta_percentage) * delta
+		 * so printing delta, both percentages, PAGE_SIZE and max_mem
+		 * together shows which side of that arithmetic is wrong, instead
+		 * of leaving it to be inferred from the victim list.
+		 *
+		 * Bounded to three prints: this loop runs once per victim and
+		 * there are dozens of them.
+		 */
+		{
+			static int op2_msdbg = 0;
+
+			if (op2_msdbg < 3) {
+				op2_msdbg++;
+				printf("OP2 MSPRESS: avail=%llu pressure=%llu critical=%llu delta=%u pct=%lu/%u pg=%llu maxmem=%llu free=%u spec=%u cause=%u\n",
+				    (unsigned long long)memorystatus_available_pages,
+				    (unsigned long long)memorystatus_available_pages_pressure,
+				    (unsigned long long)memorystatus_available_pages_critical,
+				    memorystatus_delta,
+				    pressure_threshold_percentage,
+				    delta_percentage,
+				    (unsigned long long)PAGE_SIZE,
+				    (unsigned long long)max_mem,
+				    vm_page_free_count, 0,
+				    kill_under_pressure_cause);
+			}
+		}
+#endif
+
 		cause = kill_under_pressure_cause;
 		switch (cause) {
 		case kMemorystatusKilledFCThrashing:
@@ -5691,6 +5734,49 @@ memorystatus_kill_proc(proc_t p, uint32_t cause, os_reason_t jetsam_reason, bool
 }
 
 /*
+ * OP2: processes that must survive a jetsam sweep.
+ *
+ * Why this exists -- B131 closed the chain on the SpringBoard stall:
+ *
+ *   t=73.291  memorystatus culls ~10 daemons (powerd, cfprefsd, rapportd,
+ *             atc, WirelessRadioManagerd, ...) with only ~9300 pages free.
+ *   t=80      SpringBoard's main thread is parked in a synchronous XPC reply
+ *             wait on its own reply port (nm=3843, q=0/5) and stays there.
+ *             Its outstanding request went to a port whose receiving task is
+ *             already gone ("space has no task"), so the reply can never come.
+ *
+ * The only Mach service SpringBoard ever looks up is
+ * com.apple.cfprefsd.daemon, and cfprefsd is in that cull. On a 1 GB device
+ * iOS never has to make this choice; on this 768 MB one it does, and killing
+ * the daemon that a foreground app is *synchronously* waiting on converts a
+ * memory shortage into a permanent deadlock: no reply, no render, no AKS.
+ *
+ * This is deliberately a one-name allowlist rather than a priority bump. A
+ * priority bump would move cfprefsd within the same band and the sweep would
+ * still reach it; the point is to make exactly one process unkillable and see
+ * whether SpringBoard moves, so the result is unambiguous. If it does, the
+ * proper fix is to stop the device from needing the cull at all (fewer
+ * resident daemons), not to keep growing this list.
+ */
+static boolean_t
+op2_jetsam_protected(proc_t p)
+{
+	const char *n;
+
+	if (p == PROC_NULL) {
+		return FALSE;
+	}
+	n = p->p_name;
+	if (n == NULL || n[0] == '\0') {
+		return FALSE;
+	}
+	if (strncmp(n, "cfprefsd", 8) == 0) {
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/*
  * Jetsam the first process in the queue.
  */
 static boolean_t
@@ -5774,6 +5860,26 @@ memorystatus_kill_top_process(boolean_t any, boolean_t sort_flag, uint32_t cause
 		aPid_ep = p->p_memstat_effectivepriority;
 
 		if (p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED)) {
+			continue;   /* with lock held */
+		}
+
+		/*
+		 * Skip protected processes *before* they are marked
+		 * P_MEMSTAT_TERMINATED further down. Guarding inside
+		 * memorystatus_do_kill() instead would leave the victim flagged
+		 * terminated without actually being killed, which then confuses
+		 * exit1()'s bookkeeping.
+		 */
+		if (op2_jetsam_protected(p)) {
+			static int op2_spared_shown;
+			if (op2_spared_shown < 4) {
+				op2_spared_shown++;
+				printf("OP2 JETSAM: sparing [%s] pid %d "
+				    "(band %d, %llu pages free)\n",
+				    (*p->p_name ? p->p_name : "?"), p->p_pid,
+				    p->p_memstat_effectivepriority,
+				    (uint64_t)memorystatus_available_pages);
+			}
 			continue;   /* with lock held */
 		}
 

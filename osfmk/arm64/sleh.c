@@ -40,6 +40,10 @@
 
 #include <kern/debug.h>
 #include <kern/thread.h>
+#include <kern/task.h>
+#include <ipc/ipc_entry.h>
+#include <ipc/ipc_port.h>
+#include <ipc/ipc_space.h>
 #include <mach/exception.h>
 #include <mach/vm_types.h>
 #include <mach/machine/thread_status.h>
@@ -58,6 +62,16 @@
 #include <kperf/kperf.h>
 
 #include <kern/policy_internal.h>
+
+/*
+ * Total architected-timer interrupts taken since boot.
+ *
+ * File scope rather than a local static so the hang path can report it.
+ * op2_vtimer_set_decrementer() keeps running for hundreds of seconds after
+ * the timer itself stops (the scheduler calls it on every context switch),
+ * and that is the only place left that can still observe the failure.
+ */
+uint64_t op2_timer_tick_count = 0;
 #if CONFIG_TELEMETRY
 #include <kern/telemetry.h>
 #endif
@@ -984,13 +998,33 @@ boolean_t op2_crash_valid = FALSE;
  * fails open (prints + records) so new crashers are never silent. */
 #define OP2_PBUD_N 32
 #define OP2_PBUD_LIM 24
-static struct { char comm[16]; int n; } op2_pbud[OP2_PBUD_N];
+/*
+ * After the allowance is spent, still take one sample this often.
+ *
+ * A total budget alone is useless for a process that crashes from early boot:
+ * lsd dies ~120 times before t=330, so its 24 prints are long gone by the time
+ * the ring has anything to show, and B107 and B108 both ended with a hundred
+ * "PROC_EXIT: pid=NNN[lsd] sig 11" lines and no fault address for any of them.
+ * The ring only ever holds the last ~260KB, so what matters is not how many
+ * samples a process gets but *when* it gets them.
+ *
+ * 12000 ticks is ~55 s at the ~218 Hz tick measured in B108, which puts several
+ * lsd samples inside the captured window without flooding the ring.
+ */
+#define OP2_PBUD_REFRESH 12000
+static struct {
+	char     comm[16];
+	int      n;
+	uint64_t last_tick;     /* tick of the last print we allowed */
+} op2_pbud[OP2_PBUD_N];
 boolean_t op2_crash_quiet = FALSE;
 
 boolean_t
 op2_crash_budget(const char *comm)
 {
-	int free = -1;
+	int      free = -1;
+	uint64_t now = op2_timer_tick_count;
+
 	for (int i = 0; i < OP2_PBUD_N; i++) {
 		if (op2_pbud[i].n == 0 && free < 0) {
 			free = i;
@@ -998,12 +1032,21 @@ op2_crash_budget(const char *comm)
 		if (op2_pbud[i].n != 0 &&
 		    strncmp(op2_pbud[i].comm, comm, sizeof(op2_pbud[i].comm)) == 0) {
 			op2_pbud[i].n++;
-			return op2_pbud[i].n <= OP2_PBUD_LIM;
+			if (op2_pbud[i].n <= OP2_PBUD_LIM) {
+				op2_pbud[i].last_tick = now;
+				return TRUE;
+			}
+			if (now - op2_pbud[i].last_tick >= OP2_PBUD_REFRESH) {
+				op2_pbud[i].last_tick = now;
+				return TRUE;
+			}
+			return FALSE;
 		}
 	}
 	if (free >= 0) {
 		strlcpy(op2_pbud[free].comm, comm, sizeof(op2_pbud[free].comm));
 		op2_pbud[free].n = 1;
+		op2_pbud[free].last_tick = now;
 		return TRUE;
 	}
 	return TRUE;
@@ -1105,6 +1148,18 @@ op2_log_user_trap(const char *tag, arm_saved_state_t *ss, uint64_t far, uint32_t
 			cur_fp = frame_data[0];
 		}
 		kprintf("\n");
+	}
+
+	/*
+	 * A fatal abort is usually the visible end of a silent failure. B109
+	 * showed lsd dying in _flockfile because _fileno was handed a NULL
+	 * FILE* -- i.e. an fopen() returned NULL and nobody checked. The open
+	 * that failed left no trace anywhere, so print the recent failed opens
+	 * for this comm right after the fault that they caused.
+	 */
+	if (tag != NULL && strcmp(tag, "USER_FATAL_ABORT") == 0) {
+		extern void op2_openfail_dump_for(const char *comm);
+		op2_openfail_dump_for(comm);
 	}
 }
 
@@ -2412,19 +2467,24 @@ sleh_irq(arm_saved_state_t *state)
 			sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
 			cdp->cpu_decrementer = -1; // Large
 
-			static uint64_t op2_timer_ticks = 0;
-			op2_timer_ticks++;
+			op2_timer_tick_count++;
 			/*
 			 * Diagnostic rate. The old rule (first 10, then every
 			 * 10000th) printed nothing at all over a 200 s run, which
 			 * made "system idle" and "system wedged" look identical.
-			 * Every 100th tick answers two questions during the
+			 * A periodic tick answers two questions during the
 			 * post-early-boot silence: is the timer still firing, and
 			 * is storage I/O still making progress? A rising tick
 			 * with frozen read counters means the system is blocked
 			 * in userspace; both frozen means the CPU is wedged.
+			 *
+			 * Every 500th, not every 100th: at ~218 Hz that is ~2.3 s
+			 * instead of ~0.46 s, which is still far finer than the
+			 * questions above need. The finer rate cost 590 lines in
+			 * B108's 2468-line window -- a quarter of the ring spent
+			 * re-confirming that the timer was still ticking.
 			 */
-			if (op2_timer_ticks <= 10 || (op2_timer_ticks % 100) == 0) {
+			if (op2_timer_tick_count <= 10 || (op2_timer_tick_count % 500) == 0) {
 				extern uint64_t op2_emmc_blocks_read(void);
 				extern uint64_t op2_emmc_multi_count(void);
 				extern volatile int op2_progress_suppress;
@@ -2438,7 +2498,7 @@ sleh_irq(arm_saved_state_t *state)
 				 */
 				op2_progress_suppress++;
 				kprintf("timer tick: %llu reads=%llu multi=%llu pc=0x%llx\n",
-				    (unsigned long long)op2_timer_ticks,
+				    (unsigned long long)op2_timer_tick_count,
 				    (unsigned long long)op2_emmc_blocks_read(),
 				    (unsigned long long)op2_emmc_multi_count(),
 				    (unsigned long long)get_saved_state_pc(state));
@@ -2662,7 +2722,7 @@ thread_syscall_return(kern_return_t error)
 	thread_exception_return();
 }
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 /*
  * OP2 first-spawn ring: with syscall tracing off (its spew wraps ramoops),
  * spawn visibility is lost. Remember each unique spawn/exec target path
@@ -2713,12 +2773,556 @@ op2_dump_spawn_ring(void)
 }
 #endif /* ARM64_BOARD_CONFIG_MSM8994 */
 
+/*
+ * Userland log relay.
+ *
+ * Nothing a daemon says has ever reached this ring. Two reasons, both
+ * structural: launchd gives every job /dev/null for stdio, and syslog(3)
+ * sendto()s to /var/run/syslog where no syslogd is listening. So the
+ * messages are formatted and then discarded -- which is why diagnosing
+ * SpringBoard has meant guessing from kernel-side counters alone.
+ *
+ * Copy the payload out at the syscall boundary instead, before the fd or the
+ * socket decides to throw it away. Only for the two processes whose own
+ * diagnostics answer "where did I stop?".
+ *
+ * Cost control matters: this runs on every write() and sendto() in the
+ * system. The comm check is a short compare, and the line budget is hard,
+ * because the ramoops ring keeps only the first ~36 KB of a boot.
+ */
+#define OP2_ULOG_LINES   70
+#define OP2_ULOG_BYTES   200
+#define OP2_ULOG_CTRL    12      /* launchd, control only */
+
+static int op2_ulog_left = OP2_ULOG_LINES;
+static int op2_ulog_ctrl_left = OP2_ULOG_CTRL;
+
+/*
+ * Counters, not lines. The ring is a 260 KB circular buffer that keeps only
+ * the tail of a boot (B119's dump began at t~20 s), so an early kprintf can
+ * be overwritten and look exactly like a hook that never ran. These are
+ * sampled by the probe thread instead, which survives the wrap.
+ */
+uint32_t op2_ulog_sbw, op2_ulog_sbs;
+uint32_t op2_ulog_bbw, op2_ulog_bbs;
+uint32_t op2_ulog_lds;
+
+/*
+ * Third class: every other process, syslog only, complaints only.
+ *
+ * SpringBoard never reaches its own logging, so the useful evidence is the
+ * daemon on the *other* side of the request it is waiting on. Without this,
+ * "the peer refused" and "the peer never answered" look identical from
+ * SpringBoard's side -- both are just a parked receive.
+ */
+#define OP2_ULOG_ANY 60
+static int op2_ulog_any_left = OP2_ULOG_ANY;
+
+static int
+op2_ulog_bad(const char * s)
+{
+	static const char * kw[] = {
+		"fail", "Fail", "error", "Error", "denied", "Denied",
+		"timeout", "Timeout", "unable", "Unable", "refus", "invalid",
+		"Invalid", "no such", "No such"
+	};
+
+	for (size_t k = 0; k < sizeof(kw) / sizeof(kw[0]); k++) {
+		if (strnstr(s, kw[k], strlen(s)) != NULL) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+op2_ulog_relay(struct arm_saved_state * regs, int64_t sys)
+{
+	extern int proc_selfpid(void);
+	extern void proc_selfname(char * buf, int size);
+	char comm[32] = {0};
+	char lb[OP2_ULOG_BYTES];
+	size_t n;
+	int pid;
+	int ctrl;
+	int any = 0;
+
+	proc_selfname(comm, sizeof(comm));
+	/*
+	 * launchd is the control, not a target: it is known to sendto() its
+	 * syslog socket, so a line from it proves the hook is reachable and
+	 * that a silent SpringBoard is genuinely silent.
+	 */
+	ctrl = (strcmp(comm, "launchd") == 0);
+	if (ctrl) {
+		op2_ulog_lds++;
+		if (op2_ulog_ctrl_left <= 0) {
+			return;
+		}
+	} else if (strcmp(comm, "SpringBoard") == 0) {
+		if (sys == 4) {
+			op2_ulog_sbw++;
+		} else {
+			op2_ulog_sbs++;
+		}
+	} else if (strcmp(comm, "backboardd") == 0) {
+		if (sys == 4) {
+			op2_ulog_bbw++;
+		} else {
+			op2_ulog_bbs++;
+		}
+	} else if (sys == 133 && op2_ulog_any_left > 0) {
+		op2_ulog_any_left--;
+		any = 1;
+	} else {
+		return;
+	}
+	/*
+	 * Counted. Now decide whether this one is also worth a ring line; the
+	 * budget limits output only, never the counters.
+	 */
+	if (!any && op2_ulog_left <= 0) {
+		return;
+	}
+	n = (size_t)saved_state64(regs)->x[2];
+	if (n == 0) {
+		return;
+	}
+	if (n > sizeof(lb) - 1) {
+		n = sizeof(lb) - 1;
+	}
+	if (copyin((user_addr_t)saved_state64(regs)->x[1], lb, n) != 0) {
+		return;
+	}
+	lb[n] = '\0';
+	while (n > 0 && (lb[n - 1] == '\n' || lb[n - 1] == '\r')) {
+		lb[--n] = '\0';
+	}
+	if (n == 0) {
+		return;
+	}
+	/*
+	 * The ring is parsed as text, so a binary payload would corrupt
+	 * every line after it. Keep printable ASCII and fold the rest.
+	 */
+	for (size_t i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)lb[i];
+		if (c < 0x20 || c > 0x7e) {
+			lb[i] = (c == '\t') ? ' ' : '.';
+		}
+	}
+	if (any) {
+		if (!op2_ulog_bad(lb)) {
+			return;
+		}
+		kprintf("ULOG!: p=%d[%s] %s\n", proc_selfpid(), comm, lb);
+		return;
+	}
+	pid = proc_selfpid();
+	if (ctrl) {
+		op2_ulog_ctrl_left--;
+	}
+	op2_ulog_left--;
+	kprintf("ULOG: p=%d[%s] %s=%lld: %s\n", pid, comm,
+	    (sys == 4) ? "wr" : "sd",
+	    (long long)saved_state64(regs)->x[0], lb);
+}
+
+/*
+ * Which Mach service is SpringBoard talking to?
+ *
+ * B116 left it idle in an XPC-style receive (MACH_RCV_LARGE |
+ * MACH_RCV_LARGE_IDENTITY | MACH_RCV_SYNC_WAIT) with only two threads and no
+ * keybag call yet, so it is waiting for a reply that never comes. The send
+ * half of that exchange is the evidence: msgh_remote_port is the destination
+ * port name and msgh_id identifies the routine. Log the sends only, so a
+ * receive that blocks forever cannot hide the last thing it asked for.
+ */
+#define OP2_SBMM_LINES 40
+
+static int op2_sbmm_left = OP2_SBMM_LINES;
+/*
+ * Header lines are capped at OP2_SBMM_LINES, but the name scan must outlive
+ * them: the interesting XPC connection is created after the notify_register
+ * burst, so stopping both at 40 sends would stop scanning exactly where it
+ * starts to matter.
+ */
+static int op2_sbmm_calls = 200;
+
+/*
+ * Port names are per-task integers, so `rmt=1799` is not an answer. The
+ * service name is though, and for a MIG request like bootstrap_look_up2 it
+ * travels inline in the message body (mig passes `in string_t` by value).
+ * Scan the body for reverse-DNS names rather than trusting msgh_size, which
+ * reads as nonsense on several of these messages.
+ *
+ * Printing only runs that start with "com." keeps binary descriptor noise
+ * out, and the last-name check collapses the repeats: SpringBoard re-sends
+ * the same name on every retry.
+ */
+static void
+op2_sbmm_strings(user_addr_t msg)
+{
+	static char seen[16][48];
+	static int nseen;
+	char body[256];
+	char nm[64];
+
+	/*
+	 * Walk the whole message in chunks rather than one 224-byte window:
+	 * B119's narrow scan only reached the notify_register names, which are
+	 * the first thing SpringBoard does. A bootstrap look_up2 body carries
+	 * the service name inline, so scanning further in is what names the
+	 * XPC connection. Each chunk is copied separately so a fault near the
+	 * end cannot cost us the names already found.
+	 */
+	for (int c = 0; c < 4; c++) {
+		if (copyin(msg + 24 + (user_addr_t)c * sizeof(body), body,
+		    sizeof(body)) != 0) {
+			return;
+		}
+		for (size_t i = 0; i + 4 < sizeof(body); i++) {
+			if (body[i] != 'c' || body[i + 1] != 'o' ||
+			    body[i + 2] != 'm' || body[i + 3] != '.') {
+				continue;
+			}
+			size_t j = i;
+			while (j < sizeof(body) && body[j] >= 0x20 &&
+			    body[j] <= 0x7e) {
+				j++;
+			}
+			size_t k = j - i;
+			if (k >= 8) {
+				int dup = 0;
+				if (k > sizeof(nm) - 1) {
+					k = sizeof(nm) - 1;
+				}
+				memcpy(nm, body + i, k);
+				nm[k] = '\0';
+				for (int s = 0; s < nseen; s++) {
+					if (strcmp(seen[s], nm) == 0) {
+						dup = 1;
+						break;
+					}
+				}
+				if (!dup && nseen < 16) {
+					strlcpy(seen[nseen++], nm,
+					    sizeof(seen[0]));
+					kprintf("OP2 SBSTR: %s\n", nm);
+				}
+			}
+			i = j;
+		}
+	}
+}
+
+/*
+ * Same scan as op2_sbmm_strings(), but it stores the last name it finds into
+ * `out` instead of printing, so the send ring can carry it.
+ *
+ * This is what names the *destination* of a send. A bootstrap look_up2 request
+ * carries the service name inline, and the very next XPC request goes to the
+ * port launchd returned for it -- so the name recorded on the bootstrap send
+ * is the service that the following send talks to. That is the link the port
+ * numbers alone can never provide, because port names are per-task integers.
+ */
+static void
+op2_sb_capture_name(user_addr_t msg, char *out, int outn)
+{
+	char body[256];
+
+	out[0] = '\0';
+	for (int c = 0; c < 4; c++) {
+		if (copyin(msg + 24 + (user_addr_t)c * sizeof(body), body,
+		    sizeof(body)) != 0) {
+			return;
+		}
+		for (size_t i = 0; i + 4 < sizeof(body); i++) {
+			size_t j, k;
+
+			if (body[i] != 'c' || body[i + 1] != 'o' ||
+			    body[i + 2] != 'm' || body[i + 3] != '.') {
+				continue;
+			}
+			j = i;
+			while (j < sizeof(body) && body[j] >= 0x20 &&
+			    body[j] <= 0x7e) {
+				j++;
+			}
+			k = j - i;
+			if (k >= 8) {
+				if (k > (size_t)outn - 1) {
+					k = (size_t)outn - 1;
+				}
+				memcpy(out, body + i, k);
+				out[k] = '\0';
+			}
+			i = j;
+		}
+	}
+}
+
+/*
+ * The most recent messages SpringBoard sent, as a small ring.
+ *
+ * Kept outside op2_sbmm_trace's print budget on purpose. The budget exists to
+ * protect the 256 KB ramoops ring, and it runs out after ~40 messages, which
+ * is long before SpringBoard blocks. The *last* sends are the only ones that
+ * explain the block, so they are recorded on every send and printed later by
+ * op2_dump_one_task() right next to the port the thread is parked on.
+ *
+ * A ring rather than one slot, because a block is a request/reply pair: the
+ * message that is never answered is not necessarily the last one sent (a
+ * caller can send more before parking). The dump prints the whole ring with
+ * each destination resolved to an owner, and the port the thread waits on
+ * carries its own name (imq_receiver_name), so the unanswered request is the
+ * ring entry whose `loc` equals that name.
+ */
+#define OP2_SB_RING 8
+
+/*
+ * Who owns the port a send is addressed to, captured *at send time*.
+ *
+ * This is the one moment the answer exists. By the time the task dump runs,
+ * the peer that SpringBoard is blocked on is already dead and its IPC space
+ * has no task left to name (B133: `owner=[?]`, nothing to scan). Capturing the
+ * owner here costs one locked lookup on SpringBoard's own space -- about 80
+ * times per boot -- and makes the dump able to say "the request that is being
+ * waited on went to [X]".
+ *
+ * Locking: this runs in SpringBoard's own syscall context holding nothing, so
+ * taking its space read-lock is safe. The owner task is referenced under that
+ * lock and named after dropping it, because proc_name_kdp() takes proc locks
+ * and mixing the two lock orders is how a diagnostic becomes a deadlock.
+ */
+static void
+op2_sb_capture_dst(uint32_t rmt, char *out, int outn)
+{
+	extern void proc_name_kdp(task_t t, char *buf, int size);
+	task_t self, owner = TASK_NULL;
+	ipc_entry_t e;
+
+	out[0] = '\0';
+	if (rmt == 0 || rmt == MACH_PORT_NULL) {
+		return;
+	}
+	self = current_task();
+	if (self == TASK_NULL) {
+		return;
+	}
+	is_read_lock(self->itk_space);
+	e = ipc_entry_lookup(self->itk_space, (mach_port_name_t)rmt);
+	if (e != IE_NULL && e->ie_object != IO_NULL) {
+		ipc_port_t pp = (ipc_port_t)e->ie_object;
+
+		if (pp->ip_receiver == IS_NULL) {
+			strlcpy(out, "<dead>", outn);
+		} else if (pp->ip_receiver == ipc_space_kernel) {
+			strlcpy(out, "<kspace>", outn);
+		} else if (pp->ip_receiver == ipc_space_reply) {
+			strlcpy(out, "<rspace>", outn);
+		} else if (pp->ip_receiver->is_task != TASK_NULL) {
+			owner = pp->ip_receiver->is_task;
+			task_reference(owner);
+		}
+	}
+	is_read_unlock(self->itk_space);
+
+	if (owner != TASK_NULL) {
+		proc_name_kdp(owner, out, outn);
+		task_deallocate(owner);
+	}
+}
+
+volatile uint32_t op2_sb_ring_rmt[OP2_SB_RING];
+volatile uint32_t op2_sb_ring_loc[OP2_SB_RING];
+volatile uint32_t op2_sb_ring_id[OP2_SB_RING];
+volatile uint32_t op2_sb_ring_sz[OP2_SB_RING];
+volatile uint32_t op2_sb_ring_bits[OP2_SB_RING];
+volatile char     op2_sb_ring_name[OP2_SB_RING][48];
+volatile char     op2_sb_ring_dst[OP2_SB_RING][24];
+volatile uint32_t op2_sb_ring_pos;
+volatile uint32_t op2_sb_ring_seq;
+
+/*
+ * The most recent *request-style* send, kept outside the ring above.
+ *
+ * B145 showed why the ring alone cannot answer the question it was built for:
+ * all 8 surviving entries were loc=0 self-sends to one of SpringBoard's own
+ * ports, so the `loc == reply_nm` match that is supposed to identify the
+ * unanswered request matched nothing. SpringBoard had stopped sending by the
+ * time the first dump ran, so the request whose reply it is still parked on
+ * had already been overwritten 90 s earlier.
+ *
+ * A request is a send that carries a reply port (msgh_local_port != 0). Those
+ * are rare -- SpringBoard made ~125 sends in the whole boot -- so keeping only
+ * the last one in a dedicated slot means it survives until another request
+ * replaces it, however long ago it happened.
+ *
+ * sendsz is the syscall's own send_size (x2), which is recorded separately
+ * from the header's msgh_size on purpose: every ring entry in B145 reported
+ * sz=2, which is impossible for a valid mach_msg_header_t. Comparing the two
+ * decides whether the header really is malformed or the trace is reading the
+ * wrong structure -- and that has to be settled before any fix is built on it.
+ */
+volatile uint32_t op2_sb_req_rmt;
+volatile uint32_t op2_sb_req_loc;
+volatile uint32_t op2_sb_req_id;
+volatile uint32_t op2_sb_req_sz;
+volatile uint32_t op2_sb_req_sendsz;
+volatile uint32_t op2_sb_req_seq;
+/*
+ * Who owned the destination *at send time*.
+ *
+ * This is the one piece of the request that cannot be recovered later. B150
+ * read the message body out of the stuck queue and it turned out to be an XPC
+ * message ("CPX@" magic), not a bootstrap lookup, so the service name is not a
+ * plain C string in it and the owner task is gone by the time the dump runs.
+ * op2_sb_capture_dst() already resolves a port name to its owning task for the
+ * ring; doing the same here records the name while it still exists.
+ */
+volatile char     op2_sb_req_dst[24];
+/*
+ * Why the destination resolved the way it did, and the port object itself.
+ *
+ * B151 recorded only the owner name and got an empty string. That is not the
+ * same as "no entry": op2_sb_capture_dst() leaves the buffer empty when the
+ * entry lookup finds an entry whose ie_object is IO_NULL, which in Mach means
+ * a **dead name** -- the send right outlived the receive right. The send to it
+ * fails with MACH_SEND_INVALID_DEST, which is why SpringBoard's messages_sent
+ * counter is frozen while its receive counter keeps climbing.
+ *
+ * The name alone cannot express that, so record the status explicitly, and
+ * keep the port pointer for the live case (st==1) so the dump can report the
+ * peer's queue without going back through a name that may since be recycled.
+ *
+ *   0 = not recorded        1 = live port (pointer valid)
+ *   2 = no such name        3 = dead name (ie_object == IO_NULL)
+ *   4 = dead port (ip_receiver == IS_NULL)
+ */
+volatile uint32_t op2_sb_req_status;
+volatile uint64_t op2_sb_req_dstp;
+
+static void
+op2_sbmm_trace(struct arm_saved_state * regs)
+{
+	extern int proc_selfpid(void);
+	extern void proc_selfname(char * buf, int size);
+	struct {
+		uint32_t bits, size, remote, local;
+		uint32_t voucher;
+		int32_t id;
+	} h;
+	char comm[32] = {0};
+
+	if (__improbable(op2_sbmm_calls <= 0)) {
+		return;
+	}
+	proc_selfname(comm, sizeof(comm));
+	if (strcmp(comm, "SpringBoard") != 0) {
+		return;
+	}
+	/* Only a send carries a meaningful destination port. */
+	if ((saved_state64(regs)->x[1] & 0x1) == 0) {
+		return;
+	}
+	if (copyin((user_addr_t)saved_state64(regs)->x[0], &h,
+	    sizeof(h)) != 0) {
+		return;
+	}
+	/* Record before the budget check: see the comment on op2_sb_ring_* */
+	{
+		uint32_t p = op2_sb_ring_pos;
+
+		if (p >= OP2_SB_RING) {
+			p = 0;
+		}
+		op2_sb_ring_rmt[p] = h.remote;
+		op2_sb_ring_loc[p] = h.local;
+		op2_sb_ring_id[p] = (uint32_t)h.id;
+		op2_sb_ring_sz[p] = h.size;
+		op2_sb_ring_bits[p] = h.bits;
+		op2_sb_ring_name[p][0] = '\0';
+		op2_sb_capture_name((user_addr_t)saved_state64(regs)->x[0],
+		    (char *)op2_sb_ring_name[p],
+		    (int)sizeof(op2_sb_ring_name[p]));
+		op2_sb_ring_dst[p][0] = '\0';
+		op2_sb_capture_dst(h.remote, (char *)op2_sb_ring_dst[p],
+		    (int)sizeof(op2_sb_ring_dst[p]));
+		op2_sb_ring_pos = (p + 1) % OP2_SB_RING;
+		op2_sb_ring_seq++;
+	}
+	/*
+	 * A reply port in the header means this send expects an answer, which
+	 * makes it a candidate for the request SpringBoard is parked on. See
+	 * the comment on op2_sb_req_* for why this lives outside the ring.
+	 */
+	if (h.local != 0) {
+		op2_sb_req_rmt = h.remote;
+		op2_sb_req_loc = h.local;
+		op2_sb_req_id = (uint32_t)h.id;
+		op2_sb_req_sz = h.size;
+		op2_sb_req_sendsz = (uint32_t)saved_state64(regs)->x[2];
+		op2_sb_req_dst[0] = '\0';
+		op2_sb_capture_dst(h.remote, (char *)op2_sb_req_dst,
+		    (int)sizeof(op2_sb_req_dst));
+		op2_sb_req_status = 0;
+		op2_sb_req_dstp = 0;
+		{
+			task_t self = current_task();
+
+			if (self != TASK_NULL) {
+				ipc_entry_t e;
+
+				is_read_lock(self->itk_space);
+				e = ipc_entry_lookup(self->itk_space,
+				    (mach_port_name_t)h.remote);
+				if (e == IE_NULL) {
+					op2_sb_req_status = 2;
+				} else if (e->ie_object == IO_NULL) {
+					op2_sb_req_status = 3;
+				} else {
+					ipc_port_t pp = (ipc_port_t)e->ie_object;
+
+					op2_sb_req_dstp =
+					    (uint64_t)(uintptr_t)pp;
+					op2_sb_req_status =
+					    (pp->ip_receiver == IS_NULL) ? 4 : 1;
+				}
+				is_read_unlock(self->itk_space);
+			}
+		}
+		op2_sb_req_seq++;
+	}
+	op2_sbmm_calls--;
+	if (op2_sbmm_left > 0) {
+		op2_sbmm_left--;
+		kprintf("OP2 SBMSG: bits=0x%x rmt=%u loc=%u sz=%u id=0x%x "
+		    "[%d]\n", h.bits, h.remote, h.local, h.size, h.id,
+		    op2_sbmm_left);
+	}
+	op2_sbmm_strings((user_addr_t)saved_state64(regs)->x[0]);
+}
+
 void
 syscall_trace(
 	struct arm_saved_state * regs)
 {
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
+	static int op2_trace_announced = 0;
 	static int trace_syscalls = -1;
+	if (__improbable(!op2_trace_announced)) {
+		op2_trace_announced = 1;
+		kprintf("OP2 TRACE: syscall_trace live\n");
+	}
+	/*
+	 * Set once launchd opens /System/Library/NanoLaunchDaemons, which is the
+	 * last thing it does before going quiet. From there on its Mach traffic is
+	 * worth seeing: if xpcproxy is parked on its reply port, the question
+	 * becomes whether launchd ever received the request and replied, and only
+	 * launchd's own mach_msg calls can answer that.
+	 */
+	static int op2_launchd_late = 0;
 	if (__improbable(trace_syscalls == -1)) {
 		trace_syscalls = 0;
 		PE_parse_boot_argn("trace_syscalls", &trace_syscalls, sizeof(trace_syscalls));
@@ -2735,6 +3339,36 @@ syscall_trace(
 				op2_spawn_ring_record(pbuf);
 			}
 		}
+		/*
+		 * Deliberately outside the trace_syscalls gate below: that
+		 * boot-arg is not in the cmdline any more (it did not fit),
+		 * which is why B116 has zero p= lines and no userland text
+		 * at all. These two hooks key off the syscall number first,
+		 * so they cost two compares per syscall.
+		 */
+		if (__improbable(sys == 4 || sys == 133)) {
+			op2_ulog_relay(regs, sys);
+		} else if (__improbable(sys == -31)) {
+			/*
+			 * B118 flashed an image that provably contains the
+			 * SBMSG format string and produced not one line,
+			 * while B117 produced 37 from the same hook. So the
+			 * question is no longer "what is SpringBoard doing"
+			 * but "is this path even entered, and under which
+			 * comm". Announce the first entry, then name the
+			 * first few senders.
+			 */
+			static int op2_mmany_left = 6;
+			if (__improbable(op2_mmany_left > 0)) {
+				extern void proc_selfname(char * buf, int size);
+				char c2[32] = {0};
+				proc_selfname(c2, sizeof(c2));
+				op2_mmany_left--;
+				kprintf("OP2 MMANY: [%s] opt=0x%llx\n", c2,
+				    (unsigned long long)saved_state64(regs)->x[1]);
+			}
+			op2_sbmm_trace(regs);
+		}
 	}
 	if (__improbable(trace_syscalls > 0)) {
 		int64_t sys = (int64_t)saved_state64(regs)->x[16];
@@ -2749,6 +3383,18 @@ syscall_trace(
 			vm_size_t len = 0;
 			copyinstr((user_addr_t)saved_state64(regs)->x[1], pbuf, sizeof(pbuf) - 1, &len);
 			kprintf("p=%d[%s] spawn: '%s'\n", pid, comm, pbuf);
+			/*
+			 * Arm the late trace at the spawn, not at the
+			 * NanoLaunchDaemons open. B71 showed launchd's last
+			 * mach_msg comes *before* this spawn and the
+			 * NanoLaunchDaemons probe comes after it, so arming on
+			 * the latter starts the trace too late to see the
+			 * handoff it is meant to observe.
+			 */
+			if (pid == 1 && !op2_launchd_late &&
+			    strnstr(pbuf, "xpcproxy", sizeof(pbuf)) != NULL) {
+				op2_launchd_late = 1;
+			}
 		} else if (sys == 59) { /* execve */
 			char pbuf[64] = {0};
 			vm_size_t len = 0;
@@ -2764,23 +3410,202 @@ syscall_trace(
 			        (long long)saved_state64(regs)->x[1],
 			        (unsigned long long)saved_state64(regs)->lr);
 		} else if (sys == 328) { /* __pthread_kill(thread, sig) */
+			long long ksig = (long long)saved_state64(regs)->x[1];
 			kprintf("p=%d[%s] pthread_kill(sig=%lld) lr=0x%llx\n", pid, comm,
-			        (long long)saved_state64(regs)->x[1],
+			        ksig,
 			        (unsigned long long)saved_state64(regs)->lr);
+			/*
+			 * A self-inflicted SIGABRT is the only explanation a daemon
+			 * ever gives for giving up: no panic string, no exit
+			 * reason, just sig 6. Dump the userspace stack here so the
+			 * abort site can be symbolicated against the dyld shared
+			 * cache.
+			 *
+			 * This exists for SpringBoard. It aborts 26 times with an
+			 * identical lr each time, while every daemon around it --
+			 * accountsd, dmd, backboardd, notifyd, securityd,
+			 * cfprefsd -- runs cleanly on the same rootfs. With the
+			 * full rootfs now staged, staging is ruled out as the
+			 * cause, so we need the actual call chain rather than
+			 * another guess.
+			 */
+			if (ksig == 6) {
+				op2_log_user_trap("ABORT_STACK", regs, 0, 0, (uint64_t)ksig);
+			}
 		} else if (sys == 167) { /* mount */
 			char pbuf[64] = {0};
 			vm_size_t len = 0;
 			copyinstr((user_addr_t)saved_state64(regs)->x[1], pbuf, sizeof(pbuf) - 1, &len);
 			kprintf("p=%d[%s] mount: on '%s'\n", pid, comm, pbuf);
 		} else if (pid == 1 && (sys == 5 || sys == 398 || sys == 33)) {
-			/* Limit launchd's file probes to first 50 calls to prevent ramoops buffer overflow */
+			/*
+			 * B68 used 41 of the previous 50-probe budget before the
+			 * stall, so the cap was about to start hiding launchd
+			 * exactly when it went quiet -- which would have looked
+			 * like launchd stopping dead. Raised well clear of the
+			 * observed rate; the ring drops the oldest lines anyway.
+			 */
 			static int pid1_file_probes = 0;
-			if (pid1_file_probes < 50) {
+			char pbuf[64] = {0};
+			vm_size_t len = 0;
+			copyinstr((user_addr_t)saved_state64(regs)->x[0],
+			    pbuf, sizeof(pbuf) - 1, &len);
+			/* Arm the Mach trace before the budget check: the marker
+			 * must not be lost just because the probe budget ran out. */
+			if (sys == 5 && strnstr(pbuf, "NanoLaunchDaemons",
+			    sizeof(pbuf)) != NULL) {
+				op2_launchd_late = 1;
+			}
+			if (pid1_file_probes < 250) {
 				pid1_file_probes++;
+				kprintf("p=1[launchd] sys %lld '%s'\n", sys, pbuf);
+			}
+		} else if (op2_launchd_late && pid == 1 && sys == -31) {
+			/*
+			 * launchd's own mach_msg calls after the last file probe.
+			 * A receive shows up as opt with MACH_RCV_MSG (0x2) and the
+			 * header's msgh_id naming the request; a reply shows as
+			 * MACH_SEND_MSG (0x1) with msgh_remote_port set. If launchd
+			 * never logs a send after xpcproxy's request arrives, it
+			 * never replied.
+			 */
+			static int msg_budget = 30;
+			if (msg_budget > 0) {
+				struct {
+					uint32_t bits, size, remote, local;
+					uint32_t voucher;
+					int32_t id;
+				} h;
+				if (copyin((user_addr_t)saved_state64(regs)->x[0],
+				    &h, sizeof(h)) == 0) {
+					msg_budget--;
+					kprintf("p=1[launchd] mach_msg opt=0x%llx id=0x%x rmt=%u loc=%u sz=%u\n",
+					    (unsigned long long)saved_state64(regs)->x[1],
+					    h.id, h.remote, h.local, h.size);
+				}
+			}
+		} else if (pid == 1 && sys == -31) {
+			/*
+			 * Unconditional launchd mach_msg trace.
+			 *
+			 * B70 gated this behind a flag armed by launchd opening
+			 * NanoLaunchDaemons, and it produced zero lines -- but a
+			 * zero could equally mean "the flag never armed" or
+			 * "launchd never traps mach_msg", and those two need
+			 * opposite fixes. Trace every launchd mach_msg instead so
+			 * the presence of ANY line proves the mechanism works.
+			 * 200 lines x ~60 B is 12 KB against a 256 KiB ring.
+			 */
+			static int msg_all_budget = 40;
+			if (msg_all_budget > 0) {
+				struct {
+					uint32_t bits, size, remote, local;
+					uint32_t voucher;
+					int32_t id;
+				} h;
+				if (copyin((user_addr_t)saved_state64(regs)->x[0],
+				    &h, sizeof(h)) == 0) {
+					msg_all_budget--;
+					kprintf("p=1[launchd] MM opt=0x%llx id=0x%x rmt=%u loc=%u sz=%u [%d left]\n",
+					    (unsigned long long)saved_state64(regs)->x[1],
+					    h.id, h.remote, h.local, h.size,
+					    msg_all_budget);
+				}
+			}
+		} else if (pid == 1 && sys == 133) {
+			/*
+			 * launchd logs to syslog, not the console, so every
+			 * complaint it makes about a job it refuses to start goes
+			 * to a socket with no syslogd behind it. That is the most
+			 * likely reason it starts one of its forty RunAtLoad jobs
+			 * and then goes quiet with nothing on the console. Echo
+			 * the payload to kprintf so the message becomes visible.
+			 */
+			static int syslog_budget = 80;
+			if (syslog_budget > 0) {
+				/*
+				 * 384, not 160. B80 reached real userspace and
+				 * the launchd messages that matter were cut off
+				 * exactly where the useful part starts:
+				 * "Could not find and/or execute program
+				 * specified by service: 2: No such file or
+				 * directory: /S..." -- the path we need was the
+				 * part that got truncated.
+				 */
+				char lb[384];
+				size_t n = (size_t)saved_state64(regs)->x[2];
+
+				if (n > sizeof(lb) - 1) {
+					n = sizeof(lb) - 1;
+				}
+				if (n > 0 &&
+				    copyin((user_addr_t)saved_state64(regs)->x[1],
+				    lb, n) == 0) {
+					lb[n] = '\0';
+					while (n > 0 && (lb[n - 1] == '\n' ||
+					    lb[n - 1] == '\r')) {
+						lb[--n] = '\0';
+					}
+					/*
+					 * B74 burned its whole budget on the plist
+					 * lint pass and expired exactly at the
+					 * xpcproxy spawn, which is where the boot
+					 * stops. Everything after that spawn is worth
+					 * keeping; before it, keep only complaints,
+					 * so the lint noise cannot crowd out the
+					 * failure.
+					 */
+					if (n > 0 && (op2_launchd_late ||
+					    strnstr(lb, "Could not", sizeof(lb)) ||
+					    strnstr(lb, "failed", sizeof(lb)) ||
+					    strnstr(lb, "Unable", sizeof(lb)) ||
+					    strnstr(lb, "denied", sizeof(lb)) ||
+					    strnstr(lb, "Error", sizeof(lb)) ||
+					    strnstr(lb, "error", sizeof(lb)))) {
+						syslog_budget--;
+						kprintf("p=1[launchd] SYSLOG: %s\n", lb);
+					}
+				}
+			}
+		} else if (op2_launchd_late && pid == 1) {
+			/*
+			 * Everything launchd does after spawning xpcproxy, except
+			 * the cases already handled above (file probes and
+			 * mach_msg). B71 showed launchd falls silent after the
+			 * spawn, so the question is no longer "what is it
+			 * waiting on" but "is it looping at all". A repeating
+			 * 375/368/410 pattern here means the event loop is
+			 * healthy and the message is simply never delivered; a
+			 * single entry that never repeats means it blocked on
+			 * its first post-spawn call.
+			 */
+			static int late_budget = 40;
+			if (late_budget > 0) {
+				late_budget--;
+				kprintf("p=1[launchd] LATE sys %lld x0=0x%llx x1=0x%llx [%d]\n",
+				    sys,
+				    (unsigned long long)saved_state64(regs)->x[0],
+				    (unsigned long long)saved_state64(regs)->x[1],
+				    late_budget);
+			}
+		} else if ((sys == 5 || sys == 398 || sys == 33) &&
+		    strncmp(comm, "xpcproxy", sizeof("xpcproxy") - 1) == 0) {
+			/*
+			 * xpcproxy is the trampoline launchd spawns to exec a
+			 * service. The current stall is xpcproxy blocked in
+			 * mach_msg_trap while launchd idles in kevent_id, so
+			 * trace what it touches before it blocks. Bounded
+			 * because this shares ramoops with everything else.
+			 */
+			static int xpcproxy_probes = 0;
+			if (xpcproxy_probes < 40) {
+				xpcproxy_probes++;
 				char pbuf[64] = {0};
 				vm_size_t len = 0;
-				copyinstr((user_addr_t)saved_state64(regs)->x[0], pbuf, sizeof(pbuf) - 1, &len);
-				kprintf("p=1[launchd] sys %lld '%s'\n", sys, pbuf);
+				copyinstr((user_addr_t)saved_state64(regs)->x[0],
+				    pbuf, sizeof(pbuf) - 1, &len);
+				kprintf("p=%d[xpcproxy] sys %lld '%s'\n",
+				    pid, sys, pbuf);
 			}
 		} else if (trace_syscalls > 1) {
 			kprintf("p=%d[%s] sys %lld\n", pid, comm, sys);

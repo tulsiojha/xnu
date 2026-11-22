@@ -85,6 +85,7 @@
 #include <sys/mount_internal.h>
 #include <sys/proc_internal.h>
 #include <sys/kauth.h>
+#include <sys/signalvar.h>
 #include <sys/systm.h>
 #include <sys/vnode_internal.h>
 #include <sys/conf.h>
@@ -1353,3 +1354,50 @@ netboot_root(void)
 	return 0;
 }
 #endif
+
+/*
+ * OP2 signal introspection for the MSM8916 port.
+ *
+ * launchd ends up with one thread blocked in sigsuspend while its bootstrap
+ * port holds undelivered messages. sigsuspend only returns when a signal is
+ * delivered, so there are two possibilities and they need different fixes:
+ *
+ *   - no signal was ever sent (the pending set is empty), so launchd is
+ *     waiting for something that will never happen, or
+ *   - a signal is pending but the thread was never woken (the pending set is
+ *     non-empty), so the delivery/wakeup path is broken.
+ *
+ * These live here rather than in osfmk because struct proc is a BSD type.
+ */
+int
+op2_proc_sigstate(int pid, uint32_t *siglist, int *pstat, int *pflag)
+{
+	proc_t p = proc_find(pid);
+
+	if (p == PROC_NULL) {
+		return -1;
+	}
+	*siglist = (uint32_t)p->p_siglist;
+	*pstat = p->p_stat;
+	*pflag = p->p_flag;
+	proc_rele(p);
+	return 0;
+}
+
+/*
+ * Active test: post a signal to a process and see whether its blocked thread
+ * wakes up. If this unblocks the boot, the signal *delivery* path is fine and
+ * the real bug is that the signal was never generated.
+ */
+int
+op2_proc_poke(int pid, int sig)
+{
+	proc_t p = proc_find(pid);
+
+	if (p == PROC_NULL) {
+		return -1;
+	}
+	psignal(p, sig);
+	proc_rele(p);
+	return 0;
+}
