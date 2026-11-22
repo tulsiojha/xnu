@@ -2320,6 +2320,25 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
 		    (sig_proc && (ISSET(sig_proc->p_flag, P_REBOOT) ||
 		    ISSET(sig_proc->p_lflag, P_LEXIT))) ? 1 : 0,
 		    (sig_thread == current_thread()) ? 1 : 0);
+
+		/*
+		 * OP2: the abort() family leaves no hardware exception behind.
+		 * abort()/__abort()/assert() store their reason into
+		 * __crashreporter_info__ and then raise(SIGABRT), which lands
+		 * here and nowhere else -- so without this, cloudd and
+		 * mediaserverd die with a reason string that exists but is
+		 * never read. SIGTRAP/SIGSEGV/SIGBUS/SIGILL are excluded
+		 * because those do reach a fault handler, which already logs
+		 * the message; including them would print it twice.
+		 *
+		 * copyin only reaches the *current* address space, so this is
+		 * limited to self-signals, which is exactly what raise() is.
+		 */
+		if (sig_proc == sender &&
+		    (signum == SIGABRT || signum == SIGKILL || signum == SIGQUIT)) {
+			extern void op2_log_crash_msg(const char *tag);
+			op2_log_crash_msg("OP2 PSIG");
+		}
 	}
 #endif
 

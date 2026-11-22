@@ -3132,61 +3132,93 @@ throttle_inactive:
 					 * pages, not that it met many throttled
 					 * ones.
 					 */
-					printf("OP2 VMPRESSURE: ext-throttled "
-					    "pg=%llu maxmem=%llu "
-					    "free=%u active=%u inactive=%u "
-					    "spec=%u target=%u min=%u "
-					    "avail=%llu pressure=%llu "
-					    "critical=%llu react_limit=%u "
-					    "short=%d\n",
-					    (unsigned long long)PAGE_SIZE,
-					    (unsigned long long)max_mem,
-					    vm_page_free_count,
-					    vm_page_active_count,
-					    vm_page_inactive_count,
-					    vm_page_speculative_count,
-					    vm_page_free_target,
-					    vm_page_free_min,
-					    (unsigned long long)memorystatus_available_pages,
-					    (unsigned long long)memorystatus_available_pages_pressure,
-					    (unsigned long long)memorystatus_available_pages_critical,
-					    vm_pageout_inactive_external_forced_reactivate_limit,
-					    (memorystatus_available_pages <=
-					    memorystatus_available_pages_pressure) ? 1 : 0);
-
 					/*
-					 * Gate the kill on memorystatus's own
-					 * pressure test.
+					 * Rate-limit both lines.
 					 *
-					 * A kill whose cause string is
-					 * "vm-pageshortage" should not happen
-					 * when the subsystem that owns the
-					 * pressure definition says there is no
-					 * pressure. If it does, the heuristic
-					 * above is reacting to a stalled
-					 * backing store (the external pageout
-					 * queue), not to memory, and culling
-					 * daemons cannot fix that -- it only
-					 * kills the services a foreground app
-					 * is synchronously waiting on, which is
-					 * how a memory heuristic turns into a
-					 * permanent SpringBoard stall.
-					 *
-					 * This is an experiment, not a fix: the
-					 * printed line says which branch ran, so
-					 * one boot distinguishes "the cull was a
-					 * false positive" from "pressure really
-					 * was above threshold".
+					 * B161 lost an entire 256 KiB ring to
+					 * this probe: with free pages in the
+					 * low hundreds the external scan meets
+					 * the reactivate limit on every pass,
+					 * and ~200 bytes per pass evicted the
+					 * daemon crash records within seconds.
+					 * A probe that can delete the evidence
+					 * it exists to protect is worse than no
+					 * probe, so print the first few, then
+					 * one per ~55 s, and always carry the
+					 * running count so "how often" is not
+					 * lost by the throttling.
 					 */
-					if (memorystatus_available_pages <=
-					    memorystatus_available_pages_pressure) {
-						/* Kill first suitable process. If this call returned FALSE, we might have simply purged a process instead. */
-						if (memorystatus_kill_on_VM_page_shortage(FALSE) == TRUE) {
-							VM_PAGEOUT_DEBUG(vm_pageout_inactive_external_forced_jetsam_count, 1);
+					{
+						extern uint64_t op2_timer_tick_count;
+						static uint32_t op2_vmp_n;
+						static uint64_t op2_vmp_last;
+						uint64_t op2_vmp_now = op2_timer_tick_count;
+						boolean_t op2_vmp_show;
+
+						op2_vmp_n++;
+						op2_vmp_show = (op2_vmp_n <= 8) ||
+						    (op2_vmp_now - op2_vmp_last >= 12000);
+						if (op2_vmp_show) {
+							op2_vmp_last = op2_vmp_now;
+							printf("OP2 VMPRESSURE[%u]: ext-throttled "
+							    "pg=%llu maxmem=%llu "
+							    "free=%u active=%u inactive=%u "
+							    "spec=%u target=%u min=%u "
+							    "avail=%llu pressure=%llu "
+							    "critical=%llu react_limit=%u "
+							    "short=%d\n",
+							    op2_vmp_n,
+							    (unsigned long long)PAGE_SIZE,
+							    (unsigned long long)max_mem,
+							    vm_page_free_count,
+							    vm_page_active_count,
+							    vm_page_inactive_count,
+							    vm_page_speculative_count,
+							    vm_page_free_target,
+							    vm_page_free_min,
+							    (unsigned long long)memorystatus_available_pages,
+							    (unsigned long long)memorystatus_available_pages_pressure,
+							    (unsigned long long)memorystatus_available_pages_critical,
+							    vm_pageout_inactive_external_forced_reactivate_limit,
+							    (memorystatus_available_pages <=
+							    memorystatus_available_pages_pressure) ? 1 : 0);
 						}
-					} else {
-						printf("OP2 VMPRESSURE: not killing "
-						    "-- memorystatus reports no pressure\n");
+
+						/*
+						 * Gate the kill on memorystatus's own
+						 * pressure test.
+						 *
+						 * A kill whose cause string is
+						 * "vm-pageshortage" should not happen
+						 * when the subsystem that owns the
+						 * pressure definition says there is no
+						 * pressure. If it does, the heuristic
+						 * above is reacting to a stalled
+						 * backing store (the external pageout
+						 * queue), not to memory, and culling
+						 * daemons cannot fix that -- it only
+						 * kills the services a foreground app
+						 * is synchronously waiting on, which is
+						 * how a memory heuristic turns into a
+						 * permanent SpringBoard stall.
+						 *
+						 * This is an experiment, not a fix: the
+						 * printed line says which branch ran, so
+						 * one boot distinguishes "the cull was a
+						 * false positive" from "pressure really
+						 * was above threshold".
+						 */
+						if (memorystatus_available_pages <=
+						    memorystatus_available_pages_pressure) {
+							/* Kill first suitable process. If this call returned FALSE, we might have simply purged a process instead. */
+							if (memorystatus_kill_on_VM_page_shortage(FALSE) == TRUE) {
+								VM_PAGEOUT_DEBUG(vm_pageout_inactive_external_forced_jetsam_count, 1);
+							}
+						} else if (op2_vmp_show) {
+							printf("OP2 VMPRESSURE: not killing "
+							    "-- memorystatus reports no pressure "
+							    "[%u]\n", op2_vmp_n);
+						}
 					}
 
 					VM_DEBUG_CONSTANT_EVENT(vm_pageout_jetsam, VM_PAGEOUT_JETSAM, DBG_FUNC_END,

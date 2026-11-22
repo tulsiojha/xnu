@@ -135,6 +135,13 @@ int shared_region_persistence = 0;      /* no by default */
 /* delay before reclaiming an unused shared region */
 int shared_region_destroy_delay = 120; /* in seconds */
 
+/*
+ * OP2: the dyld shared cache slide for this boot, published for the trap
+ * handler. Set in vm_shared_region_slide(); read by op2_log_crash_msg() in
+ * osfmk/arm64/sleh.c to turn a cache address into a process address.
+ */
+uint32_t op2_sr_slide = 0;
+
 struct vm_shared_region *init_task_shared_region = NULL;
 
 #ifndef CONFIG_EMBEDDED
@@ -2917,6 +2924,16 @@ vm_shared_region_slide(uint32_t slide,
 
 	printf("OP2 SHARED_REGION: slide=0x%x entry_start=0x%llx entry_size=0x%llx slid_mapping=0x%llx\n",
 	       slide, (unsigned long long)entry_start_address, (unsigned long long)entry_size, (unsigned long long)slid_mapping);
+
+	/*
+	 * OP2: publish the slide so the trap handler can convert a shared-cache
+	 * address into this process's address. sleh.c needs it to read
+	 * __crashreporter_info__ back out of a crashed process (see the comment
+	 * on op2_log_crash_msg()), and it cannot call vm_shared_region_get()
+	 * from exception context. The slide is fixed for the life of the boot,
+	 * so a plain global is enough and needs no locking.
+	 */
+	op2_sr_slide = slide;
 
 	SHARED_REGION_TRACE_DEBUG(
 		("vm_shared_region_slide: -> slide %#x, entry_start %#llx, entry_size %#llx, slide_start %#llx, slide_size %#llx\n",

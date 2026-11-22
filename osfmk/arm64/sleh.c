@@ -1107,6 +1107,101 @@ op2_log_user_state(const char *prefix, int pid, const char *comm)
 	}
 }
 
+/*
+ * OP2: recover the os_crash() message, which never reaches the kernel.
+ *
+ * __os_crash() is in libsystem_c, not libsystem_kernel, and issues no syscall
+ * at all. Disassembly of the shipped image (libsystem_c + 0x15c40):
+ *
+ *     180976c50  adrp x8, 0x1b841e000
+ *     180976c58  str  x0, [x8, #0x8]      ; __crashreporter_info__ = msg
+ *     180976c60  ldr  x1, [__os_crash_callback]
+ *     180976c64  cbnz x1, 0x180976c84
+ *     180976c70  dlsym(.., "os_crash_function")
+ *     180976c80  cbz  x0, 0x180976c94    ; NULL -> epilogue, RETURN
+ *     180976c90  br   x1                 ; otherwise tail-call it
+ *
+ * Neither the callback nor the dlsym lookup is populated on this image, so
+ * __os_crash() returns and its caller runs into the compiler's unreachable
+ * terminator (`brk #1`). That is why abort_with_payload (521) is never entered
+ * and every fatal error here is an anonymous SIGTRAP.
+ *
+ * The message is not lost: the store above happens before the check, into the
+ * shared cache's writable data region, and the string belongs to an
+ * autoreleased NSString that no pool will ever drain (we brk first). So read
+ * the slot back out of the process at trap time rather than chasing a syscall
+ * that does not exist.
+ *
+ * The address is a cache VA, so it needs the boot's dyld slide, which
+ * vm_shared_region_slide() publishes as op2_sr_slide.
+ */
+#define OP2_CRI_CACHE_VA 0x1b841e008ULL /* &__crashreporter_info__ */
+
+/*
+ * Page-safe string read. copyin() fails if any byte of the range is unmapped,
+ * so a message ending near the top of a page would be lost entirely; clamp
+ * each transfer to the page boundary instead.
+ */
+static int
+op2_copyin_str(user_addr_t ua, char *dst, size_t max)
+{
+	size_t done = 0;
+
+	while (done + 1 < max) {
+		size_t chunk = 0x1000 - (size_t)(ua & 0xfff);
+		if (chunk > max - 1 - done) {
+			chunk = max - 1 - done;
+		}
+		if (copyin(ua, dst + done, chunk) != 0) {
+			break;
+		}
+		for (size_t i = 0; i < chunk; i++) {
+			if (dst[done + i] == '\0') {
+				return 0;
+			}
+		}
+		done += chunk;
+		ua += chunk;
+	}
+	dst[done] = '\0';
+	return done ? 0 : -1;
+}
+
+void
+op2_log_crash_msg(const char *tag)
+{
+	extern uint32_t op2_sr_slide;
+	uint64_t slot;
+	uint64_t p = 0;
+	/*
+	 * 512, not 192: an NSError description carries its whole UserInfo tree,
+	 * and the part that actually names the failure ("Failed to copy ...",
+	 * "Failed to convert legacy UIK") sits at the END of it. B159 truncated
+	 * mobileactivationd's reason at "Code=-2 \"Fa" and lost exactly the
+	 * useful half.
+	 */
+	char msg[512];
+
+	if (op2_sr_slide == 0) {
+		return;                 /* cache not slid yet: address is not valid */
+	}
+	slot = OP2_CRI_CACHE_VA + (uint64_t)op2_sr_slide;
+
+	if (copyin((user_addr_t)slot, (char *)&p, sizeof(p)) != 0) {
+		return;
+	}
+	if (p < 0x100000000ULL || p >= 0x8000000000ULL) {
+		return;                 /* never set by os_crash() in this process */
+	}
+
+	msg[0] = '\0';
+	if (op2_copyin_str((user_addr_t)p, msg, sizeof(msg)) != 0 || msg[0] == '\0') {
+		return;
+	}
+
+	kprintf("%s OS_CRASH: \"%s\"\n", tag, msg);
+}
+
 static inline void
 op2_log_user_trap(const char *tag, arm_saved_state_t *ss, uint64_t far, uint32_t esr, uint64_t code)
 {
@@ -1137,6 +1232,13 @@ op2_log_user_trap(const char *tag, arm_saved_state_t *ss, uint64_t far, uint32_t
 				        tag, instrs[0], instrs[1], instrs[2], instrs[3]);
 			}
 		}
+
+		/*
+		 * The reason for the fault, when the fault is os_crash(). Placed
+		 * next to CODE so it sits with the rest of the trap context in
+		 * the ring.
+		 */
+		op2_log_crash_msg(tag);
 
 		uint64_t cur_fp = s64->fp;
 		kprintf("%s STACK: pc=0x%llx lr=0x%llx", tag, (unsigned long long)s64->pc, (unsigned long long)s64->lr);
