@@ -4384,26 +4384,41 @@ memorystatus_thread(void *param __unused, wait_result_t wr __unused)
 
 #if defined(ARM64_BOARD_CONFIG_MSM8916)
 		/*
-		 * One line that decides whether this cull is justified.
+		 * One line that says whether this cull is justified.
 		 *
 		 * memorystatus_action_needed() is exactly
 		 * `memorystatus_available_pages <= memorystatus_available_pages_pressure`,
-		 * so the entire question is whether those two numbers are in the
-		 * same unit. B153 caught a 76-process cull in the early window:
-		 * `memorystatus_available_pages: 19505` on every kill line, while
-		 * the probe's own vm_page_free_count read 77948 at the same
-		 * moment -- a factor of exactly four. That is the signature of
-		 * one side counting 16 KiB pages and the other 4 KiB.
+		 * so the question is only whether those two numbers are in the
+		 * same unit. B153 caught a 76-process cull in the early window
+		 * with `memorystatus_available_pages: 19505` on every kill line,
+		 * and the arithmetic says that is honest:
 		 *
-		 * The threshold is built as
-		 *   delta = delta_percentage * atop_64(max_mem) / 100
-		 *   pressure = (pressure_threshold_percentage / delta_percentage) * delta
-		 * so printing delta, both percentages, PAGE_SIZE and max_mem
-		 * together shows which side of that arithmetic is wrong, instead
-		 * of leaving it to be inferred from the victim list.
+		 *   PAGE_SHIFT_CONST is 12 and nothing in the arm64 MSM8916
+		 *   board config defines __ARM_16K_PG__, so PAGE_SIZE is 4096.
+		 *   (Independent check: 77948 free pages at 16 KiB would be
+		 *   1.22 GB, more than the device has.)
 		 *
-		 * Bounded to three prints: this loop runs once per victim and
-		 * there are dozens of them.
+		 *   delta    = 5% of atop_64(max_mem)
+		 *   pressure = (15 / 5) * delta = 3 * delta
+		 *
+		 *   max_mem 768 MB -> delta 9830, pressure 29490 pages (115 MB)
+		 *   max_mem 700 MB -> delta 8960, pressure 26880 pages (105 MB)
+		 *   max_mem 576 MB -> delta 7372, pressure 22116 pages  (86 MB)
+		 *
+		 * 19505 pages is 76 MB, below every one of those, so the test
+		 * genuinely returned true. This is not a unit mismatch and not a
+		 * threshold bug: a 768 MB device running a userspace built for
+		 * far larger hardware really is under pressure, and jetsam is
+		 * doing what it is designed to do.
+		 *
+		 * The interesting part is the consequence, not the arithmetic:
+		 * the victims are system daemons, and SpringBoard blocks on them
+		 * while building the lock screen. See the /defaults overrides in
+		 * tools/mkadt.py, which zero the thresholds to test that.
+		 *
+		 * This print stays because it is the only place that reports
+		 * max_mem, which is what picks one row of the table above.
+		 * Bounded to three prints: the loop runs once per victim.
 		 */
 		{
 			static int op2_msdbg = 0;

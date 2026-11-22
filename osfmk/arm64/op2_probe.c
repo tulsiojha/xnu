@@ -2118,7 +2118,7 @@ op2_probe_thread(void *param __unused, wait_result_t wr __unused)
 				    op2_stat_deliv, op2_stat_twp, op2_stat_fault;
 				extern int op2_stat_last_sig;
 
-				kprintf("OP2 SIGSTAT: b155 t=%ds psig=%lu drop=%lu deliv=%lu twp=%lu fault=%lu last=%d\n",
+				kprintf("OP2 SIGSTAT: b156 t=%ds psig=%lu drop=%lu deliv=%lu twp=%lu fault=%lu last=%d\n",
 				    elapsed, op2_stat_psig, op2_stat_disc,
 				    op2_stat_deliv, op2_stat_twp, op2_stat_fault,
 				    op2_stat_last_sig);
@@ -2130,27 +2130,38 @@ op2_probe_thread(void *param __unused, wait_result_t wr __unused)
 			 * The cull is not deterministic -- B153 killed 76
 			 * processes at t~130 s, B154 killed none -- so a print
 			 * that only fires inside the kill loop can miss on any
-			 * given boot. These globals are always readable, and the
-			 * whole question is whether
-			 * `memorystatus_available_pages <=
-			 *  memorystatus_available_pages_pressure`
-			 * compares two numbers in the same unit:
+			 * given boot. These globals are always readable.
 			 *
-			 *   delta    = delta_percentage * atop_64(max_mem) / 100
-			 *   pressure = (pressure_threshold_percentage /
-			 *               delta_percentage) * delta
+			 * The arithmetic is settled statically now:
 			 *
-			 * With the defaults that is 3 * delta. On 768 MB and a
-			 * 4 KiB PAGE_SIZE delta should be 9830 and pressure
-			 * 29490; if the threshold instead comes out near 7373 the
-			 * arithmetic is using 16 KiB pages while
-			 * available_pages is counted in 4 KiB ones, and the
-			 * device culls with hundreds of megabytes free.
+			 *   PAGE_SHIFT_CONST is 12 and no arm64 MSM8916 config
+			 *   defines __ARM_16K_PG__, so PAGE_SIZE is 4096.
+			 *   delta    = 5% of atop_64(max_mem)
+			 *   pressure = (15 / 5) * delta = 3 * delta
+			 *   -> 768 MB: delta 9830, pressure 29490 (115 MB)
+			 *
+			 * B153's available_pages of 19505 (76 MB) was therefore
+			 * genuinely below the threshold: the cull was correct by
+			 * memorystatus's own definition, and the earlier "16 KiB
+			 * page mismatch" reading was wrong (it came from
+			 * comparing a t=120 free count against a t=130 available
+			 * count, and from 7373 being 15% of 768 MB / 16 KiB).
+			 *
+			 * What this line still buys is max_mem, which cannot be
+			 * known statically and which picks the row of that
+			 * table; and confirmation that pressure is what the
+			 * /defaults override in tools/mkadt.py zeroes.
+			 *
+			 * Types matter here: under CONFIG_JETSAM these are
+			 * `unsigned int`, not uint64_t. Declaring them as
+			 * uint64_t links happily and reads the neighbouring
+			 * global as the high half, which is exactly the kind of
+			 * confidently wrong number this port keeps paying for.
 			 */
 			{
-				extern uint64_t memorystatus_available_pages;
-				extern uint64_t memorystatus_available_pages_pressure;
-				extern uint64_t memorystatus_available_pages_critical;
+				extern unsigned int memorystatus_available_pages;
+				extern unsigned int memorystatus_available_pages_pressure;
+				extern unsigned int memorystatus_available_pages_critical;
 				extern unsigned int memorystatus_delta;
 				extern unsigned long pressure_threshold_percentage;
 				extern unsigned long delta_percentage;

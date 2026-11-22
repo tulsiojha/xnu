@@ -3107,17 +3107,24 @@ throttle_inactive:
 					 * looks throttled -- not when memory is
 					 * short.
 					 *
-					 * B141: it killed 69 processes at t=88 s
-					 * with memorystatus_available_pages=19618,
-					 * while the configured pressure threshold
-					 * is 15% of RAM (~7400 pages on 768 MB).
-					 * By the kernel's own test there was no
-					 * pressure, so either this heuristic is
-					 * firing on something other than memory
-					 * (a stalled backing store) or the
-					 * thresholds are wrong for this device.
-					 * Print every number that decides it, so
-					 * the next boot answers which.
+					 * B141 killed 69 processes at t=88 s with
+					 * memorystatus_available_pages=19618.
+					 * That number looked like a false positive
+					 * at the time (it was read as 15% of RAM
+					 * being ~7400 pages); it is not. With
+					 * PAGE_SIZE 4096 the threshold is 3*delta,
+					 * i.e. 29490 pages on a 768 MB device, so
+					 * 19618 really was below it and the
+					 * pressure test really was true. See the
+					 * longer note in kern_memorystatus.c.
+					 *
+					 * B153 then showed this site is not even
+					 * the culprit: 76 kills at t~130 s and
+					 * zero OP2 VMPRESSURE lines. Those kills
+					 * come from memorystatus_thread(), whose
+					 * label is the default: arm of a switch
+					 * and therefore says nothing about the
+					 * trigger.
 					 *
 					 * react_limit is what just expired: it is
 					 * reset to active+inactive above, so a
