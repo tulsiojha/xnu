@@ -3466,6 +3466,19 @@ volatile uint32_t op2_rp_ms[OP2_RPMAP];
 volatile uint32_t op2_rp_q[OP2_RPMAP];
 volatile uint32_t op2_rp_ql[OP2_RPMAP];
 volatile uint32_t op2_rp_rnm[OP2_RPMAP];
+/*
+ * The destination port *object* at send time, kept alongside rnm.
+ *
+ * rnm alone cannot name the destination of a blocked call: when a service's
+ * receive right is released the port goes to limbo and ip_receiver_name is
+ * cleared (ipc_port.c:610), so the most interesting case reads `rnm=0`. The
+ * address still identifies the port, and the bootstrap hook keys its
+ * name table on it, so the two together can name a port that has no name.
+ *
+ * Used as a key only -- never dereferenced at dump time, which is the rule
+ * B166 forced.
+ */
+volatile uint64_t op2_rp_dstp[OP2_RPMAP];
 volatile uint32_t op2_rp_total;
 volatile uint32_t op2_rp_coll;
 
@@ -3507,32 +3520,79 @@ volatile uint32_t op2_rp_coll;
 #define OP2_BSMAP   128         /* nm -> service name slots */
 #define OP2_BSN     64          /* service name length */
 #define OP2_BSPEND  24          /* per-thread "last lookup" slots */
+#define OP2_BSRING  32          /* last N lookups, see op2_bs_ring_* */
+#define OP2_BSPORT  48          /* port object -> service name slots */
 #define OP2_BS_ID   0x77303074  /* libxpc handshake msgh_id */
 
 struct op2_bs_pend {
 	uintptr_t th;           /* owner thread; 0 = unused */
-	uint32_t  nm;           /* port already bound to `name`, 0 = none */
+	uint32_t  used;         /* this lookup has been consumed */
+	uint32_t  rseq;         /* ring sequence this lookup occupies */
 	char      name[OP2_BSN];
 };
 
 static struct op2_bs_pend op2_bs_pend[OP2_BSPEND];
 
+/*
+ * The last OP2_BSRING bootstrap lookups.
+ *
+ * B170 printed the *first* 200 events and the budget ran out at log line 925,
+ * while SpringBoard's task dump does not start until line 1650. Every lookup
+ * SpringBoard made -- the only ones that matter, because SpringBoard is the
+ * thread that parks -- was therefore invisible, and the log looked like
+ * SpringBoard never looked anything up at all. Same trap as the send ring:
+ * the messages that explain a block are the last ones, so keep the tail and
+ * print it at dump time instead of streaming the head.
+ *
+ * nm is filled in later, at the handshake, which is the only point where the
+ * port number is known. rseq guards that write: if the ring slot has since
+ * been reused, the nm is dropped rather than written onto a newer entry.
+ */
+volatile uint32_t op2_bs_ring_pid[OP2_BSRING];
+volatile uint32_t op2_bs_ring_loc[OP2_BSRING];
+volatile uint32_t op2_bs_ring_id[OP2_BSRING];
+volatile uint32_t op2_bs_ring_nm[OP2_BSRING];
+volatile uint32_t op2_bs_ring_seq[OP2_BSRING];
+volatile char     op2_bs_ring_name[OP2_BSRING][OP2_BSN];
+volatile uint32_t op2_bs_ring_pos;
+volatile uint32_t op2_bs_ring_gen;
+
 volatile uint32_t op2_bs_nm_key[OP2_BSMAP];
 volatile uint32_t op2_bs_nm_pid[OP2_BSMAP];
 volatile char     op2_bs_nm_name[OP2_BSMAP][OP2_BSN];
+
+/*
+ * Port *object* -> service name.
+ *
+ * The nm table cannot help the case that matters. When a service's receive
+ * right is released the port goes to limbo -- ipc_port.c:608-612, "make port
+ * be in limbo" -- which clears ip_receiver_name and ip_mscount but leaves
+ * ip_receiver valid. Such a port has no name to look up, ever again: B170's
+ * parked request reads exactly that, `st=1 rnm=0 ms=0`. ipc_kmsg.c:692 calls
+ * the same state "in-transit".
+ *
+ * The name is still knowable, just not from the port. It is recorded here at
+ * the handshake, keyed by the object's address, so a later dump can name a
+ * port that has since lost its name. The pointer is only used as a key -- it
+ * is never dereferenced, so a recycled address costs a wrong label on one
+ * line, not a fault.
+ */
+volatile uint64_t op2_bs_port_ptr[OP2_BSPORT];
+volatile char     op2_bs_port_name[OP2_BSPORT][OP2_BSN];
+
 volatile uint32_t op2_bs_lookups;  /* requests seen on itk_bootstrap */
 volatile uint32_t op2_bs_hand;     /* handshakes seen */
 volatile uint32_t op2_bs_attrib;   /* nm -> name bindings made */
 volatile uint32_t op2_bs_unres;    /* handshakes with no name to bind */
+volatile uint32_t op2_bs_limbo;    /* handshakes to an unnamed port */
+volatile uint32_t op2_bs_pbind;    /* port object -> name bindings */
 
 /*
- * Print budget. A bootstrap lookup is cheap and frequent -- SpringBoard alone
- * issues dozens at launch -- and the ramoops ring is 256 KB, so the lines are
- * capped well below the number of events. The counters above and the table
- * below are the durable record; these lines are only for reading the order of
- * events around a failure.
+ * Print budget for the streaming lines. Deliberately small now that the ring
+ * above carries the durable record: the streaming copy exists to show the
+ * early boot in order, and it must not crowd out the ring.
  */
-static int op2_bs_left = 200;
+static int op2_bs_left = 60;
 
 static void
 op2_bs_trace(struct arm_saved_state * regs)
@@ -3549,7 +3609,9 @@ op2_bs_trace(struct arm_saved_state * regs)
 	uintptr_t th;
 	struct op2_bs_pend *pd;
 	char name[OP2_BSN];
+	uint64_t dport = 0;
 	uint32_t dnm = 0;
+	uint32_t pid;
 	int is_boot = 0, live = 0;
 
 	if (__improbable((saved_state64(regs)->x[1] & 0x1) == 0)) {
@@ -3585,9 +3647,12 @@ op2_bs_trace(struct arm_saved_state * regs)
 
 		if (p == boot) {
 			is_boot = 1;
-		} else if (p->ip_receiver != IS_NULL) {
-			dnm = p->ip_messages.imq_receiver_name;
-			live = 1;
+		} else {
+			dport = (uint64_t)(uintptr_t)p;
+			if (p->ip_receiver != IS_NULL) {
+				dnm = p->ip_messages.imq_receiver_name;
+				live = 1;
+			}
 		}
 	}
 	is_read_unlock(self->itk_space);
@@ -3597,21 +3662,42 @@ op2_bs_trace(struct arm_saved_state * regs)
 	if (pd->th != th) {
 		/* Fresh thread, or a recycled pointer: drop stale state. */
 		pd->th = th;
-		pd->nm = 0;
+		pd->used = 1;
+		pd->rseq = 0;
 		pd->name[0] = '\0';
 	}
 
 	if (is_boot) {
+		uint32_t ri;
+		uint32_t gen;
+
 		op2_bs_lookups++;
 		op2_sb_capture_name((user_addr_t)saved_state64(regs)->x[0],
 		    name, sizeof(name));
+		pid = (uint32_t)proc_selfpid();
+		/*
+		 * Record unconditionally, before any budget: the ring is the
+		 * record and a gap in it is worse than a missing print.
+		 */
+		ri = op2_bs_ring_pos % OP2_BSRING;
+		gen = ++op2_bs_ring_gen;
+		op2_bs_ring_pid[ri] = pid;
+		op2_bs_ring_loc[ri] = h.local;
+		op2_bs_ring_id[ri] = (uint32_t)h.id;
+		op2_bs_ring_nm[ri] = 0;
+		strlcpy((char *)op2_bs_ring_name[ri], name, OP2_BSN);
+		/* Publish the slot last, keyed by gen. */
+		op2_bs_ring_seq[ri] = gen;
+		op2_bs_ring_pos = ri + 1;
+
 		if (name[0] != '\0') {
 			strlcpy(pd->name, name, sizeof(pd->name));
-			pd->nm = 0;
+			pd->used = 0;
+			pd->rseq = gen;
 			if (op2_bs_left > 0) {
 				op2_bs_left--;
-				kprintf("OP2 BSTRAP: pid=%d id=0x%x loc=%u "
-				    "sz=%u name=%s [%d]\n", proc_selfpid(),
+				kprintf("OP2 BSTRAP: pid=%u id=0x%x loc=%u "
+				    "sz=%u name=%s [%d]\n", pid,
 				    (uint32_t)h.id, h.local, h.size, name,
 				    op2_bs_left);
 			}
@@ -3623,43 +3709,85 @@ op2_bs_trace(struct arm_saved_state * regs)
 			 * whichever service this thread looked up last.
 			 */
 			pd->name[0] = '\0';
-			pd->nm = 0;
+			pd->used = 1;
+			pd->rseq = 0;
 		}
 		return;
 	}
 
-	if ((uint32_t)h.id == OP2_BS_ID) {
-		op2_bs_hand++;
-	}
-	if (!live || dnm == 0) {
+	if ((uint32_t)h.id != OP2_BS_ID) {
 		return;
 	}
+	op2_bs_hand++;
+	/*
+	 * Re-check the owner: on two CPUs another thread can hash to this
+	 * slot between the test above and here. Binding a stranger's name to
+	 * our port is precisely the class of confident wrong answer this
+	 * probe exists to avoid, so an unexpected owner loses the name
+	 * instead of borrowing one.
+	 */
+	if (pd->th != th || pd->used || pd->name[0] == '\0') {
+		op2_bs_unres++;
+		return;
+	}
+	pd->used = 1;
+	pid = (uint32_t)proc_selfpid();
 
-	if ((uint32_t)h.id == OP2_BS_ID && pd->name[0] != '\0') {
+	/*
+	 * Bind by object identity first: this survives the port losing its
+	 * name, which is the whole limbo case.
+	 */
+	if (dport != 0) {
+		uint32_t pk = (uint32_t)((dport >> 4) % OP2_BSPORT);
+
+		strlcpy((char *)op2_bs_port_name[pk], pd->name, OP2_BSN);
+		op2_bs_port_ptr[pk] = dport;   /* publish the key last */
+		op2_bs_pbind++;
+	}
+
+	/* Backfill the ring entry so the lookup and its port sit together. */
+	if (pd->rseq != 0) {
+		int s;
+
+		for (s = 0; s < OP2_BSRING; s++) {
+			if (op2_bs_ring_seq[s] == pd->rseq) {
+				op2_bs_ring_nm[s] = dnm;
+				break;
+			}
+		}
+	}
+
+	if (dnm != 0) {
 		uint32_t k = dnm % OP2_BSMAP;
 
 		if (op2_bs_nm_key[k] != dnm ||
 		    strcmp((const char *)op2_bs_nm_name[k], pd->name) != 0) {
-			op2_bs_nm_pid[k] = (uint32_t)proc_selfpid();
+			op2_bs_nm_pid[k] = pid;
 			strlcpy((char *)op2_bs_nm_name[k], pd->name, OP2_BSN);
 			/* Publish the key last: readers gate on it. */
 			op2_bs_nm_key[k] = dnm;
 			op2_bs_attrib++;
 			if (op2_bs_left > 0) {
 				op2_bs_left--;
-				kprintf("OP2 BSNAME: nm=%u pid=%d name=%s "
-				    "[%d]\n", dnm, proc_selfpid(), pd->name,
+				kprintf("OP2 BSNAME: nm=%u pid=%u name=%s "
+				    "[%d]\n", dnm, pid, pd->name,
 				    op2_bs_left);
 			}
 		}
-		pd->nm = dnm;
-	} else if ((uint32_t)h.id == OP2_BS_ID) {
+	} else {
 		/*
-		 * A handshake with no preceding lookup on this thread. Either
-		 * the name was looked up on another thread, or the port came
-		 * from somewhere else entirely. Counted, not guessed at.
+		 * No name on the port: it is in limbo (or never had a receive
+		 * right). The name is still known from the lookup, so say so
+		 * -- this is the line that names a service nobody can reach.
 		 */
-		op2_bs_unres++;
+		op2_bs_limbo++;
+		if (op2_bs_left > 0) {
+			op2_bs_left--;
+			kprintf("OP2 BSLIMBO: pid=%u port=0x%llx loc=%u "
+			    "live=%d name=%s [%d]\n", pid,
+			    (unsigned long long)dport, h.local, live,
+			    pd->name, op2_bs_left);
+		}
 	}
 }
 
@@ -3795,6 +3923,7 @@ op2_sbmm_trace(struct arm_saved_state * regs)
 			op2_rp_id[k] = (uint32_t)h.id;
 			op2_rp_status[k] = op2_sb_req_status;
 			op2_rp_seq[k] = op2_sb_req_seq;
+			op2_rp_dstp[k] = op2_sb_req_dstp;
 			strlcpy((char *)op2_rp_dst[k],
 			    (const char *)op2_sb_req_dst,
 			    sizeof(op2_rp_dst[k]));

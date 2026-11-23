@@ -703,12 +703,23 @@ op2_watch_recv(ipc_port_t pp)
  */
 #define OP2_BSMAP 128           /* Must match sleh.c */
 #define OP2_BSN   64            /* Must match sleh.c */
+#define OP2_BSRING 32           /* Must match sleh.c */
+#define OP2_BSPORT 48           /* Must match sleh.c */
 
 extern volatile uint32_t op2_bs_nm_key[OP2_BSMAP];
 extern volatile uint32_t op2_bs_nm_pid[OP2_BSMAP];
 extern volatile char     op2_bs_nm_name[OP2_BSMAP][OP2_BSN];
+extern volatile uint64_t op2_bs_port_ptr[OP2_BSPORT];
+extern volatile char     op2_bs_port_name[OP2_BSPORT][OP2_BSN];
+extern volatile uint32_t op2_bs_ring_pid[OP2_BSRING];
+extern volatile uint32_t op2_bs_ring_loc[OP2_BSRING];
+extern volatile uint32_t op2_bs_ring_id[OP2_BSRING];
+extern volatile uint32_t op2_bs_ring_nm[OP2_BSRING];
+extern volatile uint32_t op2_bs_ring_seq[OP2_BSRING];
+extern volatile char     op2_bs_ring_name[OP2_BSRING][OP2_BSN];
+extern volatile uint32_t op2_bs_ring_pos, op2_bs_ring_gen;
 extern volatile uint32_t op2_bs_lookups, op2_bs_hand, op2_bs_attrib,
-    op2_bs_unres;
+    op2_bs_unres, op2_bs_limbo, op2_bs_pbind;
 
 static const char *
 op2_bs_svc(uint32_t nm)
@@ -725,24 +736,82 @@ op2_bs_svc(uint32_t nm)
 	return (const char *)op2_bs_nm_name[k];
 }
 
+/*
+ * Service name for a port *object*, independent of any name number.
+ *
+ * This is the only thing that works on a limbo port. Releasing a receive
+ * right clears ip_receiver_name (ipc_port.c:610) while leaving ip_receiver
+ * set, so a port that has lost its service still looks live and reads
+ * `rnm=0` forever -- which is exactly B170's parked request. The address is
+ * used purely as a key and is never dereferenced; a recycled address costs
+ * one mislabelled line, not a fault.
+ */
+static const char *
+op2_bs_svc_ptr(uint64_t p)
+{
+	uint32_t k;
+
+	if (p == 0) {
+		return NULL;
+	}
+	k = (uint32_t)((p >> 4) % OP2_BSPORT);
+	if (op2_bs_port_ptr[k] != p) {
+		return NULL;
+	}
+	return (const char *)op2_bs_port_name[k];
+}
+
+/*
+ * The tail of the bootstrap traffic, oldest first.
+ *
+ * Printed at dump time rather than streamed, because the events that explain
+ * a block are the last ones and a streaming budget always spends itself on
+ * the early boot. B170 is the proof: its 200-line budget was gone by log line
+ * 925 and SpringBoard's dump does not start until 1650, so the log claimed
+ * SpringBoard never performed a lookup.
+ */
+static void
+op2_bs_ring_dump(int32_t elapsed)
+{
+	uint32_t pos = op2_bs_ring_pos;
+	uint32_t i;
+
+	if (pos == 0) {
+		return;
+	}
+	kprintf("OP2 BSRING: t=%ds gen=%u lookups=%u hand=%u attrib=%u "
+	    "pbind=%u limbo=%u unres=%u\n", elapsed, op2_bs_ring_gen,
+	    op2_bs_lookups, op2_bs_hand, op2_bs_attrib, op2_bs_pbind,
+	    op2_bs_limbo, op2_bs_unres);
+	for (i = 0; i < OP2_BSRING; i++) {
+		uint32_t s = (pos + i) % OP2_BSRING;
+
+		if (op2_bs_ring_seq[s] == 0) {
+			continue;
+		}
+		kprintf("OP2 BSR: seq=%u pid=%u loc=%u id=0x%x nm=%u "
+		    "name=%s\n", op2_bs_ring_seq[s], op2_bs_ring_pid[s],
+		    op2_bs_ring_loc[s], op2_bs_ring_id[s],
+		    op2_bs_ring_nm[s], (const char *)op2_bs_ring_name[s]);
+	}
+}
+
 static void
 op2_watch_report(int32_t elapsed)
 {
 	int i;
 
+	/*
+	 * Bootstrap evidence comes first and is NOT gated on the watch slots:
+	 * BSSUM is what proves the hook ran, so it must survive a boot where
+	 * no port was ever armed -- which is exactly the boot where its
+	 * absence would be misread as "the hook never fired".
+	 */
+	op2_bs_ring_dump(elapsed);
 	if (op2_watch_n == 0) {
 		return;
 	}
 	op2_progress_suppress++;
-	/*
-	 * How much of the bootstrap protocol was actually observed. Without
-	 * this, an empty `svc=` everywhere is ambiguous between "no client
-	 * looked anything up" and "the hook never ran" -- and this project has
-	 * already lost a boot to that ambiguity once.
-	 */
-	kprintf("OP2 BSSUM: t=%ds lookups=%u hand=%u attrib=%u unres=%u\n",
-	    elapsed, op2_bs_lookups, op2_bs_hand, op2_bs_attrib,
-	    op2_bs_unres);
 	for (i = 0; i < op2_watch_n; i++) {
 		struct op2_watch_slot *s = &op2_watch[i];
 		uint32_t ds, dr;
@@ -1483,6 +1552,7 @@ op2_dump_send_ring(task_t task, uint32_t reply_nm)
 		extern volatile uint32_t op2_rp_q[OP2_RPMAP];
 		extern volatile uint32_t op2_rp_ql[OP2_RPMAP];
 		extern volatile uint32_t op2_rp_rnm[OP2_RPMAP];
+		extern volatile uint64_t op2_rp_dstp[OP2_RPMAP];
 		extern volatile uint32_t op2_rp_total, op2_rp_coll;
 
 		if (reply_nm != 0) {
@@ -1516,19 +1586,25 @@ op2_dump_send_ring(task_t task, uint32_t reply_nm)
 				/*
 				 * rnm= is launchd's name for the port
 				 * SpringBoard sent to -- the port nobody
-				 * answered from. Resolving it is the whole
-				 * point of the bootstrap hook; when it does
-				 * not resolve the line still stands on its
-				 * own, which is why the name is a suffix and
-				 * not a replacement.
+				 * answered from. When the port is in limbo
+				 * that name is gone, so fall back to the
+				 * object address, which the bootstrap hook
+				 * keys its name table on.
 				 */
 				{
 					const char *sv =
 					    op2_bs_svc(op2_rp_rnm[k]);
 
+					if (sv == NULL) {
+						sv = op2_bs_svc_ptr(
+						    op2_rp_dstp[k]);
+					}
 					kprintf("OP2 RPMAP: SENTTO rnm=%u "
-					    "svc=%s\n", op2_rp_rnm[k],
-					    (sv != NULL) ? sv : "<unresolved>");
+					    "dstp=0x%llx svc=%s\n",
+					    op2_rp_rnm[k],
+					    (unsigned long long)op2_rp_dstp[k],
+					    (sv != NULL) ? sv :
+					    "<unresolved>");
 				}
 			} else if (op2_rp_loc[k] == 0) {
 				kprintf(" MISS empty (never sent on this port)\n");
