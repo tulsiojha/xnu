@@ -3343,6 +3343,18 @@ volatile uint32_t op2_sb_ring_sz[OP2_SB_RING];
 volatile uint32_t op2_sb_ring_bits[OP2_SB_RING];
 volatile char     op2_sb_ring_name[OP2_SB_RING][48];
 volatile char     op2_sb_ring_dst[OP2_SB_RING][24];
+/*
+ * Did this send's destination equal the sender's own bootstrap port?
+ *
+ * B172 shows SpringBoard sending a 224-byte message to a launchd-owned port
+ * and then parking on the *same* reply port after an XPC handshake to a
+ * different port. That 224-byte message is almost certainly the bootstrap
+ * lookup -- the size is right for an inline 128-byte name_t -- but "almost
+ * certainly" is what B164's wrong AttentionAwareness attribution was built
+ * on. This flag replaces the inference with a fact, and it costs one pointer
+ * compare inside a block that already holds the entry.
+ */
+volatile uint32_t op2_sb_ring_isboot[OP2_SB_RING];
 volatile uint32_t op2_sb_ring_pos;
 volatile uint32_t op2_sb_ring_seq;
 
@@ -3587,6 +3599,26 @@ volatile char     op2_bs_nm_name[OP2_BSMAP][OP2_BSN];
 volatile uint64_t op2_bs_port_ptr[OP2_BSPORT];
 volatile char     op2_bs_port_name[OP2_BSPORT][OP2_BSN];
 
+/*
+ * Reply port -> the service name looked up on it.
+ *
+ * This is the join that names the parked call. libxpc looks a service up and
+ * then connects on the *same* reply port, so when SpringBoard parks waiting
+ * for a reply on port N, the name it looked up on port N is the service it is
+ * waiting for. B172 shows exactly that shape: one send on loc=3843 to a
+ * launchd-owned port, then the parked send on loc=3843 to a port that is in
+ * limbo.
+ *
+ * Keyed by the reply port name because that is the only identifier the parked
+ * thread and the lookup share -- the destination port number differs (that is
+ * the whole point of a lookup) and the destination object has lost its name
+ * by the time anyone asks.
+ */
+#define OP2_BSLOC   64
+volatile uint32_t op2_bs_loc_key[OP2_BSLOC];
+volatile uint32_t op2_bs_loc_pid[OP2_BSLOC];
+volatile char     op2_bs_loc_name[OP2_BSLOC][OP2_BSN];
+
 volatile uint32_t op2_bs_lookups;  /* requests seen on itk_bootstrap */
 volatile uint32_t op2_bs_hand;     /* handshakes seen */
 volatile uint32_t op2_bs_attrib;   /* nm -> name bindings made */
@@ -3720,9 +3752,22 @@ op2_bs_trace(struct arm_saved_state * regs)
 		}
 
 		if (name[0] != '\0') {
+			uint32_t lk = h.local % OP2_BSLOC;
+
 			strlcpy(pd->name, name, sizeof(pd->name));
 			pd->used = 0;
 			pd->rseq = gen;
+			/*
+			 * Remember it against the reply port too, so the dump
+			 * can name the service a thread is parked on without
+			 * needing the destination to still have a name.
+			 */
+			if (h.local != 0) {
+				op2_bs_loc_pid[lk] = pid;
+				strlcpy((char *)op2_bs_loc_name[lk], name,
+				    OP2_BSN);
+				op2_bs_loc_key[lk] = h.local;  /* key last */
+			}
 			if (op2_bs_left > 0) {
 				op2_bs_left--;
 				kprintf("OP2 BSTRAP: pid=%u id=0x%x loc=%u "
@@ -3866,6 +3911,23 @@ op2_sbmm_trace(struct arm_saved_state * regs)
 		op2_sb_ring_dst[p][0] = '\0';
 		op2_sb_capture_dst(h.remote, (char *)op2_sb_ring_dst[p],
 		    (int)sizeof(op2_sb_ring_dst[p]));
+		op2_sb_ring_isboot[p] = 0;
+		{
+			task_t self0 = current_task();
+			ipc_entry_t e0;
+
+			if (self0 != TASK_NULL && self0->itk_bootstrap != IP_NULL) {
+				is_read_lock(self0->itk_space);
+				e0 = ipc_entry_lookup(self0->itk_space,
+				    (mach_port_name_t)h.remote);
+				if (e0 != IE_NULL && e0->ie_object != IO_NULL &&
+				    (ipc_port_t)e0->ie_object ==
+				    self0->itk_bootstrap) {
+					op2_sb_ring_isboot[p] = 1;
+				}
+				is_read_unlock(self0->itk_space);
+			}
+		}
 		op2_sb_ring_pos = (p + 1) % OP2_SB_RING;
 		op2_sb_ring_seq++;
 	}

@@ -719,6 +719,10 @@ extern volatile uint32_t op2_bs_ring_seq[OP2_BSRING];
 extern volatile uint32_t op2_bs_ring_rep[OP2_BSRING];
 extern volatile char     op2_bs_ring_name[OP2_BSRING][OP2_BSN];
 extern volatile uint32_t op2_bs_ring_pos, op2_bs_ring_gen;
+#define OP2_BSLOC 64            /* Must match sleh.c */
+extern volatile uint32_t op2_bs_loc_key[OP2_BSLOC];
+extern volatile uint32_t op2_bs_loc_pid[OP2_BSLOC];
+extern volatile char     op2_bs_loc_name[OP2_BSLOC][OP2_BSN];
 extern volatile uint32_t op2_bs_lookups, op2_bs_hand, op2_bs_attrib,
     op2_bs_unres, op2_bs_limbo, op2_bs_pbind;
 
@@ -747,6 +751,29 @@ op2_bs_svc(uint32_t nm)
  * used purely as a key and is never dereferenced; a recycled address costs
  * one mislabelled line, not a fault.
  */
+/*
+ * The service name looked up on a given reply port.
+ *
+ * This is how the parked call gets named. libxpc looks a service up and then
+ * connects on the same reply port, so the name recorded against the port a
+ * thread is blocked receiving on is the service it is waiting for -- and that
+ * works even when the destination port is in limbo and has no name left.
+ */
+static const char *
+op2_bs_lookup(uint32_t loc)
+{
+	uint32_t k;
+
+	if (loc == 0) {
+		return NULL;
+	}
+	k = loc % OP2_BSLOC;
+	if (op2_bs_loc_key[k] != loc) {
+		return NULL;
+	}
+	return (const char *)op2_bs_loc_name[k];
+}
+
 static const char *
 op2_bs_svc_ptr(uint64_t p)
 {
@@ -1301,12 +1328,14 @@ op2_dump_send_ring(task_t task, uint32_t reply_nm)
 	extern volatile char op2_sb_ring_name[OP2_SB_RING][48];
 	extern volatile char op2_sb_ring_dst[OP2_SB_RING][24];
 	extern volatile uint32_t op2_sb_ring_pos, op2_sb_ring_seq;
+	extern volatile uint32_t op2_sb_ring_isboot[OP2_SB_RING];
 
 	ipc_port_t ports[OP2_SB_RING];
 	uint32_t rmts[OP2_SB_RING], locs[OP2_SB_RING];
 	uint32_t ids[OP2_SB_RING], szs[OP2_SB_RING], bits[OP2_SB_RING];
 	char names[OP2_SB_RING][48];
 	char dsts[OP2_SB_RING][24];
+	uint32_t isboot[OP2_SB_RING];
 	uint32_t seq = op2_sb_ring_seq;
 	uint32_t pos = op2_sb_ring_pos;
 	uint32_t start, cnt, i;
@@ -1331,6 +1360,7 @@ op2_dump_send_ring(task_t task, uint32_t reply_nm)
 		    sizeof(names[i]));
 		strlcpy(dsts[i], (const char *)op2_sb_ring_dst[k],
 		    sizeof(dsts[i]));
+		isboot[i] = op2_sb_ring_isboot[k];
 		ports[i] = IP_NULL;
 	}
 
@@ -1358,6 +1388,9 @@ op2_dump_send_ring(task_t task, uint32_t reply_nm)
 		}
 		if (dsts[i][0] != '\0') {
 			kprintf(" dstowner=[%s]", dsts[i]);
+		}
+		if (isboot[i]) {
+			kprintf(" BOOT");
 		}
 		/*
 		 * Mark the request whose reply is outstanding. This is the
@@ -1608,6 +1641,22 @@ op2_dump_send_ring(task_t task, uint32_t reply_nm)
 					    (unsigned long long)op2_rp_dstp[k],
 					    (sv != NULL) ? sv :
 					    "<unresolved>");
+					/*
+					 * The name looked up on this reply
+					 * port. If the parked call has a
+					 * lookup here, the service it is
+					 * stuck on is named outright.
+					 */
+					{
+						const char *lk =
+						    op2_bs_lookup(reply_nm);
+
+						kprintf("OP2 RPMAP: LOOKUP "
+						    "loc=%u svc=%s\n",
+						    reply_nm,
+						    (lk != NULL) ? lk :
+						    "<none>");
+					}
 				}
 			} else if (op2_rp_loc[k] == 0) {
 				kprintf(" MISS empty (never sent on this port)\n");
