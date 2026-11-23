@@ -759,6 +759,19 @@ op2_watch_report(int32_t elapsed)
 				    !SLIST_EMPTY(&wp->ip_messages.imq_klist)) {
 					kl = 1;
 				}
+				/*
+				 * KNOWN-WRONG, deliberately left: this is a lower
+				 * bound that reads 0 for every port waitq. Waiters
+				 * on a port live on the receive turnstile's priority
+				 * queue, not on imq_wait_queue (see the note in
+				 * op2_port_census), so this test cannot see them.
+				 * Fixing it here would mean resolving the owner task
+				 * and taking task_lock on it from the watch, without
+				 * a reference -- a use-after-free waiting for a task
+				 * teardown. The census does it safely and is the
+				 * number to trust; the watch's other fields (snd,
+				 * rcv, q, head) are unaffected.
+				 */
 				wt = waitq_empty(&wp->ip_messages.imq_wait_queue)
 				    ? 0 : 1;
 			}
@@ -1186,6 +1199,13 @@ op2_dump_send_ring(task_t task, uint32_t reply_nm)
 		 * whole point of the dump: loc == the parked reply port's
 		 * name means this send is the one the thread is waiting on,
 		 * and its destination is the dependency.
+		 *
+		 * B165 is the cautionary case: SpringBoard was parked on
+		 * reply port nm=4099 and no entry in the 8-slot ring carried
+		 * loc=4099 at all, so nothing got marked. Absence of
+		 * <=REPLY-WAIT means "the parked send predates the ring",
+		 * NOT "the parked send was not to a port". Do not read an
+		 * unmarked ring as evidence about the blocked call.
 		 */
 		if (reply_nm != 0 && locs[i] == reply_nm) {
 			kprintf(" <=REPLY-WAIT");
@@ -1201,6 +1221,16 @@ op2_dump_send_ring(task_t task, uint32_t reply_nm)
 	 * is the last send that carried a reply port, and a thread parked in
 	 * mach_msg receive with a reply port outstanding is exactly what a
 	 * synchronous XPC/MIG call looks like from the kernel side.
+	 *
+	 * "Last send that carried a reply port" is only the parked call if
+	 * the thread stopped sending after it. B164 satisfied that by luck
+	 * (its SBREQ loc == the parked port's nm == 3331, so <=REPLY-WAIT
+	 * appeared and named a real dependency). B165 did not: SpringBoard
+	 * kept doing notifyd round-trips after parking, so the slot held a
+	 * notifyd request to a *live* peer (recv=1, q=0/6) and the parked
+	 * port was never named. Treat a missing <=REPLY-WAIT on SBREQ as
+	 * "this slot is stale", and cross-check the parked port's own nm
+	 * against the ring before believing any attribution here.
 	 */
 	{
 		extern volatile uint32_t op2_sb_req_rmt, op2_sb_req_loc,
@@ -1335,6 +1365,11 @@ op2_dump_one_task(task_t task)
 	char comm[32];
 	thread_t grabbed[OP2_DUMP_MAX_THREADS];
 	uint64_t ids[OP2_DUMP_MAX_THREADS];
+	/*
+	 * backboardd's image list is task-level, so dump it once per boot
+	 * rather than once per sample -- the ring has to hold four samples.
+	 */
+	static int bb_imgs_done;
 	uint64_t evs[OP2_DUMP_MAX_THREADS];
 	uint64_t wqs[OP2_DUMP_MAX_THREADS];
 	ast_t whys[OP2_DUMP_MAX_THREADS];
@@ -1586,9 +1621,39 @@ op2_dump_one_task(task_t task)
 		 * left it with 2 threads and no log output at all, so "where
 		 * in userland" is the open question, and a thread that is not
 		 * blocked in a syscall is a different answer, not a boring one.
+		 *
+		 * The image list is task-level (task->all_image_info_addr), not
+		 * per-thread, so print it once. Doing it per thread duplicated
+		 * the whole list for every SpringBoard thread -- two copies at
+		 * n=2 -- out of a 256 KiB ring that has to also hold the
+		 * backtrace and the census.
 		 */
 		if (strcmp(comm, "SpringBoard") == 0) {
-			op2_dump_images(task, i);
+			if (i == 0) {
+				op2_dump_images(task, i);
+			}
+			op2_dump_ustack(task, grabbed[i], i);
+		}
+		/*
+		 * backboardd, but only threads that are NOT idle in mach_msg.
+		 *
+		 * B164 and B165 both show exactly one backboardd thread parked
+		 * in ulock_wait (x16=515) instead of a receive, at the same
+		 * static address 0x180a639d4 in both boots -- only its thread
+		 * index moves (T2 then T7). Everything else in the process is
+		 * an ordinary mach_msg RCV thread and MSGCNT keeps advancing,
+		 * so this single thread is the only candidate for "backboardd
+		 * is up but not answering". Where it is in userland is the
+		 * question the plist probe could not answer. Filtering on x16
+		 * keeps this to one backtrace instead of fifteen, and the image
+		 * list is dumped once so the frames resolve against backboardd
+		 * itself rather than only the shared cache.
+		 */
+		if (strcmp(comm, "backboardd") == 0 && x16 != -31) {
+			if (!bb_imgs_done) {
+				op2_dump_images(task, i);
+				bb_imgs_done = 1;
+			}
 			op2_dump_ustack(task, grabbed[i], i);
 		}
 		if (pid == 1 && (sts[i] & 0x4)) {       /* TH_RUN */
@@ -1858,8 +1923,13 @@ op2_msgcounters(int32_t elapsed)
  * membership. That is the set for which no wakeup mechanism exists at all,
  * so a message there can only leave by someone polling the port later.
  * A queue that merely has no knote *yet* is not deadend if a thread waits.
+ *
+ * "no waiting thread" used to be read off waitq_empty(&imq_wait_queue), which
+ * is structurally always true for a port and therefore made the whole
+ * deadend definition vacuous. See the note on the waitq collection below.
  */
 #define OP2_TREND_MAX 16
+#define OP2_CENSUS_MAX_THREADS 64
 static int32_t op2_trend[2][OP2_TREND_MAX];
 static int op2_trend_n[2];
 
@@ -1871,6 +1941,8 @@ op2_port_census(int pid, const char *label, int32_t elapsed, int slot)
 	ipc_space_t is;
 	ipc_entry_num_t i;
 	uint32_t nrecv = 0, nkl = 0, nwt = 0, nq = 0, ndead = 0;
+	struct waitq *twq[OP2_CENSUS_MAX_THREADS];
+	int ntwq = 0;
 
 	lck_mtx_lock(&tasks_threads_lock);
 	queue_iterate(&tasks, scan, task_t, tasks) {
@@ -1895,11 +1967,43 @@ op2_port_census(int pid, const char *label, int32_t elapsed, int slot)
 		return;
 	}
 
+	/*
+	 * Collect the task's thread wait queues BEFORE taking the space lock.
+	 *
+	 * waitq_empty(&pp->ip_messages.imq_wait_queue) is the wrong question
+	 * for a port. The mqueue is initialised SYNC_POLICY_PORT, so
+	 * waitq_get_safeq() redirects every waiter to the receive turnstile's
+	 * priority queue (or to the global eventq when no turnstile exists),
+	 * and waitq_assert_wait64_locked() enqueues on that safeq. The port's
+	 * own waitq_queue therefore stays empty no matter how many threads are
+	 * parked on it: B163 printed wt=0 at every sample while T0 was
+	 * demonstrably blocked in mach_msg_trap on that very port.
+	 *
+	 * thread->waitq still names the *original* waitq (this is the same
+	 * invariant op2_dump_port_owner relies on), so a membership test
+	 * against it is correct, needs no turnstile locking, and does not
+	 * nest task_lock inside the IPC space lock.
+	 */
+	task_lock(t);
+	{
+		thread_t th;
+
+		queue_iterate(&t->threads, th, thread_t, task_threads) {
+			if (ntwq >= OP2_CENSUS_MAX_THREADS) {
+				break;
+			}
+			if (th->waitq != NULL) {
+				twq[ntwq++] = th->waitq;
+			}
+		}
+	}
+	task_unlock(t);
+
 	is_read_lock(is);
 	for (i = 0; i < is->is_table_size; i++) {
 		ipc_entry_t e = &is->is_table[i];
 		ipc_port_t pp;
-		int kl, wt;
+		int kl, wt, k;
 
 		if (e->ie_object == IO_NULL) {
 			continue;
@@ -1917,7 +2021,13 @@ op2_port_census(int pid, const char *label, int32_t elapsed, int slot)
 		nrecv++;
 		kl = (IMQ_KLIST_VALID(&pp->ip_messages) &&
 		    !SLIST_EMPTY(&pp->ip_messages.imq_klist)) ? 1 : 0;
-		wt = waitq_empty(&pp->ip_messages.imq_wait_queue) ? 0 : 1;
+		wt = 0;
+		for (k = 0; k < ntwq; k++) {
+			if (twq[k] == &pp->ip_messages.imq_wait_queue) {
+				wt = 1;
+				break;
+			}
+		}
 		if (kl) {
 			nkl++;
 		}
