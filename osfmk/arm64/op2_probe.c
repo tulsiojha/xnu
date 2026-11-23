@@ -1124,6 +1124,42 @@ op2_dump_port_owner(uint64_t wq)
  * an IPC space lock across it is how a diagnostic turns into a deadlock.
  */
 #define OP2_SB_RING 8
+/*
+ * Must match OP2_RPMAP in sleh.c, which owns the arrays. Duplicated rather
+ * than shared because these two files have no common header, exactly as
+ * OP2_SB_RING already is (op2_probe.c:1126 and sleh.c:3183).
+ */
+#define OP2_RPMAP 64
+
+/*
+ * Name the kind of right an ipc_entry held.
+ *
+ * The difference matters for "why is there no reply": a SEND right to a live
+ * port means the peer received something and owes an answer, a SEND_ONCE right
+ * that is already spent means the send could not have been delivered at all,
+ * and a DEAD_NAME means the receive right was gone before the send. Before
+ * B167 the probe inferred this from the port object at dump time, which is
+ * what produced the B164/B166 `sp=NOTASK` ambiguity.
+ */
+static const char *
+op2_right_name(uint32_t t)
+{
+	switch (t) {
+	case MACH_PORT_TYPE_SEND:
+		return "SEND";
+	case MACH_PORT_TYPE_SEND_ONCE:
+		return "SEND_ONCE";
+	case MACH_PORT_TYPE_RECEIVE:
+		return "RECEIVE";
+	case MACH_PORT_TYPE_PORT_SET:
+		return "PORT_SET";
+	case MACH_PORT_TYPE_DEAD_NAME:
+		return "DEAD_NAME";
+	default:
+		return "?";
+	}
+}
+
 
 static void
 op2_dump_send_ring(task_t task, uint32_t reply_nm)
@@ -1354,6 +1390,77 @@ op2_dump_send_ring(task_t task, uint32_t reply_nm)
 				}
 				kprintf("OP2 SBREQQ: id=0x%x sz=%u n=%u name=%s hx=%s\n",
 				    head->ikm_header->msgh_id, bsz, n, nm2, hx);
+			}
+		}
+	}
+
+	/*
+	 * Resolve the reply port the thread is actually parked on.
+	 *
+	 * Everything above is a guess about *which* send is the parked one:
+	 * the ring only holds 8 entries, and the single "last request" slot
+	 * is only correct if the thread stopped sending after it parked. B164
+	 * satisfied that by luck; B165 did not, and the slot had already been
+	 * replaced by a healthy notifyd call.
+	 *
+	 * reply_nm is not a guess. It is imq_receiver_name of the port the
+	 * thread is blocked receiving on, so look *that* up in the map
+	 * instead of asking which send came last.
+	 *
+	 * `body=` is explicitly labelled as a body scan, not a service name:
+	 * the string in an XPC body is not the lookup argument, and reading
+	 * it as one is what produced B164's wrong AttentionAwareness
+	 * attribution. It is here because it is the only name available, not
+	 * because it is trustworthy.
+	 */
+	{
+		extern volatile uint32_t op2_rp_loc[OP2_RPMAP];
+		extern volatile uint32_t op2_rp_id[OP2_RPMAP];
+		extern volatile uint32_t op2_rp_status[OP2_RPMAP];
+		extern volatile uint32_t op2_rp_seq[OP2_RPMAP];
+		extern volatile char op2_rp_dst[OP2_RPMAP][24];
+		extern volatile char op2_rp_body[OP2_RPMAP][48];
+		extern volatile uint32_t op2_rp_bits[OP2_RPMAP];
+		extern volatile uint32_t op2_rp_sor[OP2_RPMAP];
+		extern volatile uint32_t op2_rp_ms[OP2_RPMAP];
+		extern volatile uint32_t op2_rp_q[OP2_RPMAP];
+		extern volatile uint32_t op2_rp_ql[OP2_RPMAP];
+		extern volatile uint32_t op2_rp_rnm[OP2_RPMAP];
+		extern volatile uint32_t op2_rp_total, op2_rp_coll;
+
+		if (reply_nm != 0) {
+			uint32_t k = reply_nm % OP2_RPMAP;
+
+			kprintf("OP2 RPMAP: nm=%u slot=%u total=%u coll=%u",
+			    reply_nm, k, op2_rp_total, op2_rp_coll);
+			if (op2_rp_loc[k] == reply_nm) {
+				kprintf(" HIT seq=%u id=0x%x st=%u dstowner=[%s] body=%s\n",
+				    op2_rp_seq[k], op2_rp_id[k],
+				    op2_rp_status[k],
+				    (const char *)op2_rp_dst[k],
+				    (const char *)op2_rp_body[k]);
+				/*
+				 * The right SpringBoard held and the
+				 * destination's counters, all sampled at
+				 * send time. This is the line that decides
+				 * whether "no reply" means "the peer was
+				 * never reachable" (DEAD_NAME, or SEND_ONCE
+				 * already consumed) or "the peer had it and
+				 * did not answer" (SEND, mscount advanced,
+				 * queue empty). It replaces reading the port
+				 * at dump time, which B166 showed can land
+				 * on recycled memory.
+				 */
+				kprintf("OP2 RPMAP: HIT right=%s(0x%x) sor=%u ms=%u q=%u/%u rnm=%u\n",
+				    op2_right_name(op2_rp_bits[k]),
+				    op2_rp_bits[k], op2_rp_sor[k],
+				    op2_rp_ms[k], op2_rp_q[k], op2_rp_ql[k],
+				    op2_rp_rnm[k]);
+			} else if (op2_rp_loc[k] == 0) {
+				kprintf(" MISS empty (never sent on this port)\n");
+			} else {
+				kprintf(" MISS evicted by loc=%u\n",
+				    op2_rp_loc[k]);
 			}
 		}
 	}

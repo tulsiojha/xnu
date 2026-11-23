@@ -3405,6 +3405,70 @@ volatile char     op2_sb_req_dst[24];
 volatile uint32_t op2_sb_req_status;
 volatile uint64_t op2_sb_req_dstp;
 
+/*
+ * Reply port -> destination map.
+ *
+ * Both of the structures above answer the wrong question, and three boots
+ * proved it in three different ways:
+ *
+ *   B163  the parked reply port was not in the 8-slot ring at all.
+ *   B164  it was -- by luck, loc == nm -- and the entry named a real
+ *         dependency. That made the "last request" slot look reliable.
+ *   B165  it was not. SpringBoard kept doing notifyd round-trips after
+ *         parking, so the single slot held a healthy notifyd call (live
+ *         peer, queue drained) and the parked port nm=4099 was never
+ *         named by anything.
+ *
+ * What is actually needed is "the request that used *this* reply port", and
+ * that request can be arbitrarily old. So index by the reply port name
+ * itself: direct-mapped, no eviction policy, one index to look up. A repeat
+ * loc overwrites itself (the common case, one reply port per outstanding
+ * call); two locs colliding just lose the older entry, and 64 slots against
+ * roughly ten live reply ports makes that rare. op2_rp_coll counts it, so a
+ * MISS can be distinguished from eviction without guessing.
+ *
+ * Deliberately does NOT store the destination port pointer. The ring and the
+ * request slot both keep one, but they are read within seconds of the send;
+ * a map entry can be minutes old, and by then the port may have been
+ * destroyed and its zone slot reused. op2_kva_ok() checks the address range,
+ * not the object, so dereferencing it later is a use-after-free waiting for a
+ * teardown. The owner *name* resolved at send time is the durable fact, and
+ * it is the one that answers the question.
+ */
+#define OP2_RPMAP 64
+/* Must match OP2_RPMAP in op2_probe.c, which indexes it. */
+volatile uint32_t op2_rp_loc[OP2_RPMAP];
+volatile uint32_t op2_rp_id[OP2_RPMAP];
+volatile uint32_t op2_rp_status[OP2_RPMAP];
+volatile uint32_t op2_rp_seq[OP2_RPMAP];
+volatile char     op2_rp_dst[OP2_RPMAP][24];
+volatile char     op2_rp_body[OP2_RPMAP][48];
+/*
+ * Destination state sampled at send time.
+ *
+ * B166 printed the parked request's destination as
+ * `is=0xfffffff05b46aaa0 owner=[?] sp=NOTASK q=1/6 nm=0` -- and the same
+ * address appeared in the same dump as a *live port object* belonging to
+ * launchd. An address cannot be both an ipc_space and an ipc_port, so one of
+ * those two reads was of freed memory. That is the whole reason these exist:
+ * everything below is copied out while the entry is still looked up and the
+ * object is still referenced by it, and the dump never dereferences the port
+ * again.
+ *
+ * The point of interest is IE_BITS_TYPE(ie_bits), which says what kind of
+ * right SpringBoard held: SEND, SEND_ONCE, or DEAD_NAME. Those three have
+ * completely different meanings for "why is there no reply", and the port
+ * pointer alone cannot distinguish them.
+ */
+volatile uint32_t op2_rp_bits[OP2_RPMAP];
+volatile uint32_t op2_rp_sor[OP2_RPMAP];
+volatile uint32_t op2_rp_ms[OP2_RPMAP];
+volatile uint32_t op2_rp_q[OP2_RPMAP];
+volatile uint32_t op2_rp_ql[OP2_RPMAP];
+volatile uint32_t op2_rp_rnm[OP2_RPMAP];
+volatile uint32_t op2_rp_total;
+volatile uint32_t op2_rp_coll;
+
 static void
 op2_sbmm_trace(struct arm_saved_state * regs)
 {
@@ -3460,6 +3524,8 @@ op2_sbmm_trace(struct arm_saved_state * regs)
 	 * the comment on op2_sb_req_* for why this lives outside the ring.
 	 */
 	if (h.local != 0) {
+		uint32_t rk = h.local % OP2_RPMAP;
+
 		op2_sb_req_rmt = h.remote;
 		op2_sb_req_loc = h.local;
 		op2_sb_req_id = (uint32_t)h.id;
@@ -3470,6 +3536,12 @@ op2_sbmm_trace(struct arm_saved_state * regs)
 		    (int)sizeof(op2_sb_req_dst));
 		op2_sb_req_status = 0;
 		op2_sb_req_dstp = 0;
+		op2_rp_bits[rk] = 0;
+		op2_rp_sor[rk] = 0;
+		op2_rp_ms[rk] = 0;
+		op2_rp_q[rk] = 0;
+		op2_rp_ql[rk] = 0;
+		op2_rp_rnm[rk] = 0;
 		{
 			task_t self = current_task();
 
@@ -3490,11 +3562,60 @@ op2_sbmm_trace(struct arm_saved_state * regs)
 					    (uint64_t)(uintptr_t)pp;
 					op2_sb_req_status =
 					    (pp->ip_receiver == IS_NULL) ? 4 : 1;
+					/*
+					 * Sample the destination now, while
+					 * the entry still references it.
+					 * Nothing here is safe to read
+					 * later: by dump time the name
+					 * may have been recycled and the
+					 * port freed, which is exactly the
+					 * ambiguity B166 hit.
+					 */
+					op2_rp_bits[rk] =
+					    (uint32_t)IE_BITS_TYPE(e->ie_bits);
+					op2_rp_sor[rk] = pp->ip_sorights;
+					op2_rp_ms[rk] = pp->ip_mscount;
+					op2_rp_q[rk] =
+					    pp->ip_messages.imq_msgcount;
+					op2_rp_ql[rk] =
+					    pp->ip_messages.imq_qlimit;
+					op2_rp_rnm[rk] =
+					    pp->ip_messages.imq_receiver_name;
 				}
 				is_read_unlock(self->itk_space);
 			}
 		}
 		op2_sb_req_seq++;
+		/*
+		 * Mirror it into the reply-port map. Everything here was just
+		 * resolved, so this costs one index and two copies -- and it
+		 * survives the send that replaces op2_sb_req_*, which is the
+		 * whole reason it exists.
+		 */
+		{
+			uint32_t k = rk;
+
+			if (op2_rp_loc[k] != 0 && op2_rp_loc[k] != h.local) {
+				op2_rp_coll++;
+			}
+			op2_rp_id[k] = (uint32_t)h.id;
+			op2_rp_status[k] = op2_sb_req_status;
+			op2_rp_seq[k] = op2_sb_req_seq;
+			strlcpy((char *)op2_rp_dst[k],
+			    (const char *)op2_sb_req_dst,
+			    sizeof(op2_rp_dst[k]));
+			op2_sb_capture_name(
+			    (user_addr_t)saved_state64(regs)->x[0],
+			    (char *)op2_rp_body[k],
+			    (int)sizeof(op2_rp_body[k]));
+			/*
+			 * Store loc last: the dump treats a non-zero loc as
+			 * "this slot is populated", so setting it first would
+			 * publish a half-written entry to a concurrent dump.
+			 */
+			op2_rp_loc[k] = h.local;
+			op2_rp_total++;
+		}
 	}
 	op2_sbmm_calls--;
 	if (op2_sbmm_left > 0) {
