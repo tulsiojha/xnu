@@ -88,12 +88,21 @@
 #include <pexpert/arm64/board_config.h>
 #include <libkern/libkern.h>
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 /*
- * OnePlus 2: daemons started by launchd write stdout/stderr to /dev/null.
- * What the processes named in boot-arg op2null (comma separated,
- * default "backboardd,SpringBoard") write to /dev/null goes to the
- * console as "|name| text". op2null=- turns it off.
+ * Daemons started by launchd write stdout/stderr to /dev/null. What the
+ * processes named in boot-arg op2null (comma separated, default
+ * "backboardd,SpringBoard") write to /dev/null goes to the console as
+ * "|name| text". op2null=- turns it off.
+ *
+ * Ported to MSM8916 in B164. The vivo port had no userland channel at all,
+ * which meant every question about SpringBoard's own progress -- did it
+ * connect to the display, what is it waiting on -- was unanswerable from the
+ * kernel side. On MSM8994 this is what produced the
+ * "[FBSDisplaySource 1-1] silently connecting" evidence.
+ *
+ * Two processes can still outrun a 256 KiB ramoops ring (backboardd logs every
+ * HID event), so the relay is budgeted; see op2_ulog_budget below.
  */
 static char op2_null_names[128];
 static int op2_null_parsed;
@@ -252,17 +261,41 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
 			if (rw == UIO_READ) {
 				return 0;
 			}
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 			{
 				char name[32];
 				static int op2_userlog_parsed = 0;
 				static uint32_t op2_userlog = 1;
+				/*
+				 * Hard byte budget for relayed userland lines.
+				 *
+				 * The ramoops ring is 256 KiB and circular: it
+				 * keeps the tail, so a chatty daemon does not
+				 * "fill" it, it *evicts* the kernel records that
+				 * are the actual evidence. B161 lost a complete
+				 * ring to an unthrottled kernel probe; this is
+				 * the same failure mode one layer up.
+				 *
+				 * 32 KiB of SpringBoard/backboardd startup is
+				 * enough to see the display connect and the first
+				 * scene, and leaves ~220 KiB for kernel probes.
+				 * The lines we want come first, so the budget
+				 * truncates the tail of the log, not the start.
+				 */
+				static uint32_t op2_ulog_budget = 0;
+				static uint32_t op2_ulog_used = 0;
+				static bool op2_ulog_full = false;
 				if (!op2_userlog_parsed) {
 					op2_userlog_parsed = 1;
 					PE_parse_boot_argn("op2_userlog",
 					    &op2_userlog, sizeof(op2_userlog));
+					if (!PE_parse_boot_argn("op2ulogbudget",
+					    &op2_ulog_budget, sizeof(op2_ulog_budget)) ||
+					    op2_ulog_budget == 0) {
+						op2_ulog_budget = 32768;
+					}
 				}
-				if (op2_userlog &&
+				if (op2_userlog && !op2_ulog_full &&
 				    op2_null_tee(name, sizeof(name))) {
 					char buf[256];
 					c = MIN(uio_curriovlen(uio), sizeof(buf) - 1);
@@ -276,8 +309,16 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
 					    strnstr(buf, "categoryForBundleID", c) == NULL &&
 					    strnstr(buf, "no client connection for port", c) == NULL &&
 					    !(c == 1 && (buf[0] == '\n' || buf[0] == '\r'))) {
-						printf("|%s| %.*s%s", name, (int)c, buf,
-						    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
+						if (op2_ulog_used + c > op2_ulog_budget) {
+							op2_ulog_full = true;
+							printf("OP2 ULOG: budget %u bytes exhausted, "
+							    "further |%s| output suppressed\n",
+							    op2_ulog_budget, name);
+						} else {
+							op2_ulog_used += c;
+							printf("|%s| %.*s%s", name, (int)c, buf,
+							    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
+						}
 					}
 					continue;
 				}

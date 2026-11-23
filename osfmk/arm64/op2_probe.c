@@ -264,6 +264,172 @@ op2_dump_kstack(thread_t th, int idx)
 }
 
 /*
+ * Where is the thread in *userland*?
+ *
+ * op2_dump_kstack() answers "which kernel function will not return". For
+ * SpringBoard that is the wrong frame: it is parked in mach_msg_trap, which is
+ * a syscall, so the kernel stack is a stub and the caller that actually
+ * blocked lives in the user stack.
+ *
+ * B163 made this the only question left. SpringBoard had 2 threads, zero
+ * write() calls and zero sendto() calls (OP2 ULOGCNT), and its XPC traffic
+ * named notify, cfprefsd and logd but never backboardd -- so it is parked
+ * before its own first log statement, and no kernel-side counter can say
+ * where. Its own frames can.
+ *
+ * Frame pointers first: iOS 12 system frameworks are built with them, so
+ * [fp + 8] is the return address and [fp] the caller's frame. Every step is
+ * validated (16-byte aligned, inside [sp, sp + 1 MiB], strictly increasing)
+ * and a raw word scan is printed if the chain breaks -- an unvalidated
+ * backtrace that wanders into another mapping is worse than none.
+ *
+ * vm_map_read_user() is the cross-task read. Plain copyin() only reaches the
+ * *current* map, which is why the crash-message reader in sleh.c has to be
+ * restricted to the sender's own process; that restriction does not apply
+ * here.
+ */
+#define OP2_USTK_FRAMES 16
+
+static void
+op2_dump_ustack(task_t task, thread_t th, int idx)
+{
+	arm_thread_state64_t st;
+	mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+	uint64_t sp, fp, pc, lr, frame[2];
+	int n = 0;
+
+	if (task == TASK_NULL || task->map == NULL) {
+		return;
+	}
+	if (machine_thread_get_state(th, ARM_THREAD_STATE64,
+	    (thread_state_t)&st, &cnt) != KERN_SUCCESS) {
+		return;
+	}
+	sp = st.sp;
+	fp = st.fp;
+	pc = st.pc;
+	lr = st.lr;
+	if (sp == 0) {
+		return;
+	}
+	kprintf("OP2 USTK: T%d pc=0x%llx lr=0x%llx fp=0x%llx sp=0x%llx\n",
+	    idx, (unsigned long long)pc, (unsigned long long)lr,
+	    (unsigned long long)fp, (unsigned long long)sp);
+	kprintf("OP2 UBT: T%d 0x%llx\n", idx, (unsigned long long)pc);
+
+	while (fp != 0 && n < OP2_USTK_FRAMES && (fp & 0xf) == 0 &&
+	    fp >= sp && fp < sp + (1ULL << 20)) {
+		if (vm_map_read_user(task->map, (user_addr_t)fp, frame,
+		    sizeof(frame)) != KERN_SUCCESS) {
+			break;
+		}
+		if (frame[1] == 0 || frame[0] <= fp) {
+			break;
+		}
+		kprintf("OP2 UBT: T%d 0x%llx\n", idx,
+		    (unsigned long long)frame[1]);
+		fp = frame[0];
+		n++;
+	}
+
+	if (n == 0) {
+		/*
+		 * No usable chain. Print the raw stack instead: the offline
+		 * symbolicator only needs the words to fall inside a cache
+		 * image, and it is the raw words that survive a build without
+		 * frame pointers.
+		 */
+		uint64_t raw[32];
+
+		if (vm_map_read_user(task->map, (user_addr_t)sp, raw,
+		    sizeof(raw)) != KERN_SUCCESS) {
+			kprintf("OP2 USTK: T%d raw unreadable\n", idx);
+			return;
+		}
+		for (int i = 0; i < 32; i += 4) {
+			kprintf("OP2 URAW: T%d %2d 0x%llx 0x%llx 0x%llx 0x%llx\n",
+			    idx, i, (unsigned long long)raw[i],
+			    (unsigned long long)raw[i + 1],
+			    (unsigned long long)raw[i + 2],
+			    (unsigned long long)raw[i + 3]);
+		}
+	}
+}
+
+/*
+ * Which dylibs has this process actually loaded, and where?
+ *
+ * Two questions in one, and both were blocking offline analysis:
+ *
+ *  - Symbolication. SpringBoard is a standalone executable, not a member of
+ *    the dyld shared cache, so a backtrace frame inside it resolves to
+ *    nothing. Its load address is randomized per boot and is not logged
+ *    anywhere, so frames in it are unreadable after the fact. The image list
+ *    carries that address.
+ *  - Progress. A process that has not loaded FrontBoard/BackBoard cannot be
+ *    waiting on backboardd, and B163 could not distinguish that from "it
+ *    asked and got no answer". The list says which one it is.
+ *
+ * task->all_image_info_addr points at dyld's dyld_all_image_infos in the
+ * task's own address space:
+ *
+ *      +0  uint32 version
+ *      +4  uint32 infoArrayCount
+ *      +8  const dyld_image_info *infoArray
+ *
+ * and dyld_image_info is 24 bytes: { loadAddress, filePath, modDate }.
+ */
+#define OP2_IMG_MAX 96
+
+static void
+op2_dump_images(task_t task, int idx)
+{
+	uint8_t hdr[16];
+	uint64_t info = (uint64_t)task->all_image_info_addr;
+	uint32_t count;
+	uint64_t arr;
+	char path[128];
+
+	if (task == TASK_NULL || task->map == NULL || info == 0) {
+		kprintf("OP2 IMGS: T%d none (all_image_info 0x%llx)\n", idx,
+		    (unsigned long long)info);
+		return;
+	}
+	if (vm_map_read_user(task->map, (user_addr_t)info, hdr,
+	    sizeof(hdr)) != KERN_SUCCESS) {
+		kprintf("OP2 IMGS: T%d unreadable at 0x%llx\n", idx,
+		    (unsigned long long)info);
+		return;
+	}
+	memcpy(&count, hdr + 4, sizeof(count));
+	memcpy(&arr, hdr + 8, sizeof(arr));
+	if (count > OP2_IMG_MAX) {
+		count = OP2_IMG_MAX;
+	}
+	kprintf("OP2 IMGS: T%d count=%u array=0x%llx\n", idx, count,
+	    (unsigned long long)arr);
+
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t ent[3];
+		char *base;
+
+		if (vm_map_read_user(task->map,
+		    (user_addr_t)(arr + (uint64_t)i * 24), ent,
+		    sizeof(ent)) != KERN_SUCCESS) {
+			kprintf("OP2 IMG: T%d %2u <read failed>\n", idx, i);
+			break;
+		}
+		path[0] = '\0';
+		(void)vm_map_read_user(task->map, (user_addr_t)ent[1],
+		    path, sizeof(path) - 1);
+		path[sizeof(path) - 1] = '\0';
+		base = strrchr(path, '/');
+		kprintf("OP2 IMG: T%d %2u 0x%llx %s\n", idx, i,
+		    (unsigned long long)ent[0], base != NULL ? base + 1 : path);
+	}
+}
+
+/*
  * Who owns the port this thread is parked on?
  *
  * For a thread blocked in mach_msg receive, thread->waitq is the port's
@@ -1414,6 +1580,17 @@ op2_dump_one_task(task_t task)
 		    (unsigned long long)(uintptr_t)task->itk_bootstrap,
 		    (unsigned long long)(uintptr_t)task->itk_space,
 		    msgbuf);
+		/*
+		 * The user stack is worth printing for SpringBoard whatever
+		 * state it is in, not only when it is in mach_msg_trap: B163
+		 * left it with 2 threads and no log output at all, so "where
+		 * in userland" is the open question, and a thread that is not
+		 * blocked in a syscall is a different answer, not a boring one.
+		 */
+		if (strcmp(comm, "SpringBoard") == 0) {
+			op2_dump_images(task, i);
+			op2_dump_ustack(task, grabbed[i], i);
+		}
 		if (pid == 1 && (sts[i] & 0x4)) {       /* TH_RUN */
 			op2_dump_kstack(grabbed[i], i);
 		} else if (strcmp(comm, "SpringBoard") == 0 && x16 == -31) {
