@@ -3619,6 +3619,30 @@ volatile uint32_t op2_bs_loc_key[OP2_BSLOC];
 volatile uint32_t op2_bs_loc_pid[OP2_BSLOC];
 volatile char     op2_bs_loc_name[OP2_BSLOC][OP2_BSN];
 
+/*
+ * SpringBoard's bootstrap lookups, kept separately and never evicted.
+ *
+ * B173 proved the hook sees SpringBoard: its send ring entry carries `BOOT`,
+ * meaning that send's destination was literally `task->itk_bootstrap`. But
+ * the record still did not survive, because ~2100 lookups a boot wrap both
+ * the 96-entry ring and the 64-slot loc table -- SpringBoard looks up early
+ * and everything after it overwrites the evidence.
+ *
+ * So the subset that matters gets its own storage, exactly as backboardd's
+ * image list does. This is not a heuristic about which lookups are
+ * interesting: SpringBoard is the process that parks, so its lookups are the
+ * only ones that can name the call it parks on.
+ */
+#define OP2_BSSB    16
+volatile uint32_t op2_bs_sb_pid[OP2_BSSB];
+volatile uint32_t op2_bs_sb_loc[OP2_BSSB];
+volatile uint32_t op2_bs_sb_sz[OP2_BSSB];
+volatile uint32_t op2_bs_sb_seq[OP2_BSSB];
+volatile char     op2_bs_sb_name[OP2_BSSB][OP2_BSN];
+volatile uint32_t op2_bs_sb_pos;
+volatile uint32_t op2_bs_sb_gen;
+volatile uint32_t op2_bs_sb_total;
+
 volatile uint32_t op2_bs_lookups;  /* requests seen on itk_bootstrap */
 volatile uint32_t op2_bs_hand;     /* handshakes seen */
 volatile uint32_t op2_bs_attrib;   /* nm -> name bindings made */
@@ -3767,6 +3791,25 @@ op2_bs_trace(struct arm_saved_state * regs)
 				strlcpy((char *)op2_bs_loc_name[lk], name,
 				    OP2_BSN);
 				op2_bs_loc_key[lk] = h.local;  /* key last */
+			}
+			{
+				extern void proc_selfname(char * buf, int size);
+				char cbuf[32] = {0};
+
+				proc_selfname(cbuf, sizeof(cbuf));
+				if (strcmp(cbuf, "SpringBoard") == 0) {
+					uint32_t si = op2_bs_sb_pos %
+					    OP2_BSSB;
+
+					op2_bs_sb_total++;
+					op2_bs_sb_pid[si] = pid;
+					op2_bs_sb_loc[si] = h.local;
+					op2_bs_sb_sz[si] = h.size;
+					strlcpy((char *)op2_bs_sb_name[si],
+					    name, OP2_BSN);
+					op2_bs_sb_seq[si] = ++op2_bs_sb_gen;
+					op2_bs_sb_pos = si + 1;
+				}
 			}
 			if (op2_bs_left > 0) {
 				op2_bs_left--;

@@ -720,6 +720,13 @@ extern volatile uint32_t op2_bs_ring_rep[OP2_BSRING];
 extern volatile char     op2_bs_ring_name[OP2_BSRING][OP2_BSN];
 extern volatile uint32_t op2_bs_ring_pos, op2_bs_ring_gen;
 #define OP2_BSLOC 64            /* Must match sleh.c */
+#define OP2_BSSB 16             /* Must match sleh.c */
+extern volatile uint32_t op2_bs_sb_pid[OP2_BSSB];
+extern volatile uint32_t op2_bs_sb_loc[OP2_BSSB];
+extern volatile uint32_t op2_bs_sb_sz[OP2_BSSB];
+extern volatile uint32_t op2_bs_sb_seq[OP2_BSSB];
+extern volatile char     op2_bs_sb_name[OP2_BSSB][OP2_BSN];
+extern volatile uint32_t op2_bs_sb_pos, op2_bs_sb_gen, op2_bs_sb_total;
 extern volatile uint32_t op2_bs_loc_key[OP2_BSLOC];
 extern volatile uint32_t op2_bs_loc_pid[OP2_BSLOC];
 extern volatile char     op2_bs_loc_name[OP2_BSLOC][OP2_BSN];
@@ -806,6 +813,20 @@ op2_bs_ring_dump(int32_t elapsed)
 
 	if (pos == 0) {
 		return;
+	}
+	/*
+	 * SpringBoard's own lookups first: they are the only ones that can
+	 * name the call it parks on, and everything else in this dump is
+	 * context.
+	 */
+	kprintf("OP2 BSSB: t=%ds total=%u\n", elapsed, op2_bs_sb_total);
+	for (i = 0; i < OP2_BSSB; i++) {
+		if (op2_bs_sb_seq[i] == 0) {
+			continue;
+		}
+		kprintf("OP2 BSSB: seq=%u pid=%u loc=%u sz=%u name=%s\n",
+		    op2_bs_sb_seq[i], op2_bs_sb_pid[i], op2_bs_sb_loc[i],
+		    op2_bs_sb_sz[i], (const char *)op2_bs_sb_name[i]);
 	}
 	kprintf("OP2 BSRING: t=%ds gen=%u lookups=%u hand=%u attrib=%u "
 	    "pbind=%u limbo=%u unres=%u\n", elapsed, op2_bs_ring_gen,
