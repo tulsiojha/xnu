@@ -3520,7 +3520,7 @@ volatile uint32_t op2_rp_coll;
 #define OP2_BSMAP   128         /* nm -> service name slots */
 #define OP2_BSN     64          /* service name length */
 #define OP2_BSPEND  24          /* per-thread "last lookup" slots */
-#define OP2_BSRING  32          /* last N lookups, see op2_bs_ring_* */
+#define OP2_BSRING  96          /* last N distinct lookups, see op2_bs_ring_* */
 #define OP2_BSPORT  48          /* port object -> service name slots */
 #define OP2_BS_ID   0x77303074  /* libxpc handshake msgh_id */
 
@@ -3547,12 +3547,19 @@ static struct op2_bs_pend op2_bs_pend[OP2_BSPEND];
  * nm is filled in later, at the handshake, which is the only point where the
  * port number is known. rseq guards that write: if the ring slot has since
  * been reused, the nm is dropped rather than written onto a newer entry.
+ *
+ * Deduplicated against the newest entry, because B171 showed a 32-slot ring
+ * is not enough: three pids retrying `com.apple.audio.AudioSession` filled 66
+ * of the 32 slots at the t=60 sample and had pushed SpringBoard out entirely
+ * by t=240. A retry loop is one fact, not sixty-six, so a repeat of the same
+ * (pid, name) increments a counter instead of taking a slot.
  */
 volatile uint32_t op2_bs_ring_pid[OP2_BSRING];
 volatile uint32_t op2_bs_ring_loc[OP2_BSRING];
 volatile uint32_t op2_bs_ring_id[OP2_BSRING];
 volatile uint32_t op2_bs_ring_nm[OP2_BSRING];
 volatile uint32_t op2_bs_ring_seq[OP2_BSRING];
+volatile uint32_t op2_bs_ring_rep[OP2_BSRING];
 volatile char     op2_bs_ring_name[OP2_BSRING][OP2_BSN];
 volatile uint32_t op2_bs_ring_pos;
 volatile uint32_t op2_bs_ring_gen;
@@ -3670,25 +3677,47 @@ op2_bs_trace(struct arm_saved_state * regs)
 	if (is_boot) {
 		uint32_t ri;
 		uint32_t gen;
+		int repeat = 0;
 
 		op2_bs_lookups++;
 		op2_sb_capture_name((user_addr_t)saved_state64(regs)->x[0],
 		    name, sizeof(name));
 		pid = (uint32_t)proc_selfpid();
 		/*
-		 * Record unconditionally, before any budget: the ring is the
-		 * record and a gap in it is worse than a missing print.
+		 * Collapse a retry loop into one slot. The pending name still
+		 * has to be armed below, so only the slot allocation is
+		 * skipped here.
 		 */
-		ri = op2_bs_ring_pos % OP2_BSRING;
-		gen = ++op2_bs_ring_gen;
-		op2_bs_ring_pid[ri] = pid;
-		op2_bs_ring_loc[ri] = h.local;
-		op2_bs_ring_id[ri] = (uint32_t)h.id;
-		op2_bs_ring_nm[ri] = 0;
-		strlcpy((char *)op2_bs_ring_name[ri], name, OP2_BSN);
-		/* Publish the slot last, keyed by gen. */
-		op2_bs_ring_seq[ri] = gen;
-		op2_bs_ring_pos = ri + 1;
+		if (op2_bs_ring_pos > 0) {
+			uint32_t last = (op2_bs_ring_pos - 1) % OP2_BSRING;
+
+			if (op2_bs_ring_pid[last] == pid &&
+			    strcmp((const char *)op2_bs_ring_name[last],
+			    name) == 0) {
+				op2_bs_ring_rep[last]++;
+				op2_bs_ring_loc[last] = h.local;
+				gen = op2_bs_ring_seq[last];
+				repeat = 1;
+			}
+		}
+		if (!repeat) {
+			/*
+			 * Record unconditionally, before any budget: the ring
+			 * is the record and a gap in it is worse than a
+			 * missing print.
+			 */
+			ri = op2_bs_ring_pos % OP2_BSRING;
+			gen = ++op2_bs_ring_gen;
+			op2_bs_ring_pid[ri] = pid;
+			op2_bs_ring_loc[ri] = h.local;
+			op2_bs_ring_id[ri] = (uint32_t)h.id;
+			op2_bs_ring_nm[ri] = 0;
+			op2_bs_ring_rep[ri] = 1;
+			strlcpy((char *)op2_bs_ring_name[ri], name, OP2_BSN);
+			/* Publish the slot last, keyed by gen. */
+			op2_bs_ring_seq[ri] = gen;
+			op2_bs_ring_pos = ri + 1;
+		}
 
 		if (name[0] != '\0') {
 			strlcpy(pd->name, name, sizeof(pd->name));

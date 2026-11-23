@@ -703,7 +703,7 @@ op2_watch_recv(ipc_port_t pp)
  */
 #define OP2_BSMAP 128           /* Must match sleh.c */
 #define OP2_BSN   64            /* Must match sleh.c */
-#define OP2_BSRING 32           /* Must match sleh.c */
+#define OP2_BSRING 96           /* Must match sleh.c */
 #define OP2_BSPORT 48           /* Must match sleh.c */
 
 extern volatile uint32_t op2_bs_nm_key[OP2_BSMAP];
@@ -716,6 +716,7 @@ extern volatile uint32_t op2_bs_ring_loc[OP2_BSRING];
 extern volatile uint32_t op2_bs_ring_id[OP2_BSRING];
 extern volatile uint32_t op2_bs_ring_nm[OP2_BSRING];
 extern volatile uint32_t op2_bs_ring_seq[OP2_BSRING];
+extern volatile uint32_t op2_bs_ring_rep[OP2_BSRING];
 extern volatile char     op2_bs_ring_name[OP2_BSRING][OP2_BSN];
 extern volatile uint32_t op2_bs_ring_pos, op2_bs_ring_gen;
 extern volatile uint32_t op2_bs_lookups, op2_bs_hand, op2_bs_attrib,
@@ -790,9 +791,11 @@ op2_bs_ring_dump(int32_t elapsed)
 			continue;
 		}
 		kprintf("OP2 BSR: seq=%u pid=%u loc=%u id=0x%x nm=%u "
-		    "name=%s\n", op2_bs_ring_seq[s], op2_bs_ring_pid[s],
-		    op2_bs_ring_loc[s], op2_bs_ring_id[s],
-		    op2_bs_ring_nm[s], (const char *)op2_bs_ring_name[s]);
+		    "rep=%u name=%s\n", op2_bs_ring_seq[s],
+		    op2_bs_ring_pid[s], op2_bs_ring_loc[s],
+		    op2_bs_ring_id[s], op2_bs_ring_nm[s],
+		    op2_bs_ring_rep[s],
+		    (const char *)op2_bs_ring_name[s]);
 	}
 }
 
