@@ -687,6 +687,44 @@ op2_watch_recv(ipc_port_t pp)
  * say "something happened at some point", while "snd=0(+0) rcv=0(+0)" over a
  * 60 s window says nothing happened in that window.
  */
+/*
+ * Service name for a port number, from the bootstrap hook in sleh.c.
+ *
+ * This is the answer to "which service is nobody claiming". Port numbers are
+ * per-task integers, so `ld-nm3079` is only meaningful inside launchd; the
+ * bootstrap hook records the join (launchd's number -> the name the client
+ * looked up) at the moment a client handshakes with the port. Lookups are
+ * written with the key last, so a matching key implies a complete name.
+ *
+ * Returns NULL rather than a placeholder when the port was never reached
+ * through a bootstrap lookup -- a caller should print nothing at all in that
+ * case, because "unresolved" on every ordinary port is noise, and a made-up
+ * name is worse than no name (that was B164).
+ */
+#define OP2_BSMAP 128           /* Must match sleh.c */
+#define OP2_BSN   64            /* Must match sleh.c */
+
+extern volatile uint32_t op2_bs_nm_key[OP2_BSMAP];
+extern volatile uint32_t op2_bs_nm_pid[OP2_BSMAP];
+extern volatile char     op2_bs_nm_name[OP2_BSMAP][OP2_BSN];
+extern volatile uint32_t op2_bs_lookups, op2_bs_hand, op2_bs_attrib,
+    op2_bs_unres;
+
+static const char *
+op2_bs_svc(uint32_t nm)
+{
+	uint32_t k;
+
+	if (nm == 0) {
+		return NULL;
+	}
+	k = nm % OP2_BSMAP;
+	if (op2_bs_nm_key[k] != nm) {
+		return NULL;
+	}
+	return (const char *)op2_bs_nm_name[k];
+}
+
 static void
 op2_watch_report(int32_t elapsed)
 {
@@ -696,6 +734,15 @@ op2_watch_report(int32_t elapsed)
 		return;
 	}
 	op2_progress_suppress++;
+	/*
+	 * How much of the bootstrap protocol was actually observed. Without
+	 * this, an empty `svc=` everywhere is ambiguous between "no client
+	 * looked anything up" and "the hook never ran" -- and this project has
+	 * already lost a boot to that ambiguity once.
+	 */
+	kprintf("OP2 BSSUM: t=%ds lookups=%u hand=%u attrib=%u unres=%u\n",
+	    elapsed, op2_bs_lookups, op2_bs_hand, op2_bs_attrib,
+	    op2_bs_unres);
 	for (i = 0; i < op2_watch_n; i++) {
 		struct op2_watch_slot *s = &op2_watch[i];
 		uint32_t ds, dr;
@@ -735,7 +782,7 @@ op2_watch_report(int32_t elapsed)
 			ipc_kmsg_t head = IKM_NULL;
 			uint32_t hid = 0, hsz = 0;
 			int kl = 0, wt = 0;
-			char ev[128];
+			char ev[176];
 			char hname[48];
 
 			ev[0] = '\0';
@@ -803,6 +850,16 @@ op2_watch_report(int32_t elapsed)
 			if (hname[0] != '\0') {
 				snprintf(ev + strlen(ev),
 				    sizeof(ev) - strlen(ev), " hname=%s", hname);
+			}
+			{
+				const char *sv = op2_bs_svc(
+				    wp->ip_messages.imq_receiver_name);
+
+				if (sv != NULL) {
+					snprintf(ev + strlen(ev),
+					    sizeof(ev) - strlen(ev), " svc=%s",
+					    sv);
+				}
 			}
 			kprintf("OP2 WATCH: t=%ds %s port=0x%llx snd=%u(+%u) "
 			    "rcv=%u(+%u) q=%u/%u kl=%d wt=%d ps=%llu "
@@ -1456,6 +1513,23 @@ op2_dump_send_ring(task_t task, uint32_t reply_nm)
 				    op2_rp_bits[k], op2_rp_sor[k],
 				    op2_rp_ms[k], op2_rp_q[k], op2_rp_ql[k],
 				    op2_rp_rnm[k]);
+				/*
+				 * rnm= is launchd's name for the port
+				 * SpringBoard sent to -- the port nobody
+				 * answered from. Resolving it is the whole
+				 * point of the bootstrap hook; when it does
+				 * not resolve the line still stands on its
+				 * own, which is why the name is a suffix and
+				 * not a replacement.
+				 */
+				{
+					const char *sv =
+					    op2_bs_svc(op2_rp_rnm[k]);
+
+					kprintf("OP2 RPMAP: SENTTO rnm=%u "
+					    "svc=%s\n", op2_rp_rnm[k],
+					    (sv != NULL) ? sv : "<unresolved>");
+				}
 			} else if (op2_rp_loc[k] == 0) {
 				kprintf(" MISS empty (never sent on this port)\n");
 			} else {

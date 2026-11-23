@@ -3469,6 +3469,200 @@ volatile uint32_t op2_rp_rnm[OP2_RPMAP];
 volatile uint32_t op2_rp_total;
 volatile uint32_t op2_rp_coll;
 
+/*
+ * Bootstrap protocol hook: name the port, not the message.
+ *
+ * Everything above is indexed by a port *number*, and port numbers are
+ * per-task integers, so `nm=3079` is not an answer to "which service is
+ * nobody claiming". B164 tried to answer it by scanning the message body for
+ * a `com.` string and got `com.apple.AttentionAwareness` -- which was padding
+ * on an unrelated message, and cost a whole boot (B165) to disprove.
+ *
+ * The name is genuinely available, just somewhere else. libxpc's
+ * `xpc_connection_create_mach_service` does exactly two things in order, on
+ * one thread:
+ *
+ *   1. `bootstrap_look_up*` to the task's bootstrap port, with the service
+ *      name inline in the request body as a MIG string;
+ *   2. a handshake -- msgh_id 0x77303074 ("w00t"), 68 bytes -- to the port
+ *      the lookup returned.
+ *
+ * So step 1 yields the name and step 2 identifies the port object. Recording
+ * the port's `imq_receiver_name` at step 2 joins them, and that number is the
+ * same one `op2_port_report` and OP2 RPMAP print. That is the link the last
+ * five boots could not make.
+ *
+ * Identification of step 1 does not guess at MIG routine ids. A message is a
+ * bootstrap request iff its destination port object is literally
+ * `task->itk_bootstrap` -- the same pointer `task_set_bootstrap_port` stored,
+ * no heuristic about qlimit or traffic volume.
+ *
+ * Attribution is deliberately strict: a name is bound to a port only at the
+ * handshake, never at an arbitrary send. A thread that looks up a name and
+ * then talks to notifyd before connecting would otherwise label notifyd's
+ * port with the service name. The cost of strictness is that a port reached
+ * without a lookup stays unnamed, which is reported (op2_bs_unres) rather
+ * than papered over.
+ */
+#define OP2_BSMAP   128         /* nm -> service name slots */
+#define OP2_BSN     64          /* service name length */
+#define OP2_BSPEND  24          /* per-thread "last lookup" slots */
+#define OP2_BS_ID   0x77303074  /* libxpc handshake msgh_id */
+
+struct op2_bs_pend {
+	uintptr_t th;           /* owner thread; 0 = unused */
+	uint32_t  nm;           /* port already bound to `name`, 0 = none */
+	char      name[OP2_BSN];
+};
+
+static struct op2_bs_pend op2_bs_pend[OP2_BSPEND];
+
+volatile uint32_t op2_bs_nm_key[OP2_BSMAP];
+volatile uint32_t op2_bs_nm_pid[OP2_BSMAP];
+volatile char     op2_bs_nm_name[OP2_BSMAP][OP2_BSN];
+volatile uint32_t op2_bs_lookups;  /* requests seen on itk_bootstrap */
+volatile uint32_t op2_bs_hand;     /* handshakes seen */
+volatile uint32_t op2_bs_attrib;   /* nm -> name bindings made */
+volatile uint32_t op2_bs_unres;    /* handshakes with no name to bind */
+
+/*
+ * Print budget. A bootstrap lookup is cheap and frequent -- SpringBoard alone
+ * issues dozens at launch -- and the ramoops ring is 256 KB, so the lines are
+ * capped well below the number of events. The counters above and the table
+ * below are the durable record; these lines are only for reading the order of
+ * events around a failure.
+ */
+static int op2_bs_left = 200;
+
+static void
+op2_bs_trace(struct arm_saved_state * regs)
+{
+	extern int proc_selfpid(void);
+	struct {
+		uint32_t bits, size, remote, local;
+		uint32_t voucher;
+		int32_t id;
+	} h;
+	task_t self;
+	ipc_port_t boot;
+	ipc_entry_t e;
+	uintptr_t th;
+	struct op2_bs_pend *pd;
+	char name[OP2_BSN];
+	uint32_t dnm = 0;
+	int is_boot = 0, live = 0;
+
+	if (__improbable((saved_state64(regs)->x[1] & 0x1) == 0)) {
+		return;
+	}
+	if (__improbable(copyin((user_addr_t)saved_state64(regs)->x[0], &h,
+	    sizeof(h)) != 0)) {
+		return;
+	}
+	if (h.remote == 0) {
+		return;
+	}
+	self = current_task();
+	if (self == TASK_NULL) {
+		return;
+	}
+	boot = self->itk_bootstrap;
+	if (boot == IP_NULL) {
+		/* Before launchd hands us a bootstrap port: nothing to hook. */
+		return;
+	}
+
+	/*
+	 * Everything is copied out under the space lock. `pp` must not escape
+	 * it: the entry is the only thing referencing the port here, so a
+	 * later dereference is the same use-after-free that made B166 print
+	 * one address as both an ipc_space and an ipc_port.
+	 */
+	is_read_lock(self->itk_space);
+	e = ipc_entry_lookup(self->itk_space, (mach_port_name_t)h.remote);
+	if (e != IE_NULL && e->ie_object != IO_NULL) {
+		ipc_port_t p = (ipc_port_t)e->ie_object;
+
+		if (p == boot) {
+			is_boot = 1;
+		} else if (p->ip_receiver != IS_NULL) {
+			dnm = p->ip_messages.imq_receiver_name;
+			live = 1;
+		}
+	}
+	is_read_unlock(self->itk_space);
+
+	th = (uintptr_t)current_thread();
+	pd = &op2_bs_pend[(th >> 6) % OP2_BSPEND];
+	if (pd->th != th) {
+		/* Fresh thread, or a recycled pointer: drop stale state. */
+		pd->th = th;
+		pd->nm = 0;
+		pd->name[0] = '\0';
+	}
+
+	if (is_boot) {
+		op2_bs_lookups++;
+		op2_sb_capture_name((user_addr_t)saved_state64(regs)->x[0],
+		    name, sizeof(name));
+		if (name[0] != '\0') {
+			strlcpy(pd->name, name, sizeof(pd->name));
+			pd->nm = 0;
+			if (op2_bs_left > 0) {
+				op2_bs_left--;
+				kprintf("OP2 BSTRAP: pid=%d id=0x%x loc=%u "
+				    "sz=%u name=%s [%d]\n", proc_selfpid(),
+				    (uint32_t)h.id, h.local, h.size, name,
+				    op2_bs_left);
+			}
+		} else {
+			/*
+			 * A lookup we could not parse must invalidate the
+			 * pending name, not leave the previous one armed: the
+			 * handshake that follows would otherwise be bound to
+			 * whichever service this thread looked up last.
+			 */
+			pd->name[0] = '\0';
+			pd->nm = 0;
+		}
+		return;
+	}
+
+	if ((uint32_t)h.id == OP2_BS_ID) {
+		op2_bs_hand++;
+	}
+	if (!live || dnm == 0) {
+		return;
+	}
+
+	if ((uint32_t)h.id == OP2_BS_ID && pd->name[0] != '\0') {
+		uint32_t k = dnm % OP2_BSMAP;
+
+		if (op2_bs_nm_key[k] != dnm ||
+		    strcmp((const char *)op2_bs_nm_name[k], pd->name) != 0) {
+			op2_bs_nm_pid[k] = (uint32_t)proc_selfpid();
+			strlcpy((char *)op2_bs_nm_name[k], pd->name, OP2_BSN);
+			/* Publish the key last: readers gate on it. */
+			op2_bs_nm_key[k] = dnm;
+			op2_bs_attrib++;
+			if (op2_bs_left > 0) {
+				op2_bs_left--;
+				kprintf("OP2 BSNAME: nm=%u pid=%d name=%s "
+				    "[%d]\n", dnm, proc_selfpid(), pd->name,
+				    op2_bs_left);
+			}
+		}
+		pd->nm = dnm;
+	} else if ((uint32_t)h.id == OP2_BS_ID) {
+		/*
+		 * A handshake with no preceding lookup on this thread. Either
+		 * the name was looked up on another thread, or the port came
+		 * from somewhere else entirely. Counted, not guessed at.
+		 */
+		op2_bs_unres++;
+	}
+}
+
 static void
 op2_sbmm_trace(struct arm_saved_state * regs)
 {
@@ -3691,6 +3885,14 @@ syscall_trace(
 				    (unsigned long long)saved_state64(regs)->x[1]);
 			}
 			op2_sbmm_trace(regs);
+			/*
+			 * Not gated on comm: the unclaimed port is launchd's,
+			 * and the client that got stuck on it is not
+			 * necessarily SpringBoard. Keying on the syscall
+			 * number and the task's own bootstrap port keeps this
+			 * to a handful of compares for everyone else.
+			 */
+			op2_bs_trace(regs);
 		}
 	}
 	if (__improbable(trace_syscalls > 0)) {
