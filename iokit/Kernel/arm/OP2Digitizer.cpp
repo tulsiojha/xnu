@@ -31,6 +31,8 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOSharedDataQueue.h>
+#include <IOKit/IODataQueueShared.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -241,6 +243,8 @@ static OP2Buttons *gOP2Buttons = NULL;
  */
 static uint32_t gOP2BtnMapCount = 0;   /* clientMemoryForType(0) calls */
 static uint32_t gOP2DigMapCount = 0;
+static uint64_t gOP2DigPostCount = 0;  /* records enqueued into the HID queue */
+static uint64_t gOP2DigDropCount = 0;  /* enqueue failures (queue full) */
 static uint64_t gOP2BtnEnq = 0;
 static uint64_t gOP2BtnDrop = 0;
 
@@ -505,14 +509,91 @@ OP2Digitizer::postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y
 	IOLockUnlock(fLock);
 
 	if (ok) {
+		gOP2DigPostCount++;
 		if (!quiet) {
 			IOLog("OP2 Digitizer: posted %s at (%d%%, %d%%) [sender 0x%llx]\n",
 			    touchDown ? "TOUCH_DOWN" : "TOUCH_UP",
 			    (x_fp16 * 100) >> 16, (y_fp16 * 100) >> 16, fSenderID);
 		}
 	} else {
+		gOP2DigDropCount++;
 		IOLog("OP2 Digitizer: queue full, event dropped\n");
 	}
+}
+
+/*
+ * Is anybody actually reading the queue?
+ *
+ * Everything so far only proves we enqueue: postDigitizerEvent succeeds, and
+ * the sampler logs the finger bytes it decoded. It proves nothing about the
+ * consumer, and "backboardd never calls GetElementCount/GetElements" (B247)
+ * leaves open the possibility that nobody ever drains the queue at all.
+ *
+ * IOSharedDataQueue is shared memory, so the consumer's head offset is visible
+ * to us through the same pages we enqueue into. head == 0 after thousands of
+ * enqueues means nobody has ever taken a record; a moving head means the
+ * consumer is reading and the problem is downstream of the queue.
+ */
+extern "C" void
+op2_digitizer_queue_probe(void)
+{
+	static uint64_t sProbes = 0;
+
+	++sProbes;
+
+	if (gOP2Digitizer == NULL) {
+		return;
+	}
+
+	IOSharedDataQueue *q = gOP2Digitizer->getQueue();
+	if (q == NULL) {
+		IOLog("OP2 Digitizer: QUEUE probe %llu: no queue\n",
+		    (unsigned long long)sProbes);
+		return;
+	}
+
+	IOMemoryDescriptor *md = q->getMemoryDescriptor();
+	if (md == NULL) {
+		IOLog("OP2 Digitizer: QUEUE probe %llu posts=%llu drops=%llu: "
+		    "no memory descriptor\n",
+		    (unsigned long long)sProbes,
+		    (unsigned long long)gOP2DigPostCount,
+		    (unsigned long long)gOP2DigDropCount);
+		return;
+	}
+
+	/*
+	 * This XNU has no IOMemoryDescriptor::getBytesNoCopy(), so map the
+	 * queue into the kernel map once and cache it. The mapping is a second
+	 * view of the same physical pages the consumer has mapped, which is
+	 * the whole point: its head writes land here too.
+	 */
+	static IOMemoryMap *sMap = NULL;
+	if (sMap == NULL) {
+		sMap = md->map(kIOMapDefaultCache);
+	}
+	if (sMap == NULL) {
+		IOLog("OP2 Digitizer: QUEUE probe %llu posts=%llu drops=%llu: "
+		    "kernel map failed\n",
+		    (unsigned long long)sProbes,
+		    (unsigned long long)gOP2DigPostCount,
+		    (unsigned long long)gOP2DigDropCount);
+		return;
+	}
+
+	IODataQueueMemory *qm = (IODataQueueMemory *)sMap->getVirtualAddress();
+	if (qm == NULL) {
+		return;
+	}
+
+	IOLog("OP2 Digitizer: QUEUE probe %llu posts=%llu drops=%llu size=%u "
+	    "head=%u tail=%u -> %s\n",
+	    (unsigned long long)sProbes,
+	    (unsigned long long)gOP2DigPostCount,
+	    (unsigned long long)gOP2DigDropCount,
+	    qm->queueSize, qm->head, qm->tail,
+	    qm->head == 0 ? "nobody has ever consumed a record"
+	                  : "consumer is reading the queue");
 }
 
 void

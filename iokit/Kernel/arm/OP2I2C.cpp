@@ -25,6 +25,7 @@
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" void op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_t z_raw);
+extern "C" void op2_digitizer_queue_probe(void);
 extern "C" void op2_home_button_post(uint32_t down);
 extern "C" bool op2_fb_is_power_off(void);
 extern "C" uint64_t op2_fb_get_last_kick(void);
@@ -1733,6 +1734,10 @@ static volatile uint32_t gVivoF11BusErrors;
  */
 extern "C" void op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16,
     uint32_t y_fp16, uint32_t z_raw);
+/* Declared again here, next to its only caller: the file-scope prototype
+ * above was not resolving inside this thread for reasons not worth chasing
+ * when one line at the call site is unambiguous. */
+extern "C" void op2_digitizer_queue_probe(void);
 
 #define VIVO_TS_MAX_X   1120
 #define VIVO_TS_MAX_Y   1993
@@ -1890,6 +1895,36 @@ vivo_f11_thread(__unused void *param, __unused wait_result_t wr)
 			    (unsigned)gVivoF11Changes,
 			    gVivoTlmm[VIVO_TLMM_IO(VIVO_TS_ATTN_PIN) / 4] & 1U,
 			    f01, (unsigned)(cur[0] & 0x03U));
+		}
+
+		/*
+		 * Queue-consumption probe, every ~5 s.
+		 *
+		 * Everything up to here proves only that we *enqueue*: the sampler
+		 * decodes fingers and postDigitizerEvent returns success. B247
+		 * showed backboardd never asks for elements (14/15) or a queue,
+		 * which leaves open the possibility that nobody drains the shared
+		 * queue at all. Its head offset lives in the same pages we write,
+		 * so it is readable from here.
+		 */
+		if ((gVivoF11Samples % 40) == 0) {
+			op2_digitizer_queue_probe();
+		}
+
+		/*
+		 * Synthetic centre tap every ~19 s while no finger is down.
+		 *
+		 * Without it a run with nobody touching the panel produces zero
+		 * queue traffic, and the probe above cannot distinguish "consumer
+		 * absent" from "nothing to consume". A real finger still wins:
+		 * this only fires when the panel reports no contact, and it is
+		 * logged so it can never be mistaken for operator input.
+		 */
+		if ((gVivoF11Samples % 160) == 0 && (cur[0] & 0x03U) == 0) {
+			IOLog("VivoTouch: SYNTHETIC centre tap (n=%u)\n",
+			    (unsigned)gVivoF11Samples);
+			op2_digitizer_post(1, 0x8000, 0x8000, 40);
+			op2_digitizer_post(0, 0x8000, 0x8000, 0);
 		}
 
 		IOSleep(120);
