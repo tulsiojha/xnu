@@ -206,6 +206,27 @@ PE_init_iokit(void)
 	PE_init_kprintf(TRUE);
 	PE_init_printf(TRUE);
 
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+	/*
+	 * Give the console a live USB sink before IOKit matching starts.
+	 *
+	 * The shim enumerated a CDC-ACM gadget and never tore it down, and
+	 * XNU never touches the ChipIdea block, so the endpoint is still
+	 * there and merely idle. bsd/dev/op2_usb_ci.c reuses the shim's
+	 * queue heads and streams every character op2_ramoops_td0() writes.
+	 *
+	 * This is the earliest point that is both safe (ml_io_map needs the
+	 * kernel map, which arm_vm_init has just built) and useful (the
+	 * framebuffer, eMMC, I2C and digitizer bring-up all happen during
+	 * the matching that follows). Together with the shim's own output it
+	 * makes boot 2's replay redundant.
+	 */
+	{
+		extern void op2_usb_ci_start(void);
+		op2_usb_ci_start();
+	}
+#endif
+
 	printf("iBoot version: %s\n", firmware_version);
 
 	if (kSuccess == DTLookupEntry(0, "/chosen/memory-map", &entry)) {
