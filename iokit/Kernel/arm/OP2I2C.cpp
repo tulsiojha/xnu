@@ -1652,9 +1652,28 @@ vivo_bb_boot_timeline(void)
 	 *
 	 * Order follows the canonical Synaptics bring-up: reset asserted
 	 * while VDD rises, VIO after VDD, then reset released.
+	 *
+	 * LDO6 IS NEVER TURNED OFF. It is not a touch-private rail, whatever
+	 * its name in the touch node suggests. From this device's own DTB
+	 * (vivo.dtb, phandle 0x61 = 8916_l6):
+	 *
+	 *   qcom,mdss-dsi-ctrl   vddio-supply = <0x61>
+	 *   qcom,mdss_dsi_pll    vddio-supply = <0x61>
+	 *   rmi_i2c@20           vcc_i2c-supply = <0x61>   (touch, 1.8 V)
+	 *   TMD2771 / lis3dh / yas533  vddio / vio = <0x61>
+	 *
+	 * so LDO6 is the DSI controller's and DSI PLL's I/O rail. Dropping it
+	 * for even 150 ms after the kernel has initialised the panel kills the
+	 * DSI link, and nothing re-initialises it: this driver is the only
+	 * code in the tree that ever votes LDOA 6 or 16, so the display driver
+	 * inherits the bootloader's state and never restores what we drop.
+	 * That is the "progress bar reaches the end and the screen goes dark"
+	 * failure, four times per boot (seq A/B/C/D).
+	 *
+	 * LDO16 is genuinely touch-only (its sole consumer is this node's
+	 * vdd_ana), so it is still cycled, and the reset is a GPIO anyway.
 	 */
 	op2_rpm_set_enable(OP2_RPM_RSC_LDOA, 16, false);
-	op2_rpm_set_enable(OP2_RPM_RSC_LDOA, 6, false);
 	IOSleep(200);
 	vivo_bb_output(VIVO_TS_RESET_PIN, 0);
 	vivo_bb_output(VIVO_TS_ATTN_PIN, 1);
@@ -1664,6 +1683,15 @@ vivo_bb_boot_timeline(void)
 	IOSleep(5);
 	op2_rpm_set_enable(OP2_RPM_RSC_LDOA, 6, true);
 	op2_rpm_set_voltage(OP2_RPM_RSC_LDOA, 6, 1800000);
+	/*
+	 * Proof in the ring that the fixed policy is what ran. Without this,
+	 * "the UI came back" is ambiguous between the rail fix and something
+	 * else that changed; and if the panel is still dark, the absence of
+	 * this line would mean the old kernel was flashed, not that the fix
+	 * failed.
+	 */
+	IOLog("VivoTouch: RAILS l16=VDD_ANA(cycled) l6=DSI-IO(kept ON) "
+	    "-- LDO6 is never disabled\n");
 	IOSleep(5);
 	t0 = mach_absolute_time();
 	vivo_bb_input(VIVO_TS_RESET_PIN);
@@ -1954,8 +1982,13 @@ vivo_bb_power_seq(const char *tag, uint32_t rst, uint32_t attn)
 	uint8_t b[6] = { 0, 0, 0, 0, 0, 0 };
 	uint32_t attn_off, attn_on;
 
+	/*
+	 * Only LDO16 goes down here. LDO6 is the DSI I/O rail (see the long
+	 * note in vivo_bb_bringup): dropping it four times per boot is what
+	 * blacks the panel out. The chip still loses vdd_ana, so the
+	 * ATTN-with-the-rail-down test below stays valid.
+	 */
 	op2_rpm_set_enable(OP2_RPM_RSC_LDOA, 16, false);
-	op2_rpm_set_enable(OP2_RPM_RSC_LDOA, 6, false);
 	IOSleep(150);
 	/*
 	 * Read ATTN with the rail DOWN. This is the test that says whether
