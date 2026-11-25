@@ -92,6 +92,7 @@ private:
 	void *fC3Virt;
 	uint64_t fC3Phys;
 	bool drawProbe(void);
+	bool pipeProbe(void);
 };
 
 #endif /* _OP2_GPU8916_H_ */

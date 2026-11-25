@@ -189,6 +189,7 @@ static struct {
 #define OP2_GPU_FLAG_CB     (1U << 5)   /* +32: read the SMMU context banks */
 #define OP2_GPU_FLAG_RING   (1U << 6)   /* +64: C2 ringbuffer + first submit */
 #define OP2_GPU_FLAG_IB     (1U << 7)   /* +128: C3 indirect buffer + flush  */
+#define OP2_GPU_FLAG_PIPE   (1U << 8)   /* +256: 3D block reachability sweep */
 
 /* ---- Adreno 306, kgsl_3d0_reg_memory (0x01c00000 + 0x10000) -------------- */
 /* vivo.dtb qcom,iommu@1f00000 qcom,iommu-secure-id; same value the reference
@@ -1885,6 +1886,176 @@ OP2GPU8916::drawProbe(void)
 }
 
 /*
+ * Stage C3 step 2, prerequisite: which 3D blocks actually answer?
+ *
+ * Before pushing a draw through VSC/GRAS/RB/HLSQ/SP, it is worth knowing which
+ * of them are reachable at all. A draw that hangs says nothing about *where*,
+ * and we have no hang recovery yet (that is C4). This sweep answers the
+ * question without drawing anything.
+ *
+ * The probe is a write of a distinctive value followed by a read back, on one
+ * register per block. Chosen so the probe itself is harmless:
+ *
+ *   - most blocks expose PERFCOUNTER0_SELECT, which exists only to choose what
+ *     a counter counts. Writing it cannot affect rendering.
+ *   - VSC and TPL1 have no perfcounter select in the control window, so they
+ *     use a real config register instead (VSC_BIN_SIZE, TPL1_TP_VS_TEX_OFFSET).
+ *     The original value is restored afterwards.
+ *
+ * RBBM goes first as a POSITIVE CONTROL. RBBM is known alive -- stage A reads
+ * its identity registers -- so if RBBM's own probe does not read back, the
+ * technique is wrong and every other "dead" verdict must be thrown away rather
+ * than believed. A null result that cannot be distinguished from a broken
+ * instrument is how b285/b286 wasted two boots.
+ *
+ * The control is CP_SCRATCH_REG0, not a perfcounter select, because b295
+ * showed why: perfcounter select registers implement only their low bits, so
+ * writing 0x5a5a0001 reads back 0x00000001. An equality test against the full
+ * 32-bit write therefore reports every healthy block as dead -- which is
+ * exactly what b295 did, for all eleven of them. The tell was that each read
+ * back the *low half of what was written*: a dead block cannot echo anything.
+ *
+ * So the test is now width-agnostic: write three different small values and
+ * require the readback to take more than one of them. That works for a 1-bit
+ * field and for a full 32-bit register alike, and it cannot be satisfied by a
+ * register that ignores writes.
+ */
+struct op2_pipe_block {
+	const char *name;
+	uint32_t    dw;      /* register offset in DWORDS */
+};
+
+static const struct op2_pipe_block kPipeBlocks[] = {
+	{ "VSC",  0x0c01U },   /* VSC_BIN_SIZE                                */
+	{ "PC",   0x0c48U },
+	{ "GRAS", 0x0c88U },
+	{ "RB",   0x0cc6U },
+	{ "HLSQ", 0x0e00U },
+	{ "SP",   0x0ec4U },
+	{ "VFD",  0x0e44U },
+	{ "VPC",  0x0e64U },
+	{ "UCHE", 0x0e84U },
+	{ "TP",   0x0f04U },
+	/*
+	 * The pipe window (dwords >= 0x2000, bytes >= 0x8000) is deliberately
+	 * absent. b295 read TPL1 dw 0x2340 and survived a full boot; b296 and
+	 * b297 both reset the SoC at the same entry with a different write
+	 * sequence (5, 2, 0 instead of one value). So the hazard there is
+	 * value- or sequence-dependent and not understood, and it is not worth
+	 * more boots: the draw programs those registers through the CP as
+	 * type-0 packets, which is how freedreno does it, so the CPU never
+	 * needs this aperture. Revisit only with a dedicated run.
+	 */
+};
+
+static struct {
+	bool     ran;
+	bool     controlOk;    /* CP_SCRATCH_REG0 took a full 32-bit value    */
+	uint32_t alive;        /* one bit per entry in kPipeBlocks            */
+	uint32_t total;
+	uint32_t rbbmAfter;
+} gOP2C4;
+
+bool
+OP2GPU8916::pipeProbe(void)
+{
+	const uint32_t count = sizeof(kPipeBlocks) / sizeof(kPipeBlocks[0]);
+
+	gOP2C4.ran = true;
+	gOP2C4.total = count;
+	gOP2C4.alive = 0;
+
+	/*
+	 * Control first. CP_SCRATCH_REG0 is full-width and already proven
+	 * writable by C2's execution probe, so it tests the instrument, not
+	 * the pipe.
+	 */
+	{
+		uint32_t save = op2_rd(fGPU, A3XX_CP_SCRATCH_REG0);
+
+		op2_wr(fGPU, A3XX_CP_SCRATCH_REG0, 0xa5a5c3c3U);
+		op2_barrier();
+		gOP2C4.controlOk =
+		    (op2_rd(fGPU, A3XX_CP_SCRATCH_REG0) == 0xa5a5c3c3U);
+		op2_wr(fGPU, A3XX_CP_SCRATCH_REG0, save);
+	}
+	IOLog("OP2 GPU8916 C4: control CP_SCRATCH_REG0 %s\n",
+	    gOP2C4.controlOk ? "read back a full 32-bit value" :
+	    "did NOT read back - the probe method is void");
+
+	IOLog("OP2 GPU8916 C4: 3D block reachability sweep, %u blocks\n", count);
+
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t off = kPipeBlocks[i].dw * 4;
+		uint32_t before;
+		uint32_t r5, r2, r0;
+		bool tracks;
+
+		/*
+		 * Announce before touching anything in the pipe window
+		 * (dwords >= 0x2000, bytes >= 0x8000). b296 died with the
+		 * console cut mid-line, which cannot tell "the last line was
+		 * truncated" from "the next access killed it" -- so the line
+		 * before the touch is what makes the culprit nameable.
+		 */
+		if (kPipeBlocks[i].dw >= 0x2000U) {
+			IOLog("OP2 GPU8916 C4: touching pipe window %s dw 0x%04x\n",
+			    kPipeBlocks[i].name, kPipeBlocks[i].dw);
+		}
+
+		before = op2_rd(fGPU, off);
+
+		/*
+		 * Three writes, three reads. If the block is not answering,
+		 * all three read the same thing (usually 0) and there is
+		 * nothing to track.
+		 */
+		op2_wr(fGPU, off, 0x5U);
+		op2_barrier();
+		r5 = op2_rd(fGPU, off);
+		op2_wr(fGPU, off, 0x2U);
+		op2_barrier();
+		r2 = op2_rd(fGPU, off);
+		op2_wr(fGPU, off, 0x0U);
+		op2_barrier();
+		r0 = op2_rd(fGPU, off);
+		op2_wr(fGPU, off, before);      /* leave the block as we found it */
+
+		tracks = (r5 != r2) || (r2 != r0);
+		if (tracks) {
+			gOP2C4.alive |= (1U << i);
+		}
+		IOLog("OP2 GPU8916 C4: %s dw 0x%04x was=0x%08x "
+		    "w5->0x%x w2->0x%x w0->0x%x %s\n",
+		    kPipeBlocks[i].name, kPipeBlocks[i].dw, before,
+		    r5, r2, r0, tracks ? "REACHABLE" : "no readback");
+	}
+
+	gOP2C4.rbbmAfter = op2_rd(fGPU, A3XX_RBBM_STATUS);
+	{
+		char busy[96];
+
+		IOLog("OP2 GPU8916 C4: sweep done, %u/%u reachable, RBBM_STATUS="
+		    "0x%08x [%s]\n",
+		    (uint32_t)__builtin_popcount(gOP2C4.alive), count,
+		    gOP2C4.rbbmAfter,
+		    op2_gpu8916_busy_names(gOP2C4.rbbmAfter, busy,
+		    sizeof(busy)));
+	}
+
+	/*
+	 * The control decides whether the rest means anything.
+	 */
+	if (!gOP2C4.controlOk) {
+		IOLog("OP2 GPU8916 C4: control failed - do not read the "
+		    "verdicts above\n");
+		return false;
+	}
+
+	return gOP2C4.alive == ((1U << count) - 1U);
+}
+
+/*
  * Re-print the result every minute, for the reason in gOP2GPUResult's
  * comment: the ring keeps its tail, so this is the only way the numbers are
  * still in the log when the capture happens at the cap.
@@ -1963,6 +2134,12 @@ op2_gpu8916_report_thread(__unused void *param, __unused wait_result_t wr)
 			    gOP2C3.post, gOP2C3.alive, gOP2C3.ringTailWord,
 			    gOP2C3.rptr, gOP2C3.wptr, gOP2C3.rbStatus,
 			    gOP2C3.hwFault);
+		}
+		if (gOP2C4.ran) {
+			IOLog("OP2 GPU8916 C4: pipe reachable=%u/%u mask=0x%03x "
+			    "rbbm=0x%08x\n",
+			    (uint32_t)__builtin_popcount(gOP2C4.alive),
+			    gOP2C4.total, gOP2C4.alive, gOP2C4.rbbmAfter);
 		}
 	}
 }
@@ -2086,6 +2263,14 @@ OP2GPU8916::start(IOService *provider)
 			 */
 			if (fFlags & OP2_GPU_FLAG_IB) {
 				drawProbe();
+			}
+			/*
+			 * Independent of C2/C3: this only reads and writes
+			 * registers, so it is worth running even if the ring
+			 * never came up.
+			 */
+			if (fFlags & OP2_GPU_FLAG_PIPE) {
+				pipeProbe();
 			}
 		}
 	} else {
