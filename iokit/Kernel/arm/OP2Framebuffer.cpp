@@ -1196,7 +1196,18 @@ AppleCLCD::start(IOService *provider)
 		IOLog("OP2 FB: no vsync timer\n");
 		return false;
 	}
-	uint32_t hz = 60;
+	/*
+	 * 15 Hz, matching the documented default at the top of this file.
+	 *
+	 * This was `hz = 60`, which contradicts its own comment and is the
+	 * configuration that starves the CPU: fFlushTicks becomes 1, so the
+	 * vsync timer runs a full 1242x2208 -> 480x854 downscale every 16.6 ms
+	 * at 800 MHz. Every boot that has ever shown a usable UI passed
+	 * op2fb_hz=15 explicitly (B188/B197, panel_nz 410-412); every boot
+	 * without it read 4-80, with the boot splash overwritten by a black
+	 * copy. 60/15 = 4, i.e. one flush every four vsyncs.
+	 */
+	uint32_t hz = 15;
 	PE_parse_boot_argn("op2fb_hz", &hz, sizeof(hz));
 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
 	int cui = 1;

@@ -759,6 +759,14 @@ op2_lock_screen_lit(void)
 static uint32_t op2_autotap_ms = 0;
 static int op2_autotap_parsed = 0;
 static uint32_t op2_autoinput_mode = 1; /* boot-arg op2_autoinput */
+
+/* Read by the F11 sampler, which now runs in every mode: the synthetic
+ * centre tap it posts must not fight a mode that is already driving input. */
+extern "C" uint32_t
+op2_digitizer_autoinput_mode(void)
+{
+	return op2_autoinput_mode;
+}
 static uint32_t op2_autotap_count = 0;
 
 /*
@@ -1129,6 +1137,35 @@ OP2Digitizer::tapTimerFired(OSObject *owner, IOTimerEventSource *sender)
 	if (op2_autoinput_mode == 0) {
 		return;
 	}
+
+	/*
+	 * Bring the touch bus up for EVERY mode, once.
+	 *
+	 * op2_touch_probe() is also what starts the F11 sampler thread, and it
+	 * used to be reachable only through mode 5. That made the two things we
+	 * need mutually exclusive: mode 4 (unlock hunter) is what drives
+	 * SpringBoard off the boot logo and onto the Home Screen - photo
+	 * 19:01:49 on B203 - but mode 5, the read-only probe, is the only mode
+	 * that delivers real fingers. So we could have a visible UI or working
+	 * touch, never both.
+	 *
+	 * The probe is a one-shot: it power-cycles the rails, sweeps pages and
+	 * leaves the part on page 0, and the sampler is started from inside it
+	 * behind its own guard. Running it here therefore adds the sampler to
+	 * whichever mode is selected without disturbing the synthetic input.
+	 */
+	{
+		static bool sProbeDone;
+
+		if (!sProbeDone) {
+			sProbeDone = true;
+			int prc = op2_touch_probe();
+			IOLog("OP2 Digitizer: touch bus probe returned %d "
+			    "(mode %u, sampler independent of mode)\n",
+			    prc, (unsigned)op2_autoinput_mode);
+		}
+	}
+
 	if (op2_autoinput_mode == 3) {
 		op2_g3_tick(me, sender);
 		return;

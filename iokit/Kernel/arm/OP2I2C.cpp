@@ -1738,6 +1738,7 @@ extern "C" void op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16,
  * above was not resolving inside this thread for reasons not worth chasing
  * when one line at the call site is unambiguous. */
 extern "C" void op2_digitizer_queue_probe(void);
+extern "C" uint32_t op2_digitizer_autoinput_mode(void);
 
 #define VIVO_TS_MAX_X   1120
 #define VIVO_TS_MAX_Y   1993
@@ -1919,8 +1920,14 @@ vivo_f11_thread(__unused void *param, __unused wait_result_t wr)
 		 * absent" from "nothing to consume". A real finger still wins:
 		 * this only fires when the panel reports no contact, and it is
 		 * logged so it can never be mistaken for operator input.
+		 *
+		 * Only in mode 5 (the read-only probe). The sampler now starts in
+		 * every mode, and in mode 4 the unlock hunter is already posting
+		 * its own Home pulses and swipes -- a second, uncoordinated source
+		 * of taps would corrupt exactly the test it is there to support.
 		 */
-		if ((gVivoF11Samples % 160) == 0 && (cur[0] & 0x03U) == 0) {
+		if ((gVivoF11Samples % 160) == 0 && (cur[0] & 0x03U) == 0 &&
+		    op2_digitizer_autoinput_mode() == 5) {
 			IOLog("VivoTouch: SYNTHETIC centre tap (n=%u)\n",
 			    (unsigned)gVivoF11Samples);
 			op2_digitizer_post(1, 0x8000, 0x8000, 40);
