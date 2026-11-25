@@ -9,9 +9,12 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
+#include <pexpert/pexpert.h>
 #include <libkern/crypto/sha1.h>
 #include <uuid/uuid.h>
 #include "VivoInterruptController.h"
+#include "OP2AGX.h"
+#include "OP2GPU8916.h"
 extern "C" {
 #include <prng/random.h>
 void ml_init_max_cpus(unsigned int max_cpus);
@@ -108,11 +111,79 @@ op2_publish_platform_uuid(IOService *provider)
 	IOLog("VIVO: IOPlatformUUID %s (serial %s)\n", str, serial);
 }
 
+/*
+ * The APPS watchdog.
+ *
+ * pe_identify_machine.c maps 0x00b017000 into op2_wdt_reg and then nothing in
+ * this kernel ever touches it again -- it is neither fed nor disarmed. Two
+ * boots in a row have now ended at t=351 s and t=335 s with no panic text on
+ * the console, which is the signature of a watchdog bite rather than anything
+ * this kernel decided to do: the hard cap was 600 s and the silence detector
+ * 580 s, so neither had fired.
+ *
+ * The two known layouts for this block differ by a whole page of offsets, and
+ * getting that wrong would mean writing 0 into a register that is not the
+ * enable. So this reads both candidates first and only ever writes to a
+ * register that already reads as ENABLED -- if nothing is armed, nothing is
+ * written at all. Disarming is the default because nothing in this kernel
+ * feeds the watchdog, so an armed one can only ever hurt: it ends a healthy
+ * boot at a fixed offset from power-on. `op2_wdt=<nonzero>` skips it.
+ *
+ *   kpss (drivers/watchdog/qcom-wdt.c reg_offset_data_kpss)
+ *     RST 0x04  EN 0x08  STS 0x0c  BARK 0x10  BITE 0x14
+ *   apcs_tmr (reg_offset_data_apcs_tmr)
+ *     RST 0x38  EN 0x40  STS 0x44  BARK 0x4c  BITE 0x5c
+ */
+extern "C" volatile uint32_t *op2_wdt_reg;
+
+#define OP2_WDT_W(n) (op2_wdt_reg[(n) / 4])
+
+static void
+op2_wdt_probe(void)
+{
+	if (op2_wdt_reg == NULL) {
+		IOLog("OP2 WDT: not mapped\n");
+		return;
+	}
+
+	uint32_t kEn   = OP2_WDT_W(0x08);
+	uint32_t kSts  = OP2_WDT_W(0x0c);
+	uint32_t kBark = OP2_WDT_W(0x10);
+	uint32_t kBite = OP2_WDT_W(0x14);
+	uint32_t aEn   = OP2_WDT_W(0x40);
+	uint32_t aBite = OP2_WDT_W(0x5c);
+
+	IOLog("OP2 WDT: kpss en=0x%08x sts=0x%08x bark=%u bite=%u | "
+	    "apcs en=0x%08x bite=%u\n", kEn, kSts, kBark, kBite, aEn, aBite);
+
+	uint32_t skip = 0;
+	PE_parse_boot_argn("op2_wdt", &skip, sizeof(skip));
+	if (skip != 0) {
+		IOLog("OP2 WDT: op2_wdt=%u, leaving the watchdog as found\n", skip);
+		return;
+	}
+
+	if (kEn & 1U) {
+		OP2_WDT_W(0x08) = 0;
+		__asm__ volatile("dsb sy" ::: "memory");
+		IOLog("OP2 WDT: disarmed kpss WDT_EN (0x08), readback 0x%08x\n",
+		    OP2_WDT_W(0x08));
+	} else if (aEn & 1U) {
+		OP2_WDT_W(0x40) = 0;
+		__asm__ volatile("dsb sy" ::: "memory");
+		IOLog("OP2 WDT: disarmed apcs WDT_EN (0x40), readback 0x%08x\n",
+		    OP2_WDT_W(0x40));
+	} else {
+		IOLog("OP2 WDT: neither enable reads armed; nothing written\n");
+	}
+}
+
 bool
 VivoPlatformExpert::start(IOService *provider)
 {
 	IOLog("VIVO: starting device-tree platform expert\n");
 	op2_prng_bootstrap();
+	op2_wdt_probe();
 	unsigned int ncpus = ml_get_cpu_count();
 	if (ncpus == 0) ncpus = 1;
 	IOLog("VIVO: initializing max cpus to %u\n", ncpus);
@@ -130,6 +201,51 @@ VivoPlatformExpert::start(IOService *provider)
 			intc->start(this);
 		} else {
 			intc->release();
+		}
+	}
+
+	/*
+	 * Publish the stub AGXAccelerator service. The Metal driver for the A8
+	 * identity looks it up by name and calls struct method `getDriverInfo`
+	 * before it will do anything else; with no such service it gives up and
+	 * CoreAnimation stays on its software renderer. This stub answers and
+	 * logs every selector, so the driver's own error text tells us what the
+	 * next one has to return (docs/08-gpu-plan.md).
+	 *
+	 * Off unless op2_agx=1: it is new IOKit lifecycle in the boot path and
+	 * has no business being in an input-driver test.
+	 */
+	uint32_t agxOn = 0;
+	PE_parse_boot_argn("op2_agx", &agxOn, sizeof(agxOn));
+	if (agxOn != 0) {
+		OP2AGXAccelerator *agx = new OP2AGXAccelerator;
+		if (agx) {
+			if (agx->init()) {
+				agx->attach(this);
+				agx->start(this);
+			} else {
+				agx->release();
+			}
+		}
+	}
+
+	/*
+	 * Adreno 306 stage A (docs/08-gpu-plan.md): power the GPU domain, turn its
+	 * GCC clocks on, read the identification registers back. Off unless
+	 * op2_gpu=1 -- it writes GCC, and GCC is where the display's clocks live,
+	 * so it has no business running in a test that is about input.
+	 */
+	uint32_t gpuOn = 0;
+	PE_parse_boot_argn("op2_gpu", &gpuOn, sizeof(gpuOn));
+	if (gpuOn != 0) {
+		OP2GPU8916 *gpu = new OP2GPU8916;
+		if (gpu) {
+			if (gpu->init()) {
+				gpu->attach(this);
+				gpu->start(this);
+			} else {
+				gpu->release();
+			}
 		}
 	}
 

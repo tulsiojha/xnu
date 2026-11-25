@@ -1,0 +1,2115 @@
+/*
+ * OP2GPU8916.cpp - Adreno 306 (a3xx) bring-up for MSM8916 / vivo Y21L.
+ *
+ *   stage A  power the domain, ungate the clocks, read identity   [done, silicon]
+ *   stage B  program VBIF/RBBM/CP, load CP microcode              [this file]
+ *   stage C  IOMMU + ringbuffer + CP_ME_INIT + a submission        [not yet]
+ *
+ * Sequence and register choices, and where each comes from
+ * -------------------------------------------------------
+ * 1. GCC oxili page (0x01859000). The GPU's power domain and all three of its
+ *    branch clocks live in GCC on this SoC, at byte offsets that mainline
+ *    drivers/clk/qcom/gcc-msm8916.c states outright:
+ *
+ *        oxili_gdsc           .gdscr      = 0x5901c
+ *        gcc_oxili_gfx3d_clk  .enable_reg = 0x59020   (core)
+ *        gcc_oxili_gmem_clk   .enable_reg = 0x59024   (GMEM, unused: sysmem)
+ *        gcc_oxili_ahb_clk    .enable_reg = 0x59028   (register access)
+ *        gfx3d_clk_src        .cmd_rcgr   = 0x59000   (rate: GPLL0_AUX etc.)
+ *
+ *    and vivo.dtb names the same domain as qcom,gdsc@185901c with
+ *    regulator-name "gdsc_oxili_gx" -- GCC 0x1800000 + 0x5901c. Two
+ *    independent sources agreeing is why this file may write that register.
+ *
+ * 2. GDSCR semantics (drivers/clk/qcom/gdsc.c): bit 0 = SW_COLLAPSE, clear it
+ *    to power up; bit 31 = PWR_ON, poll it. A collapsed domain never sets
+ *    PWR_ON, so a failure here is a clean timeout, not a bus stall.
+ *
+ * 3. Only after PWR_ON do we read the GPU. That ordering is not cosmetic: a
+ *    read of a core-clocked block whose clock is off stalls the AHB, and on
+ *    MSM8994 that class of write cost a whole SoC reset (docs/08 §"what
+ *    killed the A430 first"). The read is what proves the block is alive, so
+ *    it has to be the last thing, behind two verifiable preconditions.
+ *
+ * 4. The GPU's own registers are taken from Mesa's freedreno register
+ *    database, whose offsets are in DWORDS (freedreno's OUT_PKT0 shifts them
+ *    left by 2). Every macro below therefore multiplies by 4 in the
+ *    preprocessor rather than carrying a hand-converted byte constant.
+ *
+ * 5. The stage B order is mainline a3xx_hw_init() (drivers/gpu/drm/msm/
+ *    adreno/a3xx_gpu.c), not the a4xx driver next door. One thing that came
+ *    out of reading it rather than assuming: **a306's VBIF setup is three
+ *    registers**, not the fifteen-register a330 block. Writing the a330
+ *    values here would be writing a different chip's tuning.
+ *
+ * 6. What is NOT done here, and why:
+ *      - A soft reset (RBBM_SW_RESET_CMD). Tried, and it killed the boot at
+ *        that instruction -- see the comment in hwInit(). The ME already reads
+ *        halted, so the reset bought nothing; it is now behind op2_gpu_reset.
+ *      - CP_RB_CNTL / CP_RB_BASE / CP_ME_CNTL=0 / CP_ME_INIT. The command
+ *        processor fetches from CP_RB_BASE, which on this SoC is an IOVA
+ *        behind gfx_iommu (vivo.dtb qcom,iommu@1f00000, secure-id 18). With
+ *        no IOMMU programmed and no ring buffer, unhalting the ME would make
+ *        it fetch from address 0 -- garbage opcodes, then CP_AHB_ERROR_HALT,
+ *        which wedges register access to the whole GPU block. So the
+ *        microcode is loaded and verified with the ME left halted. That is
+ *        stage C's problem and it needs the IOMMU first.
+ *      - RBBM_INT_0_MASK is written 0, where mainline writes A3XX_INT0_MASK.
+ *        Nothing in this kernel services GPU interrupt SPI 33, so unmasking
+ *        would only leave the line asserted with no owner. Error *reporting*
+ *        (RBBM_AHB_CTL0/1) is still enabled, because that lands in
+ *        RBBM_AHB_ERROR_STATUS, which we can read.
+ *      - The core clock rate is read, never written. aboot already clocked
+ *        the GPU for the boot splash; a wrong divider is a GPU running at the
+ *        wrong speed for no benefit, and gfx3d_clk_src's parent map is not
+ *        the obvious order (GPLL0_AUX is 3, not 1).
+ */
+#include <pexpert/arm64/board_config.h>
+
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
+#include <kern/thread.h>
+#include <string.h>
+
+#include "OP2GPU8916.h"
+#include "OP2GPU8916Ucode.h"
+
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+/*
+ * The probe runs once, at platform-expert start. The ramoops ring is 256 KiB
+ * circular and keeps its TAIL, so a line printed at t=2 s is long gone by the
+ * capture at the cap -- which would make "the GPU answered" and "the GPU was
+ * never probed" look identical in the log. So the result is kept here and
+ * re-printed on a timer: one late sample still covers the whole boot.
+ */
+static struct {
+	bool     ran;
+	bool     powered;
+	uint32_t gdscr;
+	uint32_t clockSrc, clockDiv;
+	uint32_t hwVersion, hwRelease, hwConfig, status, ahbError;
+	/* stage B */
+	bool     hwInited;
+	bool     meWasHalted;
+	uint32_t meCntlBefore, meStatusBefore;
+	uint32_t meCntlAfter, meStatusAfter;
+	uint32_t protOk, protWant;
+	uint32_t ucodeBad, ucodeWant, ucodeFirstBad;
+	uint32_t qthresh, cpDebug, hwFault, protStatus;
+	uint32_t resetIdleUs;
+	/*
+	 * Why stage B stopped, if it did. The IOLog that explains a failure is
+	 * printed at t~2 s, and the ring keeps only its tail -- so by capture
+	 * time the explanation is gone and all that is left is "inited=0",
+	 * which is indistinguishable from "never tried". The reason therefore
+	 * has to ride along into the periodic report.
+	 */
+	uint32_t failCode;   /* 0 none, 1 soft reset, 2 ME not halted */
+} gOP2GPUResult;
+
+/* ---- GCC, the oxili page only (0x01859000 + 0x1000) ---------------------- */
+#define GCC_OXILI_PHYS          0x01859000ULL
+#define GCC_OXILI_SIZE          0x1000U
+
+#define GCC_OXILI_GDSCR         (0x01cU)   /* 0x5901c - base */
+#define GCC_OXILI_GFX3D_CBCR    (0x020U)   /* 0x59020 */
+#define GCC_OXILI_GMEM_CBCR     (0x024U)   /* 0x59024 */
+#define GCC_OXILI_AHB_CBCR      (0x028U)   /* 0x59028 */
+#define GCC_GFX3D_CMD_RCGR      (0x000U)   /* 0x59000 */
+
+/*
+ * The AXI side of the GPU is clocked from a DIFFERENT page of GCC. This is the
+ * clock the device tree calls mem_iface_clk, and it is what VBIF runs on:
+ *
+ *     gcc_bimc_gfx_clk  .enable_reg = .halt_reg = 0x31024
+ *     gcc_bimc_gpu_clk  .enable_reg = .halt_reg = 0x31040
+ *
+ * (drivers/clk/qcom/gcc-msm8916.c). Without it, the first VBIF register write
+ * hangs the bus and kills the boot -- which is exactly what happened, three
+ * times, before the DTB's six-clock list was read instead of assumed.
+ */
+#define GCC_BIMC_PHYS           0x01831000ULL
+#define GCC_BIMC_SIZE           0x1000U
+#define GCC_BIMC_GFX_CBCR       (0x024U)   /* 0x31024 */
+#define GCC_BIMC_GPU_CBCR       (0x040U)   /* 0x31040 */
+
+/*
+ * The GPU's SMMU needs its own two clocks before its registers can be touched.
+ * vivo.dtb names them on the qcom,iommu node as "iface_clk" and "core_clk";
+ * mainline msm8916.dtsi names the same pair on gpu_iommu as GCC_SMMU_CFG_CLK
+ * and GCC_GFX_TCU_CLK. In gcc-msm8916.c both are clk_branch2 with a SHARED
+ * voted enable register:
+ *
+ *     gcc_gfx_tcu_clk   .enable_reg = 0x4500c  mask BIT(2)   .halt_reg = 0x12020
+ *     gcc_smmu_cfg_clk  .enable_reg = 0x4500c  mask BIT(12)  .halt_reg = 0x12038
+ *
+ * So the write goes to one register for both, but each halts in its own place,
+ * and clk_branch2_ops halts on bit 31. Reading a context bank with these gated
+ * is what reset the SoC on b283 -- the same failure shape as VBIF before the
+ * BIMC clock, which is why the DTB's clock list is read before a block is
+ * touched rather than after it hangs.
+ */
+#define GCC_TOP_PHYS            0x01800000ULL
+#define GCC_TOP_SIZE            0x60000U
+#define GCC_VOTED_ENABLE        (0x4500cU)
+#define GCC_GFX_TCU_MASK        (1U << 2)
+#define GCC_SMMU_CFG_MASK       (1U << 12)
+#define GCC_GFX_TCU_HALT        (0x12020U)
+#define GCC_SMMU_CFG_HALT       (0x12038U)
+#define GCC_GFX3D_CFG_RCGR      (0x004U)   /* 0x59004 = cmd_rcgr + CFG_REG(4) */
+
+/* clk-rcg2.c: CFG_REG is at +0x4 (M/N/D are +0x8/0xc/0x10); the divider is
+ * bits 0..4 and the parent select is bits 8..10. Reading +0x10 instead gets
+ * D_REG, which is legitimately 0 for an even divider -- that is a silent
+ * "everything looks fine" misread, so the offset is spelled out here. */
+#define CFG_SRC_DIV_MASK        (0x1fU)
+#define CFG_SRC_DIV_SHIFT       (0)
+#define CFG_SRC_SEL_MASK        (0x07U)
+#define CFG_SRC_SEL_SHIFT       (8)
+
+#define GDSC_SW_COLLAPSE        (1U << 0)
+#define GDSC_PWR_ON             (1U << 31)
+#define CBCR_CLK_ENABLE         (1U << 0)
+#define CBCR_HALT               (1U << 31)  /* "CLK_OFF": set = not running */
+
+/*
+ * Bits of the op2_gpu boot argument (see the note on fFlags in the header).
+ * Bit 0 is "run the probe"; the other two enable the blocks that silicon
+ * showed can kill the boot, so each can be isolated on its own.
+ */
+#define OP2_GPU_FLAG_ON     (1U << 0)   /* op2_gpu=1: run stage A+B       */
+#define OP2_GPU_FLAG_TUNE   (1U << 1)   /* +2: RBBM tuning, CP_PROTECT    */
+#define OP2_GPU_FLAG_VBIF   (1U << 2)   /* +4: VBIF limits / QoS          */
+#define OP2_GPU_FLAG_TZ     (1U << 3)   /* +8: query TZ MP (read-only)    */
+#define OP2_GPU_FLAG_SEC    (1U << 4)   /* +16: PTBL_INIT + restore_sec_cfg */
+#define OP2_GPU_FLAG_CB     (1U << 5)   /* +32: read the SMMU context banks */
+#define OP2_GPU_FLAG_RING   (1U << 6)   /* +64: C2 ringbuffer + first submit */
+#define OP2_GPU_FLAG_IB     (1U << 7)   /* +128: C3 indirect buffer + flush  */
+
+/* ---- Adreno 306, kgsl_3d0_reg_memory (0x01c00000 + 0x10000) -------------- */
+/* vivo.dtb qcom,iommu@1f00000 qcom,iommu-secure-id; same value the reference
+ * found on MSM8994, which is why its TZ sequence is the one we follow. */
+#define OP2_SMMU_SEC_ID         18U
+
+/*
+ * The two GPU context banks, from vivo.dtb qcom,iommu-ctx@1f09000 (label
+ * gfx3d_user, sid 0) and @1f0a000 (gfx3d_priv, sid 1). SMMUv2 context-bank
+ * register offsets; SCTLR bit 0 is M (1 = translation on, 0 = bypass).
+ *
+ * These are only safe to read AFTER restore_sec_cfg ACKs. Before that the
+ * banks are secure, and the reference measured that touching the SMMU's secure
+ * space resets the SoC -- which is why this read has its own flag rather than
+ * riding along with the setup.
+ */
+#define OP2_SMMU_CB0_PHYS       0x01f09000ULL
+#define OP2_SMMU_CB1_PHYS       0x01f0a000ULL
+#define OP2_SMMU_CB_SIZE        0x1000U
+#define OP2_CB_SCTLR            0x000U
+#define OP2_CB_TTBR0            0x020U
+#define OP2_CB_FSR              0x058U
+#define OP2_CB_FAR              0x060U
+#define OP2_CB_SCTLR_M          (1U << 0)
+
+#define ADRENO_PHYS             0x01c00000ULL
+#define ADRENO_SIZE             0x10000U
+
+/* a3xx.xml dword offsets; the *4 is the dword -> byte conversion. */
+#define A3XX_RBBM_HW_VERSION        (0x0000U * 4)
+#define A3XX_RBBM_HW_RELEASE        (0x0001U * 4)
+#define A3XX_RBBM_HW_CONFIGURATION  (0x0002U * 4)
+#define A3XX_RBBM_CLOCK_CTL         (0x0010U * 4)   /* 0x0040 */
+#define A3XX_RBBM_SP_HYST_CNT       (0x0012U * 4)   /* 0x0048 */
+#define A3XX_RBBM_SW_RESET_CMD      (0x0018U * 4)   /* 0x0060 */
+#define A3XX_RBBM_AHB_CTL0          (0x0020U * 4)   /* 0x0080 */
+#define A3XX_RBBM_AHB_CTL1          (0x0021U * 4)   /* 0x0084 */
+#define A3XX_RBBM_AHB_ERROR_STATUS  (0x0027U * 4)
+#define A3XX_RBBM_STATUS            (0x0030U * 4)   /* 0x00c0 */
+#define A3XX_RBBM_WAIT_IDLE_CTL     (0x0033U * 4)   /* 0x00cc */
+#define A3XX_RBBM_HANG_INT_CTL      (0x0050U * 4)   /* 0x0140 */
+#define A3XX_RBBM_INT_0_MASK        (0x0063U * 4)   /* 0x018c */
+/*
+ * The reference's dumpState() reads this and we did not. Masking an interrupt
+ * (INT_0_MASK = 0) stops it being raised; it does not stop the cause being
+ * latched here, so this is a blind spot worth closing.
+ */
+#define A3XX_RBBM_INT_0_STATUS      (0x0064U * 4)   /* 0x0190 */
+#define A3XX_RBBM_PERFCTR_CTL       (0x0080U * 4)   /* 0x0200 */
+#define A3XX_RBBM_GPU_BUSY_MASKED   (0x0088U * 4)   /* 0x0220 */
+#define A3XX_RBBM_RBBM_CTL          (0x0100U * 4)   /* 0x0400 */
+#define A3XX_UCHE_CACHE_MODE_CTL    (0x0e82U * 4)   /* 0x3a08 */
+
+/* a3xx.xml VBIF -- the three that a306 needs (see note 5 above). */
+#define A3XX_VBIF_OUT_RD_LIM_CONF0  (0x3034U * 4)   /* 0xc0d0 */
+#define A3XX_VBIF_OUT_WR_LIM_CONF0  (0x3035U * 4)   /* 0xc0d4 */
+#define A3XX_VBIF_ROUND_ROBIN_QOS   (0x3049U * 4)   /* 0xc124 */
+/*
+ * Read-only VBIF state, for the case where the ME executes but nothing lands
+ * in memory. a3xx has no XIN_HALT_CTRL (that is a4xx+), but VBIF_CLKON is the
+ * same idea and VBIF_GATE_OFF_WRREQ_EN is literally about write requests --
+ * a gated write port drops writes while reads keep working, which is exactly
+ * the signature we have. Reading these changes nothing.
+ */
+#define A3XX_VBIF_CLKON             (0x3001U * 4)   /* 0xc004 */
+#define A3XX_VBIF_GATE_OFF_WRREQ    (0x302aU * 4)   /* 0xc0a8 */
+#define A3XX_VBIF_ARB_CTL           (0x303cU * 4)   /* 0xc0f0 */
+
+/* a3xx.xml CP block. */
+#define A3XX_CP_PFP_UCODE_ADDR      (0x01c9U * 4)   /* 0x0724 */
+#define A3XX_CP_PFP_UCODE_DATA      (0x01caU * 4)   /* 0x0728 */
+/*
+ * CP_SCRATCH_REG0..7 (adreno_common.xml 0x0578, shared a2xx/a3xx/a4xx).
+ * The CPU can both write and read these, so a packet that writes one is a
+ * test of ME *execution* that never touches the memory path -- which is what
+ * separates "the ME is not running" from "the write port is dropping traffic".
+ */
+#define A3XX_CP_SCRATCH_REG0        (0x0578U * 4)   /* 0x15e0 */
+#define A3XX_CP_SCRATCH_REG0_DW     (0x0578U)       /* type-0 wants dwords */
+/*
+ * The PFP -> ME queue. a3xx.xml annotates it "see a3xx_snapshot_cp_meq()",
+ * i.e. it is the diagnostic for "did the ME consume what the PFP fetched".
+ */
+#define A3XX_CP_MEQ_ADDR            (0x01daU * 4)   /* 0x0768 */
+#define A3XX_CP_MEQ_DATA            (0x01dbU * 4)   /* 0x076c */
+#define A3XX_CP_HW_FAULT            (0x045cU * 4)   /* 0x1170 */
+#define A3XX_CP_PROTECT_CTRL        (0x045eU * 4)   /* 0x1178 */
+#define A3XX_CP_PROTECT_STATUS      (0x045fU * 4)   /* 0x117c */
+#define A3XX_CP_PROTECT(i)          ((0x0460U + (i)) * 4)  /* array, stride 1 */
+#define A3XX_CP_PROTECT_COUNT       13U
+
+/* adreno_common.xml CP block (shared a2xx/a3xx). */
+#define AXXX_CP_RB_BASE             (0x01c0U * 4)   /* 0x0700 */
+#define AXXX_CP_RB_CNTL             (0x01c1U * 4)   /* 0x0704 */
+#define AXXX_CP_RB_RPTR_ADDR        (0x01c3U * 4)   /* 0x070c */
+#define AXXX_CP_RB_RPTR             (0x01c4U * 4)   /* 0x0710 */
+#define AXXX_CP_RB_WPTR             (0x01c5U * 4)   /* 0x0714 */
+#define AXXX_CP_RB_WPTR_DELAY       (0x01c6U * 4)   /* 0x0718 */
+#define AXXX_CP_QUEUE_THRESHOLDS    (0x01d5U * 4)   /* 0x0754 */
+#define AXXX_CP_ME_CNTL             (0x01f6U * 4)   /* 0x07d8 */
+#define AXXX_CP_ME_STATUS           (0x01f7U * 4)   /* 0x07dc */
+#define AXXX_CP_ME_RAM_WADDR        (0x01f8U * 4)   /* 0x07e0 */
+#define AXXX_CP_ME_RAM_RADDR        (0x01f9U * 4)   /* 0x07e4 */
+#define AXXX_CP_ME_RAM_DATA         (0x01faU * 4)   /* 0x07e8 */
+#define AXXX_CP_DEBUG               (0x01fcU * 4)   /* 0x07f0 */
+
+/* CP_DEBUG bit positions from adreno_common.xml. */
+#define CP_DEBUG_MIU_128BIT_WRITE   (1U << 25)
+#define CP_DEBUG_DYNAMIC_CLK_DIS    (1U << 27)
+/*
+ * CP_ME_CNTL halt bits are 27 AND 28 (KGSL), not 28 alone. This is not a
+ * detail: the reference port's early milestones "verified" CP_NOP and an IB
+ * with fences while the ME was in fact never running -- the PFP still fetched,
+ * so RPTR moved and ME_INIT looked accepted, but no packet executed. The
+ * milestones were RPTR artefacts. Unhalting means clearing BOTH bits, and
+ * "halted" means EITHER bit is set.
+ */
+#define CP_ME_CNTL_HALT             ((1U << 27) | (1U << 28))
+
+/*
+ * Stage C2: a ringbuffer and one packet that proves the CP fetched AND
+ * executed it.
+ *
+ * CP_RB_CNTL's BUFSZ field is log2(ring bytes / 8), i.e. log2 of the size in
+ * quadwords -- taken from our own a4xx driver (OP2GPU.cpp:461 writes
+ * "(12 & 0x3f)" for its 32 KiB ring), not from memory. NO_UPDATE (bit 27)
+ * means the CP does not write RPTR back to memory, so RPTR is read from its
+ * register instead of a shadow.
+ *
+ * WPTR and RPTR are in DWORDS, not bytes: OP2GPU.cpp advances fWPTR by one per
+ * dword and reduces the register by OP2_GPU_RB_DWORDS.
+ */
+#define A306_RB_BYTES               (32U * 1024U)
+#define A306_RB_DWORDS              (A306_RB_BYTES / 4)
+#define A306_RB_BUFSZ               (12U)   /* log2(32768 / 8) */
+#define CP_RB_CNTL_NO_UPDATE        (1U << 27)
+
+/* PM4 type-3 headers. Same encoding as OP2GPU.h, spelled out here so this
+ * file does not depend on the a4xx driver's header. */
+#define CP_TYPE3_PKT                (3U << 30)
+#define cp_type3_packet(op, cnt) \
+	(CP_TYPE3_PKT | (((cnt) - 1) << 16) | (((op) & 0xffU) << 8))
+#define CP_NOP_OP                   0x10U
+#define CP_MEM_WRITE_OP             0x3dU
+
+/*
+ * The value the GPU writes. Not 0 and not 0xffffffff: the ring is pre-filled
+ * with 0xaa and the status page with 0, so the magic has to be distinguishable
+ * from both a stale read and a stray fetch.
+ */
+#define A306_MAGIC                  0xc0ffee01U
+/* Second probe target: inside the ring, past the two packets (dword 16). */
+#define A306_MAGIC2                 0xbeef1234U
+#define A306_RB_PROBE_OFF           64U
+/*
+ * Status-page pre-fill, and the value the 32-bit-form probe writes. Three
+ * distinguishable outcomes, which is the point:
+ *   MAGIC  -> the 64-bit form is right and the write path works
+ *   FILL   -> nothing was written at all
+ *   0      -> a write happened but with the wrong address format
+ */
+#define A306_FILL                   0xdeadbeefU
+#define A306_MAGIC3                 0xbeef5678U
+
+/*
+ * Stage C3: the indirect buffer, and the one packet that makes the CP talk to
+ * the 3D front end.
+ *
+ * CP_INDIRECT_BUFFER is opcode 0x3f on a3xx. adreno_pm4.xml lists 0x3f twice:
+ * once as CP_INDIRECT_BUFFER (all gens) and once as CP_INDIRECT_BUFFER_PFE
+ * (A5XX only) -- so the a4xx driver's choice of "PFE" is the same opcode on
+ * our chip, and copying it is safe for the right reason rather than by luck.
+ * The payload is two dwords: a 32-bit physical address and the size IN
+ * DWORDS. Two independent sources: freedreno's __OUT_IB passes
+ * (ib->size / 4), and the reference's submitIndirectBuffer passes `words`
+ * for that field. Sizes in bytes would make the CP read 4x too far and
+ * execute 0xaa filler as opcodes, so this is a field worth being sure about.
+ *
+ * CP_EVENT_WRITE + CACHE_FLUSH_TS is the 3D-pipe liveness probe, and the
+ * reason is mechanical rather than hopeful: the CP issues a cache flush,
+ * waits for UCHE to acknowledge it, and only then writes the value. So a
+ * landing value means the CP completed a handshake with a 3D block. The
+ * reference also measured the failure mode on a4xx -- once CACHE_FLUSH_TS
+ * was issued before the 3D blocks were up, no later memory write ever
+ * landed. Hence: it goes LAST, and a CP_MEM_WRITE follows it, so "flush
+ * retired" and "flush wedged the CP" are different log lines.
+ *
+ * UCHE_CACHE_INVALIDATE0/1 are adjacent registers (a3xx.xml dwords 0x0ea0
+ * and 0x0ea1, i.e. bytes 0x3a80/0x3a84), so one type-0 packet of 2 dwords
+ * writes both. freedreno's fd3_emit_cache_flush does exactly that: on a3xx
+ * a cache flush is a register write, not a PM4 event.
+ */
+#define CP_INDIRECT_BUFFER_OP       0x3fU
+#define CP_WAIT_FOR_IDLE_OP         0x26U
+#define CP_EVENT_WRITE_OP           0x46U
+#define CP_EVENT_CACHE_FLUSH_TS     4U
+
+#define A3XX_UCHE_CACHE_INVALIDATE0 (0x0ea0U * 4)   /* 0x3a80 */
+#define A3XX_UCHE_CACHE_INVALIDATE1 (0x0ea1U * 4)   /* 0x3a84 */
+#define A3XX_UCHE_INV1_OPCODE_INVALIDATE (1U << 28)  /* field [29:28] = 1 */
+#define A3XX_UCHE_INV1_ENTIRE_CACHE      (1U << 31)
+
+/*
+ * One value per question, so a partial result is still readable: if the boot
+ * dies after the flush, whatever landed in the page names how far the CP got.
+ */
+#define A306_C3_SCRATCH             0xc3ffee03U   /* ME ran inside the IB   */
+#define A306_C3_PRE                 0xc3000001U   /* IB parsed, write works */
+#define A306_C3_FLUSH               0xc300000fU   /* the flush's own value  */
+#define A306_C3_POST                0xc3000002U   /* the flush retired      */
+#define A306_C3_ALIVE               0xc3000003U   /* CP alive after flush   */
+#define A306_C3_RINGTAIL            0xc3000004U   /* ring ran past the IB   */
+#define A306_C3_FILL                0xc3c3c3c3U   /* page pre-fill          */
+
+
+/* CP_QUEUE_THRESHOLDS fields: CSQ_IB1_START low 0, IB2_START low 8,
+ * ST_START low 16, each 4 bits wide (adreno_common.xml). a306 uses the
+ * 16/16/32/64-byte ROQ sizes, i.e. 2 / 6 / 14. */
+#define CP_QT_IB1(v)                (((v) & 0xfU) << 0)
+#define CP_QT_IB2(v)                (((v) & 0xfU) << 8)
+#define CP_QT_ST(v)                 (((v) & 0xfU) << 16)
+#define A306_CP_QUEUE_THRESHOLDS \
+	(CP_QT_IB1(2) | CP_QT_IB2(6) | CP_QT_ST(14))
+
+/* RBBM_STATUS bits, from a3xx.xml's a3xx_rbbm_status enum: bit 0 is "always
+ * on" (idle), 1..15 are block-busy, 16..21 are the AHB side of the same. */
+#define RBBM_STATUS_ALWAYS_ON       (1U << 0)
+#define RBBM_STATUS_BLOCK_MASK      0x0000fffeU
+#define RBBM_STATUS_AHB_MASK        0x003f0000U
+#define RBBM_STATUS_AHB_TXFR_ERROR  (1U << 20)
+
+/*
+ * The 13 CP access-protection windows, verbatim from a3xx_hw_init(). Each
+ * value is itself a register address in dword units with permission bits on
+ * top, which is a free cross-check on the offsets above:
+ *     0x610007d8 >> 2 = 0x1f6 = CP_ME_CNTL
+ *     0x61001178 >> 2 = 0x45e = CP_PROTECT_CTRL
+ *     0x64001180 >> 2 = 0x460 = CP_PROTECT(0)
+ * Three independent agreements with the register database.
+ */
+static const uint32_t kOP2CpProtect[A3XX_CP_PROTECT_COUNT] = {
+	0x63000040, 0x62000080, 0x600000cc, 0x60000108, 0x64000140,
+	0x66000400, 0x65000700, 0x610007d8, 0x620007e0, 0x61001178,
+	0x64001180, 0x60003300, 0x6b00c000
+};
+
+
+/*
+ * ---- TrustZone: can we talk to TZ MP at all? -----------------------------
+ *
+ * The GPU's SMMU is TZ-owned (vivo.dtb qcom,iommu@1f00000,
+ * qcom,iommu-secure-id = 18), so its page tables cannot be built from the
+ * non-secure side: TZ must be asked, through SCM, to set up a pool and
+ * restore each context bank's secure config. The reference port needed
+ * exactly this, in this order, once per boot:
+ *
+ *     TZ MP feature version -> SET_CP_POOL_SIZE -> PTBL_SIZE -> PTBL_INIT
+ *     -> restore_sec_cfg(18, ctx 0) and (18, ctx 1)
+ *
+ * This file does ONLY the read-only part for now. That is deliberate:
+ *   - The SMMU's *global* register space is secure, and reading it resets the
+ *     SoC (reference, measured). So the obvious recon step -- "peek at the
+ *     IOMMU to see if aboot left it set up" -- is the one thing not to do.
+ *   - Everything downstream of here changes state that only a power cycle
+ *     reliably clears. Proving the SCM channel answers first means a later
+ *     failure is about the sequence, not about whether SMC works at all.
+ *
+ * The SMC convention is the one OP2CPU.cpp and OP2GPU.cpp already use:
+ * SMCCC 32-bit SIP, x0 = fn, x1 = arginfo, x2.. args; x0 = status.
+ * SCM_INTERRUPTED (1) is retried, bounded.
+ */
+static int32_t
+op2_scm(uint32_t fn_id, uint32_t arginfo, uint32_t a0, uint32_t a1,
+    uint32_t a2, uint32_t *ret0, uint32_t *ret1)
+{
+	register uint32_t r0 __asm__("w0");
+	register uint32_t r1 __asm__("w1");
+	register uint32_t r2 __asm__("w2");
+	register uint32_t r3 __asm__("w3");
+	register uint32_t r4 __asm__("w4");
+	register uint32_t r5 __asm__("w5");
+	register uint32_t r6 __asm__("w6");
+	uint32_t tries = 0;
+
+	do {
+		r0 = fn_id;
+		r1 = arginfo;
+		r2 = a0;
+		r3 = a1;
+		r4 = a2;
+		r5 = 0;
+		r6 = 0;
+		__asm__ volatile(
+			"smc #0\n"
+			: "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
+			: "r"(r4), "r"(r5), "r"(r6)
+			: "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+			  "x15", "x16", "x17", "cc", "memory");
+	} while ((int32_t)r0 == 1 && ++tries < 1000);
+
+	if (ret0) *ret0 = r1;
+	if (ret1) *ret1 = r2;
+	return (int32_t)r0;
+}
+
+/* SCM_SIP_FNID(svc, cmd) = 0x02000000 | svc << 8 | cmd */
+#define OP2_SCM_FN(svc, cmd)   (0x02000000U | ((svc) << 8) | (cmd))
+#define OP2_SCM_SVC_INFO       0x6U
+#define OP2_SCM_SVC_MP         0xCU
+#define OP2_SCM_MAKE_VERSION(a, b, c) \
+	((((a) & 0x3ffU) << 22) | (((b) & 0x3ffU) << 12) | ((c) & 0xfffU))
+
+/* Results kept for the periodic report: an early line would be lost. */
+static struct {
+	bool     ran;
+	int32_t  rcAvail;
+	uint32_t avail;
+	int32_t  rcVer;
+	uint32_t ver;
+	int32_t  rcPtbl;
+	uint32_t ptblSize, ptblStatus;
+	/* state-changing steps (op2_gpu bit 4) */
+	bool     secRan;
+	uint32_t poolPhys, poolSize;
+	int32_t  rcInit;
+	uint32_t initRet;
+	int32_t  rcSec[2];
+	uint32_t secRet[2];
+	/* context-bank read (op2_gpu bit 5) */
+	bool     cbRan;
+	uint32_t cbSctlr[2], cbTtbr0[2], cbFsr[2], cbFar[2];
+} gOP2TZ;
+
+/*
+ * Stage C2 results, same reason as above: the ring keeps only its tail, so a
+ * one-shot line from t=5 s is gone by the time the capture runs. Reported
+ * every 60 s with everything else.
+ */
+static struct {
+	bool     ran;          /* the sequence was attempted               */
+	bool     allocated;    /* ring + status page came back contiguous  */
+	uint32_t ringPhys, ringBytes;
+	uint32_t statusPhys;
+	uint32_t rbBase, rbCntl, rptr, wptr;   /* as read back after setup */
+	uint32_t meCntlBefore, meCntlAfter;
+	uint32_t meStatusBefore, meStatusAfter;
+	bool     submitted;
+	uint32_t statusWord;   /* what the status page actually holds     */
+	bool     magicSeen;    /* statusWord == A306_MAGIC                */
+	uint32_t rptrAfter, wptrAfter;
+	uint32_t rbStatus, hwFault;
+	/*
+	 * CP_MEQ is the queue between the PFP and the ME. If a packet sits in
+	 * it after the submit, the PFP fetched and the ME never drained it --
+	 * which is the one measurement that separates "ME not running" from
+	 * "write went astray", and neither RPTR nor the absence of a fault can
+	 * tell those apart.
+	 */
+	uint32_t meqAddr, meqData;
+	uint32_t ahbError;
+	/*
+	 * The same two words read through an uncached mapping. ml_io_map gives
+	 * device memory, so this bypasses the CPU cache entirely -- the only
+	 * way to tell "the GPU never wrote" from "the GPU wrote and our cached
+	 * read was stale".
+	 */
+	uint32_t statusUncached;
+	uint32_t statusWord2, statusUncached2;
+	/*
+	 * The execution-vs-memory discriminator: a type-0 register write to
+	 * CP_SCRATCH_REG0, read back by the CPU. If this lands and the memory
+	 * writes do not, the ME runs and the write port is the problem.
+	 */
+	uint32_t scratchValue;
+	bool     scratchOk;
+	uint32_t vbifClkon, vbifGateOffWr, vbifArbCtl;
+	uint32_t intStatus;
+} gOP2C2;
+
+/*
+ * Stage C3. Same shape as C2 -- a page of distinguishable values rather than
+ * a single pass/fail -- because the interesting outcomes are the partial ones:
+ * "the IB parsed but the flush wedged" is a completely different next step
+ * from "the IB never parsed".
+ */
+static struct {
+	bool     ran;
+	bool     allocated;
+	uint32_t ibPhys, ibDwords;
+	uint32_t statusPhys;
+	uint32_t ringTail;          /* where in the ring C2 left the CP    */
+	uint32_t scratch;           /* CP_SCRATCH_REG0 after the IB        */
+	uint32_t pre, flush, post, alive, ringTailWord;
+	uint32_t rptr, wptr, rbStatus, hwFault, intStatus, ahbError;
+	/*
+	 * The CPU-side UCHE invalidate. Kept separate from the CP's flush on
+	 * purpose: this one proves the UCHE block answers register writes at
+	 * all, which is a weaker but independent fact.
+	 */
+	uint32_t ucheInv0Before, ucheInv1Before;
+	uint32_t ucheInv0After, ucheInv1After;
+	uint32_t ucheModeCtl;
+} gOP2C3;
+
+/*
+ * Read-only probe. Two queries and no state change:
+ *   1. INFO/GET_FEAT_VERSION: is the MP feature-version call available, and
+ *      which TZ MP version is this? The reference needed >= 1.1.1 before
+ *      SET_CP_POOL_SIZE would be accepted.
+ *   2. MP/PTBL_SIZE: how large a page-table pool TZ wants. Asks; allocates
+ *      nothing.
+ * Logged separately so a failure points at one call, not the pair.
+ */
+static void
+op2_gpu8916_probe_tz(void)
+{
+	uint32_t avail = 0, ver = 0, size = 0, status = 0;
+
+	gOP2TZ.rcAvail = op2_scm(OP2_SCM_FN(OP2_SCM_SVC_INFO, 1), 1,
+	    OP2_SCM_FN(OP2_SCM_SVC_INFO, 3), 0, 0, &avail, NULL);
+	gOP2TZ.avail = avail;
+
+	gOP2TZ.rcVer = op2_scm(OP2_SCM_FN(OP2_SCM_SVC_INFO, 3), 1,
+	    OP2_SCM_SVC_MP, 0, 0, &ver, NULL);
+	gOP2TZ.ver = ver;
+
+	gOP2TZ.rcPtbl = op2_scm(OP2_SCM_FN(OP2_SCM_SVC_MP, 3), 1, 0, 0, 0,
+	    &size, &status);
+	gOP2TZ.ptblSize = size;
+	gOP2TZ.ptblStatus = status;
+	gOP2TZ.ran = true;
+
+	IOLog("OP2 GPU8916: TZ GET_FEAT_VERSION available=%u rc=%d\n",
+	    avail, gOP2TZ.rcAvail);
+	IOLog("OP2 GPU8916: TZ MP version=0x%08x (%u.%u.%u) rc=%d need>=%u.%u.%u\n",
+	    ver, ver >> 22, (ver >> 12) & 0x3ffU, ver & 0xfffU, gOP2TZ.rcVer,
+	    1, 1, 1);
+	IOLog("OP2 GPU8916: TZ PTBL_SIZE=%u status=%u rc=%d\n",
+	    size, status, gOP2TZ.rcPtbl);
+
+	/*
+	 * The version is not a pass/fail: it selects the sequence. The reference
+	 * only issues SET_CP_POOL_SIZE when TZ MP >= 1.1.1, so a 1.1.0 answer
+	 * means that call is not required and PTBL_INIT follows PTBL_SIZE
+	 * directly. Measured here: 1.1.0 and a 92 KiB pool request.
+	 */
+	if (gOP2TZ.rcVer != 0) {
+		IOLog("OP2 GPU8916: TZ MP query failed (rc=%d) - SMMU setup needs a "
+		    "different path\n", gOP2TZ.rcVer);
+	} else if (ver >= OP2_SCM_MAKE_VERSION(1, 1, 1)) {
+		IOLog("OP2 GPU8916: TZ MP %u.%u.%u >= 1.1.1: SET_CP_POOL_SIZE is "
+		    "required before PTBL_INIT\n",
+		    ver >> 22, (ver >> 12) & 0x3ffU, ver & 0xfffU);
+	} else {
+		IOLog("OP2 GPU8916: TZ MP %u.%u.%u < 1.1.1: SET_CP_POOL_SIZE NOT "
+		    "required, so PTBL_INIT(%u bytes) is the next step\n",
+		    ver >> 22, (ver >> 12) & 0x3ffU, ver & 0xfffU, size);
+	}
+}
+
+
+/*
+ * Clean to the point of coherency, as OP2GPU.cpp does it. TZ reads the pool
+ * through its own mapping, so any dirty line left in our cache is a page table
+ * TZ would read stale -- and a stale page table here is not a wrong pixel, it
+ * is the GPU walking arbitrary memory.
+ */
+static inline void
+op2_flush_dcache(vm_offset_t va, vm_size_t size)
+{
+	vm_offset_t addr = va & ~63ULL;
+	vm_offset_t end = (va + size + 63ULL) & ~63ULL;
+
+	__asm__ volatile("dsb sy" ::: "memory");
+	while (addr < end) {
+		__asm__ volatile("dc civac, %0" : : "r"(addr) : "memory");
+		addr += 64;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/*
+ * Hand TZ a page-table pool, then ask it to restore the secure config of the
+ * GPU's two context banks.
+ *
+ * This is the first step in the whole port that changes state in the secure
+ * world, so it is behind its own flag (op2_gpu bit 4) and every call is logged
+ * separately: if it goes wrong, the last line says which call did it.
+ *
+ * The pool is never freed. Once PTBL_INIT succeeds TZ owns that memory, and
+ * releasing it back to the allocator would hand TZ's page tables to the next
+ * caller. The reference leaks it for the same reason.
+ *
+ * Context 0 = gfx3d_user (sid 0), context 1 = gfx3d_priv (sid 1), from
+ * vivo.dtb's qcom,iommu-ctx@1f09000 / @1f0a000.
+ */
+static void
+op2_gpu8916_sec_setup(void)
+{
+	gOP2TZ.secRan = true;
+
+	if (!gOP2TZ.ran) {
+		IOLog("OP2 GPU8916: TZ setup without a prior probe - not attempted\n");
+		return;
+	}
+	if (gOP2TZ.rcVer != 0) {
+		IOLog("OP2 GPU8916: TZ MP query failed earlier (rc=%d); not "
+		    "attempting PTBL_INIT\n", gOP2TZ.rcVer);
+		return;
+	}
+
+	/*
+	 * SET_CP_POOL_SIZE only exists from TZ MP 1.1.1. On this device (1.1.0)
+	 * the pool is sized by PTBL_SIZE alone, which already answered.
+	 */
+	if (gOP2TZ.ver >= OP2_SCM_MAKE_VERSION(1, 1, 1)) {
+		uint32_t r = 0;
+		int32_t rc = op2_scm(OP2_SCM_FN(OP2_SCM_SVC_MP, 5), 2,
+		    300U << 20, 0, 0, &r, NULL);
+		IOLog("OP2 GPU8916: SMC SET_CP_POOL_SIZE(300 MB) rc=%d ret=%u\n",
+		    rc, r);
+		if (rc != 0) {
+			return;
+		}
+	}
+
+	uint32_t size = gOP2TZ.ptblSize;
+	if (gOP2TZ.rcPtbl != 0 || gOP2TZ.ptblStatus != 0 || size == 0 ||
+	    size > (16U << 20)) {
+		IOLog("OP2 GPU8916: PTBL_SIZE unusable (rc=%d status=%u size=%u); "
+		    "not allocating\n", gOP2TZ.rcPtbl, gOP2TZ.ptblStatus, size);
+		return;
+	}
+
+	uint32_t alloc = (size + 0xffffU) & ~0xffffU;
+	IOPhysicalAddress phys = 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	void *pool = IOMallocContiguous(alloc, 0x10000, &phys);
+#pragma clang diagnostic pop
+	if (pool == NULL) {
+		IOLog("OP2 GPU8916: cannot allocate %u bytes for TZ page tables\n",
+		    alloc);
+		return;
+	}
+	bzero(pool, alloc);
+	op2_flush_dcache((vm_offset_t)pool, alloc);
+	gOP2TZ.poolPhys = (uint32_t)phys;
+	gOP2TZ.poolSize = size;
+
+	/*
+	 * arginfo 0x23 = SCM_ARGS(3, SCM_RW, SCM_VAL, SCM_VAL) = 3 | (2 << 4):
+	 * three arguments, the first is a read-write buffer.
+	 */
+	uint32_t pret = 0xdead;
+	gOP2TZ.rcInit = op2_scm(OP2_SCM_FN(OP2_SCM_SVC_MP, 4), 0x23,
+	    (uint32_t)phys, size, 0, &pret, NULL);
+	gOP2TZ.initRet = pret;
+	IOLog("OP2 GPU8916: SMC PTBL_INIT(phys 0x%08x, %u) rc=%d ret=%u\n",
+	    gOP2TZ.poolPhys, size, gOP2TZ.rcInit, pret);
+	if (gOP2TZ.rcInit != 0 || pret != 0) {
+		IOLog("OP2 GPU8916: PTBL_INIT failed - TZ may already own part of "
+		    "the pool, so it is deliberately leaked\n");
+		return;
+	}
+
+	for (uint32_t ctx = 0; ctx < 2; ctx++) {
+		uint32_t ret = 0xdead;
+		int32_t rc = op2_scm(OP2_SCM_FN(OP2_SCM_SVC_MP, 2), 2,
+		    OP2_SMMU_SEC_ID, ctx, 0, &ret, NULL);
+		gOP2TZ.rcSec[ctx] = rc;
+		gOP2TZ.secRet[ctx] = ret;
+		IOLog("OP2 GPU8916: SMC restore_sec_cfg(%u, ctx %u) rc=%d ret=%u\n",
+		    OP2_SMMU_SEC_ID, ctx, rc, ret);
+	}
+
+	if (gOP2TZ.rcSec[0] == 0 && gOP2TZ.rcSec[1] == 0 &&
+	    gOP2TZ.secRet[0] == 0 && gOP2TZ.secRet[1] == 0) {
+		IOLog("OP2 GPU8916: SMMU secure config restored for both GPU "
+		    "contexts; context banks should now be non-secure\n");
+	} else {
+		IOLog("OP2 GPU8916: SMMU restore incomplete - do NOT read the "
+		    "context banks or the global space\n");
+	}
+}
+
+
+/* Defined below, next to the other MMIO helpers. */
+static uint32_t op2_rd(volatile uint32_t *base, uint32_t byteOff);
+
+/*
+ * Read back what restore_sec_cfg actually did.
+ *
+ * The claim being tested is specific: after the restore, each GPU context bank
+ * should read SCTLR = 0, i.e. M = 0, i.e. bypass -- the GPU emits physical
+ * addresses and needs no page tables from us. If that holds, C2's ringbuffer
+ * can sit at a plain physical address and the whole translation layer
+ * disappears from the plan.
+ *
+ * If it does not hold, the alternative is that the bank is translating against
+ * a table TZ built, and then we must learn that table's shape before the GPU
+ * can fetch anything -- a much larger job. So this one read decides which C2 we
+ * are doing.
+ */
+static void
+op2_gpu8916_read_cb(void)
+{
+	gOP2TZ.cbRan = true;
+
+	if (!gOP2TZ.secRan ||
+	    gOP2TZ.rcSec[0] != 0 || gOP2TZ.rcSec[1] != 0 ||
+	    gOP2TZ.secRet[0] != 0 || gOP2TZ.secRet[1] != 0) {
+		IOLog("OP2 GPU8916: restore_sec_cfg did not succeed; NOT reading "
+		    "the context banks\n");
+		return;
+	}
+
+	volatile uint32_t *cb[2];
+	cb[0] = (volatile uint32_t *)ml_io_map(OP2_SMMU_CB0_PHYS, OP2_SMMU_CB_SIZE);
+	cb[1] = (volatile uint32_t *)ml_io_map(OP2_SMMU_CB1_PHYS, OP2_SMMU_CB_SIZE);
+	if (cb[0] == NULL || cb[1] == NULL) {
+		IOLog("OP2 GPU8916: context-bank map failed (cb0=%p cb1=%p)\n",
+		    cb[0], cb[1]);
+		return;
+	}
+
+	static const char *names[2] = { "gfx3d_user", "gfx3d_priv" };
+	for (uint32_t i = 0; i < 2; i++) {
+		gOP2TZ.cbSctlr[i] = op2_rd(cb[i], OP2_CB_SCTLR);
+		gOP2TZ.cbTtbr0[i] = op2_rd(cb[i], OP2_CB_TTBR0);
+		gOP2TZ.cbFsr[i] = op2_rd(cb[i], OP2_CB_FSR);
+		gOP2TZ.cbFar[i] = op2_rd(cb[i], OP2_CB_FAR);
+		IOLog("OP2 GPU8916: CB%u %s SCTLR=0x%08x M=%u TTBR0=0x%08x "
+		    "FSR=0x%08x FAR=0x%08x\n",
+		    i, names[i], gOP2TZ.cbSctlr[i],
+		    (gOP2TZ.cbSctlr[i] & OP2_CB_SCTLR_M) ? 1 : 0,
+		    gOP2TZ.cbTtbr0[i], gOP2TZ.cbFsr[i], gOP2TZ.cbFar[i]);
+	}
+
+	if (!(gOP2TZ.cbSctlr[0] & OP2_CB_SCTLR_M) &&
+	    !(gOP2TZ.cbSctlr[1] & OP2_CB_SCTLR_M)) {
+		IOLog("OP2 GPU8916: both GPU contexts are in BYPASS - the GPU uses "
+		    "physical addresses, no page tables needed from us\n");
+	} else {
+		IOLog("OP2 GPU8916: at least one context is translating - the page "
+		    "tables are TZ's and C2 must learn their shape\n");
+	}
+}
+
+OSDefineMetaClassAndStructors(OP2GPU8916, IOService);
+
+static uint32_t
+op2_rd(volatile uint32_t *base, uint32_t byteOff)
+{
+	return base[byteOff / 4];
+}
+
+static void
+op2_wr(volatile uint32_t *base, uint32_t byteOff, uint32_t v)
+{
+	base[byteOff / 4] = v;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/*
+ * Same store without the barrier, for the microcode loop: 2594 full system
+ * barriers buy nothing when the next operation is another store to the same
+ * device, and one dsb after the loop is the ordering that actually matters.
+ */
+static void
+op2_wr_relaxed(volatile uint32_t *base, uint32_t byteOff, uint32_t v)
+{
+	base[byteOff / 4] = v;
+}
+
+static void
+op2_barrier(void)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/*
+ * Power the domain. Returns true only when PWR_ON is observed set, because
+ * everything after this point is a read of that domain.
+ */
+bool
+OP2GPU8916::powerOnGDSC(void)
+{
+	uint32_t v = op2_rd(fGCC, GCC_OXILI_GDSCR);
+	gOP2GPUResult.gdscr = v;
+	IOLog("OP2 GPU8916: GDSCR=0x%08x (pwr_on=%u sw_collapse=%u)\n",
+	    v, (v & GDSC_PWR_ON) ? 1 : 0, (v & GDSC_SW_COLLAPSE) ? 1 : 0);
+
+	if ((v & GDSC_PWR_ON) && !(v & GDSC_SW_COLLAPSE)) {
+		IOLog("OP2 GPU8916: oxili domain already powered (left on by aboot)\n");
+		gOP2GPUResult.powered = true;
+		return true;
+	}
+
+	op2_wr(fGCC, GCC_OXILI_GDSCR, v & ~GDSC_SW_COLLAPSE);
+
+	for (uint32_t i = 0; i < 1000; i++) {          /* 1000 x 10 us = 10 ms */
+		v = op2_rd(fGCC, GCC_OXILI_GDSCR);
+		if (v & GDSC_PWR_ON) {
+			IOLog("OP2 GPU8916: oxili domain powered after %u us (GDSCR=0x%08x)\n",
+			    i * 10, v);
+			gOP2GPUResult.gdscr = v;
+			gOP2GPUResult.powered = true;
+			return true;
+		}
+		IODelay(10);
+	}
+
+	gOP2GPUResult.gdscr = v;
+	IOLog("OP2 GPU8916: oxili GDSC never asserted PWR_ON (GDSCR=0x%08x) - "
+	    "rail not up, GPU left untouched\n", v);
+	return false;
+}
+
+/*
+ * Turn on one GCC branch clock: set ENABLE, then wait for the halt bit to
+ * drop. The halt bit is the hardware's own answer to "is it actually
+ * running", so this is a measurement and not a hope.
+ */
+bool
+OP2GPU8916::enableBranch(volatile uint32_t *base, uint32_t byteOff,
+    const char *name)
+{
+	uint32_t v = op2_rd(base, byteOff);
+	if ((v & CBCR_CLK_ENABLE) && !(v & CBCR_HALT)) {
+		IOLog("OP2 GPU8916: %s already running (CBCR=0x%08x)\n", name, v);
+		return true;
+	}
+
+	op2_wr(base, byteOff, v | CBCR_CLK_ENABLE);
+
+	for (uint32_t i = 0; i < 1000; i++) {
+		v = op2_rd(base, byteOff);
+		if (!(v & CBCR_HALT)) {
+			IOLog("OP2 GPU8916: %s running after %u us (CBCR=0x%08x)\n",
+			    name, i * 10, v);
+			return true;
+		}
+		IODelay(10);
+	}
+
+	IOLog("OP2 GPU8916: %s never came out of halt (CBCR=0x%08x)\n", name, v);
+	return false;
+}
+
+/*
+ * Enable one branch whose enable bit lives in a register shared with other
+ * branches, and whose halt status lives somewhere else entirely. Writing the
+ * whole register would clobber the other branches' bits, so it is a
+ * read-modify-write of the single bit, and the proof of success is the halt
+ * bit clearing -- not the write returning.
+ */
+bool
+OP2GPU8916::enableVoted(uint32_t enableOff, uint32_t mask, uint32_t haltOff,
+    const char *name)
+{
+	uint32_t v = op2_rd(fGccTop, enableOff);
+	if (!(v & mask)) {
+		op2_wr(fGccTop, enableOff, v | mask);
+	}
+
+	for (uint32_t i = 0; i < 1000; i++) {
+		uint32_t h = op2_rd(fGccTop, haltOff);
+		if (!(h & CBCR_HALT)) {
+			IOLog("OP2 GPU8916: %s running after %u us (halt=0x%08x, "
+			    "en=0x%08x)\n", name, i * 10, h,
+			    op2_rd(fGccTop, enableOff));
+			return true;
+		}
+		IODelay(10);
+	}
+
+	IOLog("OP2 GPU8916: %s never came out of halt (halt=0x%08x en=0x%08x)\n",
+	    name, op2_rd(fGccTop, haltOff), op2_rd(fGccTop, enableOff));
+	return false;
+}
+
+/*
+ * Read the rate without touching it. gfx3d_clk_src's parent map is
+ * {XO 0, GPLL1 1, GPLL2_AUX 2, GPLL0_AUX 3} (gcc-msm8916.c), and its
+ * frequency table is 400 MHz = GPLL0_AUX/2, 310 MHz = GPLL2/3,
+ * 200 MHz = GPLL0_AUX/4, 19.2 MHz = XO. So the two fields decode directly.
+ */
+void
+OP2GPU8916::reportClock(void)
+{
+	uint32_t cmd = op2_rd(fGCC, GCC_GFX3D_CMD_RCGR);
+	uint32_t cfg = op2_rd(fGCC, GCC_GFX3D_CFG_RCGR);
+	uint32_t src = (cfg & (CFG_SRC_SEL_MASK << CFG_SRC_SEL_SHIFT))
+	    >> CFG_SRC_SEL_SHIFT;
+	uint32_t divField = (cfg & (CFG_SRC_DIV_MASK << CFG_SRC_DIV_SHIFT))
+	    >> CFG_SRC_DIV_SHIFT;
+	uint32_t div = divField + 1;
+	static const char *names[8] = { "xo", "gpll1", "gpll2_aux", "gpll0_aux",
+	                                "?", "?", "?", "?" };
+	/* Nominal rates of the parents named above, in kHz, so the decode below
+	 * is a plain divide. GPLL1 / GPLL2_AUX are left 0 (unknown here) rather
+	 * than guessed: printing "?" is the honest answer. */
+	static const uint32_t parentKhz[4] = { 19200, 0, 0, 800000 };
+
+	uint32_t khz = 0;
+	if (src < 4 && parentKhz[src] != 0) {
+		khz = parentKhz[src] / div;
+	}
+
+	gOP2GPUResult.clockSrc = src;
+	gOP2GPUResult.clockDiv = div;
+	IOLog("OP2 GPU8916: gfx3d_clk_src cmd=0x%08x cfg=0x%08x src=%u(%s) "
+	    "div=/%u%s%u kHz\n",
+	    cmd, cfg, src, names[src], div, khz ? "~" : "?=", khz);
+}
+
+/* The measurement: is there an Adreno 306 on the other end of that mapping? */
+void
+OP2GPU8916::reportIdentity(void)
+{
+	uint32_t hwv = op2_rd(fGPU, A3XX_RBBM_HW_VERSION);
+	uint32_t hwr = op2_rd(fGPU, A3XX_RBBM_HW_RELEASE);
+	uint32_t hwc = op2_rd(fGPU, A3XX_RBBM_HW_CONFIGURATION);
+	uint32_t st  = op2_rd(fGPU, A3XX_RBBM_STATUS);
+	uint32_t ahb = op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS);
+
+	gOP2GPUResult.hwVersion = hwv;
+	gOP2GPUResult.hwRelease = hwr;
+	gOP2GPUResult.hwConfig  = hwc;
+	gOP2GPUResult.status    = st;
+	gOP2GPUResult.ahbError  = ahb;
+
+	IOLog("OP2 GPU8916: HW_VERSION=0x%08x HW_RELEASE=0x%08x HW_CONFIG=0x%08x\n",
+	    hwv, hwr, hwc);
+	IOLog("OP2 GPU8916: RBBM_STATUS=0x%08x idle=%u blockbusy=0x%04x ahb=0x%02x ahb_error=0x%08x\n",
+	    st, (st & RBBM_STATUS_ALWAYS_ON) ? 1 : 0,
+	    (st & RBBM_STATUS_BLOCK_MASK) >> 1, (st & RBBM_STATUS_AHB_MASK) >> 16, ahb);
+
+	/*
+	 * The device tree says qcom,chipid = 0x03000600 (a306). HW_VERSION is a
+	 * *core* version, not that chipid, so the two are reported side by side
+	 * rather than compared: a plausible HW_VERSION (non-zero, not all ones)
+	 * is the claim, and the DTB's chipid is what userland is told.
+	 */
+	if (hwv == 0 || hwv == 0xffffffffU) {
+		IOLog("OP2 GPU8916: no plausible HW_VERSION - the block answered but "
+		    "is not identifiable; treating stage A as failed\n");
+	}
+}
+
+/*
+ * Soft reset, as a3xx_recover() does it: raise, read back (the read is the
+ * barrier that makes the write land before the deassert), lower.
+ *
+ * This is not ceremony. aboot ran this GPU to draw the boot splash, so the ME
+ * may still be running aboot's microcode against aboot's ringbuffer. Writing
+ * CP_ME_RAM_* while the ME executes out of that RAM is undefined, and
+ * CP_PROTECT would fault packets the ME is already mid-way through. Resetting
+ * first is what makes "the ME is halted" true rather than assumed -- and the
+ * CP_ME_CNTL read-back afterwards is the proof.
+ */
+bool
+OP2GPU8916::softReset(void)
+{
+	op2_wr(fGPU, A3XX_RBBM_SW_RESET_CMD, 1);
+	(void)op2_rd(fGPU, A3XX_RBBM_SW_RESET_CMD);
+	op2_wr(fGPU, A3XX_RBBM_SW_RESET_CMD, 0);
+
+	for (uint32_t i = 0; i < 1000; i++) {          /* 1000 x 10 us = 10 ms */
+		uint32_t st = op2_rd(fGPU, A3XX_RBBM_STATUS);
+		if (st & RBBM_STATUS_ALWAYS_ON) {
+			gOP2GPUResult.resetIdleUs = i * 10;
+			IOLog("OP2 GPU8916: soft reset settled after %u us "
+			    "(RBBM_STATUS=0x%08x)\n", i * 10, st);
+			return true;
+		}
+		IODelay(10);
+	}
+
+	IOLog("OP2 GPU8916: RBBM_STATUS never reported idle after soft reset "
+	    "(0x%08x) - not programming the block\n",
+	    op2_rd(fGPU, A3XX_RBBM_STATUS));
+	return false;
+}
+
+/*
+ * The register programming half of a3xx_hw_init(), in its order, with the
+ * a306 branches taken. Every value below is quoted from that function.
+ */
+void
+OP2GPU8916::programBlock(void)
+{
+	/*
+	 * The GPU's AXI/memory-interface clocks are NOT optional.
+	 *
+	 * These were originally inside the VBIF-tuning flag, on the reasoning
+	 * that VBIF "buys nothing yet". That was wrong: vivo.dtb lists six
+	 * clocks for kgsl-3d0 and mem_iface_clk is one of them, so this is the
+	 * GPU's memory interface, not a tuning knob. With it gated, every VBIF
+	 * register reads back 0x00000000 (measured b289: CLKON, ARB_CTL and
+	 * GATE_OFF_WRREQ all zero), and the command processor has no clocked
+	 * path to memory.
+	 *
+	 * gcc_bimc_gfx_clk lives in a different GCC page (0x1831024) from the
+	 * oxili block, and VBIF is clocked from it.
+	 */
+	enableBranch(fBimc, GCC_BIMC_GFX_CBCR, "bimc_gfx");
+	enableBranch(fBimc, GCC_BIMC_GPU_CBCR, "bimc_gpu");
+
+	/*
+	 * VBIF *tuning* is still opt-in (op2_gpu bit 2): limits and QoS
+	 * arbitration shape traffic, and it is the one block that hung the bus
+	 * before its clock was known.
+	 */
+	if (fFlags & OP2_GPU_FLAG_VBIF) {
+		/*
+		 * Force the VBIF clock on before anything else. It reads back
+		 * 0x00000000 when we leave it alone (measured b290), i.e. the
+		 * clock is dynamically gated, and a dynamically gated VBIF is
+		 * exactly how a posted write gets dropped while reads -- which
+		 * pull the clock on -- still work. Bit 0 is FORCE_ON, the same
+		 * value KGSL writes during init.
+		 */
+		uint32_t clkon = op2_rd(fGPU, A3XX_VBIF_CLKON);
+		if (!(clkon & 1U)) {
+			op2_wr(fGPU, A3XX_VBIF_CLKON, clkon | 1U);
+			IOLog("OP2 GPU8916: B: vbif clkon 0x%08x -> 0x%08x\n",
+			    clkon, op2_rd(fGPU, A3XX_VBIF_CLKON));
+		}
+		op2_wr(fGPU, A3XX_VBIF_ROUND_ROBIN_QOS, 0x00000003);
+		IOLog("OP2 GPU8916: B: vbif 1/3\n");
+		op2_wr(fGPU, A3XX_VBIF_OUT_RD_LIM_CONF0, 0x0000000a);
+		IOLog("OP2 GPU8916: B: vbif 2/3\n");
+		op2_wr(fGPU, A3XX_VBIF_OUT_WR_LIM_CONF0, 0x0000000a);
+		IOLog("OP2 GPU8916: B: vbif done\n");
+	}
+
+	/*
+	 * RBBM tuning + CP_PROTECT are also OPT-IN (op2_gpu_tune=1).
+	 *
+	 * None of it is required to *load* microcode -- it is all execution-time
+	 * tuning (perf counters, AHB error reporting, hang detection, access
+	 * protection). And one of these writes is actively dangerous before the
+	 * CP is proven alive: RBBM_CLOCK_CTL = 0xaaaaaaaa turns clock gating on,
+	 * which can gate the CP's own clock and hang the very writes that
+	 * follow. So the default path does the one thing with a decisive test --
+	 * put the microcode in and read it back -- and nothing that can stall
+	 * the bus first.
+	 */
+	if (!(fFlags & OP2_GPU_FLAG_TUNE)) {
+		IOLog("OP2 GPU8916: B: tuning skipped (op2_gpu bit1 clear)\n");
+		return;
+	}
+
+	IOLog("OP2 GPU8916: B: rbbm start\n");
+	/* Make every block contribute to the GPU-BUSY perf counter. */
+	op2_wr(fGPU, A3XX_RBBM_GPU_BUSY_MASKED, 0xffffffff);
+	/* Hysteresis for SP and CP idle detection. */
+	op2_wr(fGPU, A3XX_RBBM_SP_HYST_CNT, 0x10);
+	op2_wr(fGPU, A3XX_RBBM_WAIT_IDLE_CTL, 0x10);
+	/* RBBM error reporting: this is what fills RBBM_AHB_ERROR_STATUS. */
+	op2_wr(fGPU, A3XX_RBBM_AHB_CTL0, 0x00000001);
+	op2_wr(fGPU, A3XX_RBBM_AHB_CTL1, 0xa6ffffff);
+	/* Power counters. */
+	op2_wr(fGPU, A3XX_RBBM_RBBM_CTL, 0x00030000);
+	/* Hang detection, so a hang leaves readable state in RBBM. */
+	op2_wr(fGPU, A3XX_RBBM_HANG_INT_CTL, 0x00010fff);
+	/* 64-byte cacheline (hardware default is 32-byte, 0x000000e0). */
+	op2_wr(fGPU, A3XX_UCHE_CACHE_MODE_CTL, 0x00000001);
+	/* Clock gating: a306 (with a305b/a306a) uses 0xaaaaaaaa. */
+	op2_wr(fGPU, A3XX_RBBM_CLOCK_CTL, 0xaaaaaaaa);
+	/* Performance counters on. */
+	op2_wr(fGPU, A3XX_RBBM_PERFCTR_CTL, 0x00000001);
+	/*
+	 * Interrupts stay masked: see note 6 in the file header. Writing 0 is
+	 * itself a deliberate act -- it clears whatever aboot left armed.
+	 */
+	op2_wr(fGPU, A3XX_RBBM_INT_0_MASK, 0x00000000);
+	IOLog("OP2 GPU8916: B: rbbm done\n");
+
+	/* CP access protection: enable, then the 13 windows. */
+	op2_wr(fGPU, A3XX_CP_PROTECT_CTRL, 0x00000007);
+	for (uint32_t i = 0; i < A3XX_CP_PROTECT_COUNT; i++) {
+		op2_wr(fGPU, A3XX_CP_PROTECT(i), kOP2CpProtect[i]);
+	}
+	IOLog("OP2 GPU8916: B: cp protect done\n");
+}
+
+/*
+ * Load both microcodes and read them back.
+ *
+ * The off-by-one that matters: mainline writes CP_ME_RAM_WADDR = 0 and then
+ * pushes words 1..n-1, so RAM address k holds file word k+1. Reading back
+ * without that shift reports every single word as mismatched, which looks
+ * exactly like a dead CP.
+ *
+ * CP_ME_RAM_RADDR then CP_ME_RAM_DATA reads auto-increment the read address
+ * (the downstream KGSL ME-RAM dump relies on it), so one RADDR write is
+ * followed by a straight sequence of DATA reads.
+ */
+void
+OP2GPU8916::loadUcode(void)
+{
+	op2_wr(fGPU, AXXX_CP_DEBUG,
+	    CP_DEBUG_DYNAMIC_CLK_DIS | CP_DEBUG_MIU_128BIT_WRITE);
+
+	/* PM4 micro-engine. */
+	op2_wr(fGPU, AXXX_CP_ME_RAM_WADDR, 0);
+	for (uint32_t i = 1; i < OP2_A300_PM4_WORDS; i++) {
+		op2_wr_relaxed(fGPU, AXXX_CP_ME_RAM_DATA, gOP2A300Pm4[i]);
+	}
+	op2_barrier();
+
+	/* PFP pre-fetch parser. */
+	op2_wr(fGPU, A3XX_CP_PFP_UCODE_ADDR, 0);
+	for (uint32_t i = 1; i < OP2_A300_PFP_WORDS; i++) {
+		op2_wr_relaxed(fGPU, A3XX_CP_PFP_UCODE_DATA, gOP2A300Pfp[i]);
+	}
+	op2_barrier();
+
+	/* a306/a305/a320 ROQ thresholds, then leave ME halted (note 6). */
+	op2_wr(fGPU, AXXX_CP_QUEUE_THRESHOLDS, A306_CP_QUEUE_THRESHOLDS);
+
+	/*
+	 * Verify. RAM[k] should equal file word k+1 for k in 0..n-2; the last
+	 * RAM word was never written and is not compared.
+	 */
+	op2_wr(fGPU, AXXX_CP_ME_RAM_RADDR, 0);
+	uint32_t bad = 0, firstBad = 0, firstGot = 0;
+
+	for (uint32_t k = 0; k + 1 < OP2_A300_PM4_WORDS; k++) {
+		uint32_t got = op2_rd(fGPU, AXXX_CP_ME_RAM_DATA);
+		if (got != gOP2A300Pm4[k + 1]) {
+			if (bad == 0) {
+				firstBad = k;
+				firstGot = got;
+			}
+			bad++;
+		}
+	}
+	/*
+	 * PM4 RAM and PFP RAM are separate address spaces (different address
+	 * registers select which one), so loading PFP above did not disturb
+	 * what this read back.
+	 */
+	gOP2GPUResult.ucodeBad      = bad;
+	gOP2GPUResult.ucodeWant     = OP2_A300_PM4_WORDS - 1;
+	gOP2GPUResult.ucodeFirstBad = firstBad;
+
+	IOLog("OP2 GPU8916: PM4 ucode %u words loaded (ver 0x%08x), PFP %u words "
+	    "(ver 0x%08x)\n",
+	    OP2_A300_PM4_WORDS - 1, gOP2A300Pm4[1],
+	    OP2_A300_PFP_WORDS - 1, gOP2A300Pfp[5]);
+	if (bad == 0) {
+		IOLog("OP2 GPU8916: CP RAM read-back matches all %u words\n",
+		    gOP2GPUResult.ucodeWant);
+	} else {
+		IOLog("OP2 GPU8916: CP RAM read-back differs in %u/%u words, first "
+		    "at %u (want 0x%08x got 0x%08x)\n",
+		    bad, gOP2GPUResult.ucodeWant, firstBad,
+		    gOP2A300Pm4[firstBad + 1], firstGot);
+	}
+}
+
+/*
+ * Read back what we just wrote. A write that reads back as written proves the
+ * CP register block is coherent, which is a stronger claim than "no fault
+ * was reported" and costs nothing.
+ */
+void
+OP2GPU8916::verifyBlock(void)
+{
+	uint32_t ok = 0;
+	for (uint32_t i = 0; i < A3XX_CP_PROTECT_COUNT; i++) {
+		if (op2_rd(fGPU, A3XX_CP_PROTECT(i)) == kOP2CpProtect[i]) {
+			ok++;
+		}
+	}
+
+	gOP2GPUResult.protOk   = ok;
+	gOP2GPUResult.protWant = A3XX_CP_PROTECT_COUNT;
+	gOP2GPUResult.qthresh  = op2_rd(fGPU, AXXX_CP_QUEUE_THRESHOLDS);
+	gOP2GPUResult.cpDebug  = op2_rd(fGPU, AXXX_CP_DEBUG);
+	gOP2GPUResult.hwFault  = op2_rd(fGPU, A3XX_CP_HW_FAULT);
+	gOP2GPUResult.protStatus = op2_rd(fGPU, A3XX_CP_PROTECT_STATUS);
+	gOP2GPUResult.meCntlAfter = op2_rd(fGPU, AXXX_CP_ME_CNTL);
+	gOP2GPUResult.meStatusAfter = op2_rd(fGPU, AXXX_CP_ME_STATUS);
+	gOP2GPUResult.status = op2_rd(fGPU, A3XX_RBBM_STATUS);
+	gOP2GPUResult.ahbError = op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS);
+
+	IOLog("OP2 GPU8916: CP_PROTECT %u/%u read back, QTHRESH=0x%08x "
+	    "(want 0x%08x) CP_DEBUG=0x%08x\n",
+	    ok, A3XX_CP_PROTECT_COUNT, gOP2GPUResult.qthresh,
+	    A306_CP_QUEUE_THRESHOLDS, gOP2GPUResult.cpDebug);
+	IOLog("OP2 GPU8916: CP_ME_CNTL=0x%08x halted=%u ME_STATUS=0x%08x "
+	    "HW_FAULT=0x%08x PROTECT_STATUS=0x%08x\n",
+	    gOP2GPUResult.meCntlAfter,
+	    (gOP2GPUResult.meCntlAfter & CP_ME_CNTL_HALT) ? 1 : 0,
+	    gOP2GPUResult.meStatusAfter, gOP2GPUResult.hwFault,
+	    gOP2GPUResult.protStatus);
+	IOLog("OP2 GPU8916: post-program RBBM_STATUS=0x%08x idle=%u ahb_error=0x%08x\n",
+	    gOP2GPUResult.status,
+	    (gOP2GPUResult.status & RBBM_STATUS_ALWAYS_ON) ? 1 : 0,
+	    gOP2GPUResult.ahbError);
+}
+
+bool
+OP2GPU8916::hwInit(void)
+{
+	gOP2GPUResult.meCntlBefore = op2_rd(fGPU, AXXX_CP_ME_CNTL);
+	gOP2GPUResult.meStatusBefore = op2_rd(fGPU, AXXX_CP_ME_STATUS);
+	gOP2GPUResult.meWasHalted =
+	    (gOP2GPUResult.meCntlBefore & CP_ME_CNTL_HALT) ? true : false;
+	IOLog("OP2 GPU8916: before: CP_ME_CNTL=0x%08x halted=%u ME_STATUS=0x%08x\n",
+	    gOP2GPUResult.meCntlBefore, gOP2GPUResult.meWasHalted ? 1 : 0,
+	    gOP2GPUResult.meStatusBefore);
+
+	/*
+	 * The soft reset is now OPT-IN (op2_gpu_reset=1), because silicon said
+	 * so: with it on, the boot died at this exact point -- the ring's newest
+	 * byte ended mid-IOLog right after the two reads above, with no "soft
+	 * reset settled" line, and every boot produced only ~7 KB of log.
+	 *
+	 * It was never needed for the safety property. The reset existed to
+	 * guarantee "the ME is halted before we write CP RAM", and the read
+	 * above shows the ME is already halted (0x50000000, bit 28) with aboot
+	 * having left it that way. Mainline does not reset at first init either;
+	 * only a3xx_recover() does. So the honest sequence is: read, verify,
+	 * program -- and keep the reset available for a later experiment rather
+	 * than paying for it on every boot.
+	 */
+	uint32_t doReset = 0;
+	if (PE_parse_boot_argn("op2_gpu_reset", &doReset, sizeof(doReset)) &&
+	    doReset != 0) {
+		IOLog("OP2 GPU8916: op2_gpu_reset=%u, doing the soft reset\n",
+		    doReset);
+		if (!softReset()) {
+			gOP2GPUResult.failCode = 1;
+			return false;
+		}
+	}
+
+	/*
+	 * Whatever route we took, the precondition for writing CP RAM is the
+	 * same, so check it instead of asserting it: writing microcode under a
+	 * running ME is exactly the undefined behaviour this guard exists for,
+	 * and the cost of finding out is a wedged CP block.
+	 */
+	uint32_t meCntl = op2_rd(fGPU, AXXX_CP_ME_CNTL);
+	if (!(meCntl & CP_ME_CNTL_HALT)) {
+		IOLog("OP2 GPU8916: ME is NOT halted (CP_ME_CNTL=0x%08x) - "
+		    "refusing to write microcode\n", meCntl);
+		gOP2GPUResult.meCntlAfter = meCntl;
+		gOP2GPUResult.failCode = 2;
+		return false;
+	}
+	IOLog("OP2 GPU8916: proceeding: CP_ME_CNTL=0x%08x halted=1\n", meCntl);
+
+	programBlock();
+	loadUcode();
+	verifyBlock();
+
+	gOP2GPUResult.hwInited = true;
+	return true;
+}
+
+/*
+ * Stage C2: ringbuffer, and one packet that proves the CP executed it.
+ *
+ * The whole translation layer that a normal driver would need here is gone,
+ * because b284 measured both GPU SMMU context banks in bypass
+ * (SCTLR = 0x30000000, M = 0, TTBR0 = 0). So the ring lives at a plain
+ * PHYSICAL address and CP_RB_BASE gets that address directly -- no page table,
+ * no iova allocator, no SMMU programming.
+ *
+ * The packet is CP_MEM_WRITE rather than CP_EVENT_WRITE(CACHE_FLUSH_TS) on the
+ * reference's evidence: CACHE_FLUSH_TS never retires with the 3D pipe
+ * uninitialised, so it would look like a hang with a perfectly healthy CP.
+ *
+ * Order matters in one place: the packet goes into the ring BEFORE the ME is
+ * unhalted, so the ME can never fetch 0xaa filler as an opcode.
+ */
+bool
+OP2GPU8916::ringStart(void)
+{
+	gOP2C2.ran = true;
+
+	/*
+	 * Precondition, checked rather than assumed: with a context bank
+	 * translating, the addresses below would be read as iovas and the CP
+	 * would fault on its very first fetch -- which looks exactly like a
+	 * bad packet. Refusing here keeps the two failures distinguishable.
+	 */
+	if (!gOP2TZ.cbRan ||
+	    (gOP2TZ.cbSctlr[0] & OP2_CB_SCTLR_M) ||
+	    (gOP2TZ.cbSctlr[1] & OP2_CB_SCTLR_M)) {
+		IOLog("OP2 GPU8916 C2: contexts are not in bypass (cbRan=%u "
+		    "sctlr0=0x%08x sctlr1=0x%08x) - NOT starting the ring\n",
+		    gOP2TZ.cbRan ? 1 : 0, gOP2TZ.cbSctlr[0], gOP2TZ.cbSctlr[1]);
+		return false;
+	}
+
+	/*
+	 * Both buffers must be physically contiguous: the CP has no way to
+	 * follow a scatter list.
+	 */
+	fRingVirt = IOMallocContiguous(A306_RB_BYTES, PAGE_SIZE, &fRingPhys);
+	fStatusVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE, &fStatusPhys);
+	if (fRingVirt == NULL || fStatusVirt == NULL) {
+		IOLog("OP2 GPU8916 C2: contiguous alloc failed (ring=%p "
+		    "status=%p)\n", fRingVirt, fStatusVirt);
+		return false;
+	}
+	gOP2C2.allocated = true;
+	gOP2C2.ringPhys = (uint32_t)fRingPhys;
+	gOP2C2.ringBytes = A306_RB_BYTES;
+	gOP2C2.statusPhys = (uint32_t)fStatusPhys;
+
+	/*
+	 * 0xaa filler is KGSL's convention, so a stray fetch is recognisable.
+	 * The status page is zeroed so the magic cannot be confused with a
+	 * stale read of uninitialised memory.
+	 */
+	memset(fRingVirt, 0xaa, A306_RB_BYTES);
+	/*
+	 * NOT zero: pre-fill with a pattern. A zero-filled status page cannot
+	 * distinguish "the GPU wrote nothing" from "the GPU wrote 0", and a
+	 * wrong CP_MEM_WRITE address format writes exactly 0 (it takes our
+	 * value field as ADDR_HI and finds no data words). That blind spot is
+	 * why the pattern is here.
+	 */
+	uint32_t *st32 = (uint32_t *)fStatusVirt;
+	for (uint32_t i = 0; i < PAGE_SIZE / 4; i++) {
+		st32[i] = A306_FILL;
+	}
+	op2_flush_dcache((vm_offset_t)fRingVirt, A306_RB_BYTES);
+	op2_flush_dcache((vm_offset_t)fStatusVirt, PAGE_SIZE);
+
+	/*
+	 * CP_MEM_WRITE carries a 32-BIT address on a3xx: header, address,
+	 * value. This was measured, not assumed -- b292 sent both forms into a
+	 * page pre-filled with a pattern, and the 64-bit form (addr_lo,
+	 * addr_hi, value) wrote ZERO while this one wrote the right value.
+	 * That is a regression this comment exists to prevent: b287 "fixed" a
+	 * correct packet into the 64-bit form and the writes silently stopped
+	 * landing. See the packet-2 comment below for the whole history.
+	 */
+	volatile uint32_t *ring = (volatile uint32_t *)fRingVirt;
+
+	/*
+	 * Packet 1: a TYPE-0 register write to CP_SCRATCH_REG0.
+	 *
+	 * This is the discriminator, and it is borrowed from the reference's
+	 * G0 "write probe", which used exactly this to prove the CP executes
+	 * (their line: type 0 -> SCRATCH_REG0, then readGPU(0x578)).
+	 *
+	 * Why it matters: a scratch register is GPU-internal, so this write
+	 * never touches VBIF or DRAM. If it lands while the memory writes do
+	 * not, the ME is running and the problem is the memory path. If it
+	 * does not land either, the ME is not executing and no amount of VBIF
+	 * work will help.
+	 *
+	 * Type-0 header: bits 31:30 = 0 (type), bits 29:16 = dwords-after minus
+	 * one, bits 15:0 = register offset in DWORDS (0x578, not 0x15e0).
+	 */
+	op2_wr(fGPU, A3XX_CP_SCRATCH_REG0, 0);
+	ring[0] = (0U << 30) | (0U << 16) | A3XX_CP_SCRATCH_REG0_DW;
+	ring[1] = A306_MAGIC;
+
+	/*
+	 * Packet 2: CP_MEM_WRITE with a 32-BIT address -- header, address,
+	 * value. This is the form that works on a3xx, and it is the same
+	 * shape our a4xx driver uses.
+	 *
+	 * b292 settled it by sending both forms side by side into a page
+	 * pre-filled with 0xdeadbeef:
+	 *
+	 *   64-bit (addr_lo, addr_hi, value) -> 0x00000000
+	 *   32-bit (addr, value)             -> 0xbeef5678  (correct)
+	 *
+	 * The 64-bit form wrote ZERO, not nothing: with only two payload
+	 * dwords the CP takes them as ADDR_LO and ADDR_HI and finds no data
+	 * words. That is why a zero-filled status page could never have told
+	 * the two apart -- and why the page is pre-filled with a pattern.
+	 *
+	 * History worth keeping: b285/b286 already sent this correct 2-dword
+	 * form and still saw nothing, because the ME was not executing at all
+	 * (the memory-interface clock was gated). The packet was never the
+	 * original fault; it became one when b287 "fixed" it to 64-bit.
+	 */
+	ring[2] = cp_type3_packet(CP_MEM_WRITE_OP, 2);
+	ring[3] = (uint32_t)fStatusPhys;
+	ring[4] = A306_MAGIC3;
+	op2_flush_dcache((vm_offset_t)fRingVirt, 5 * 4);
+
+	op2_wr(fGPU, AXXX_CP_RB_CNTL,
+	    (A306_RB_BUFSZ & 0x3fU) | CP_RB_CNTL_NO_UPDATE);
+	op2_wr(fGPU, AXXX_CP_RB_BASE, (uint32_t)fRingPhys);
+	op2_wr(fGPU, AXXX_CP_RB_RPTR, 0);
+	op2_wr(fGPU, AXXX_CP_RB_WPTR, 0);
+
+	gOP2C2.rbBase = op2_rd(fGPU, AXXX_CP_RB_BASE);
+	gOP2C2.rbCntl = op2_rd(fGPU, AXXX_CP_RB_CNTL);
+	IOLog("OP2 GPU8916 C2: ring 0x%08x %u B, status 0x%08x; "
+	    "RB_BASE=0x%08x RB_CNTL=0x%08x\n",
+	    gOP2C2.ringPhys, A306_RB_BYTES, gOP2C2.statusPhys,
+	    gOP2C2.rbBase, gOP2C2.rbCntl);
+
+	/* Publish both packets, then let the ME run: 5 dwords. */
+	op2_wr(fGPU, AXXX_CP_RB_WPTR, 5);
+	gOP2C2.wptr = op2_rd(fGPU, AXXX_CP_RB_WPTR);
+
+	/*
+	 * Unhalt by writing a plain 0, NOT a masked clear.
+	 *
+	 * The reference port measured this: the halt bits are 27|28, but
+	 * clearing only those leaves low bits set (we saw 0x00000002 survive),
+	 * and with them set the ME never executes -- the PFP still fetches, so
+	 * RPTR advances and the submission looks accepted while no packet runs.
+	 * That is exactly what b285 did: RPTR=3, no write, no fault.
+	 * Their working driver writes 0 (OP2GPU.cpp:569), so we do too.
+	 */
+	gOP2C2.meCntlBefore = op2_rd(fGPU, AXXX_CP_ME_CNTL);
+	gOP2C2.meStatusBefore = op2_rd(fGPU, AXXX_CP_ME_STATUS);
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, 0);
+	IODelay(100);
+	op2_barrier();
+	gOP2C2.meCntlAfter = op2_rd(fGPU, AXXX_CP_ME_CNTL);
+	gOP2C2.meStatusAfter = op2_rd(fGPU, AXXX_CP_ME_STATUS);
+	gOP2C2.submitted = true;
+	IOLog("OP2 GPU8916 C2: ME unhalt 0x%08x -> 0x%08x (halted=%u) "
+	    "ME_STATUS 0x%08x -> 0x%08x\n",
+	    gOP2C2.meCntlBefore, gOP2C2.meCntlAfter,
+	    (gOP2C2.meCntlAfter & CP_ME_CNTL_HALT) ? 1 : 0,
+	    gOP2C2.meStatusBefore, gOP2C2.meStatusAfter);
+
+	/*
+	 * Only the memory write distinguishes "fetched" from "executed": the
+	 * PFP prefetches past packets the ME never runs, so RPTR moving is not
+	 * evidence of anything. That is precisely how the reference port's
+	 * early CP_NOP / IB+fence milestones were wrong.
+	 */
+	for (uint32_t i = 0; i < 200; i++) {
+		op2_flush_dcache((vm_offset_t)fStatusVirt, 64);
+		uint32_t v = *(volatile uint32_t *)fStatusVirt;
+		gOP2C2.statusWord = v;
+		if (v == A306_MAGIC3) {
+			gOP2C2.magicSeen = true;
+			break;
+		}
+		IODelay(1000);
+	}
+
+	gOP2C2.rptrAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+	gOP2C2.wptrAfter = op2_rd(fGPU, AXXX_CP_RB_WPTR);
+
+	/*
+	 * The discriminator. CP_SCRATCH_REG0 is read by the CPU, so this says
+	 * whether the ME executed a packet -- with no dependence on VBIF, the
+	 * SMMU, or DRAM.
+	 */
+	gOP2C2.scratchValue = op2_rd(fGPU, A3XX_CP_SCRATCH_REG0);
+	gOP2C2.scratchOk = (gOP2C2.scratchValue == A306_MAGIC);
+
+	/*
+	 * And the same memory word through an UNCACHED mapping: ml_io_map
+	 * yields device memory, so this read reaches DRAM with no CPU cache in
+	 * the way. Cached and uncached disagreeing means the GPU did write and
+	 * our cache maintenance was the liar; agreeing means nothing was ever
+	 * written.
+	 */
+	volatile uint32_t *stUnc = (volatile uint32_t *)ml_io_map(
+	    (IOPhysicalAddress)fStatusPhys, PAGE_SIZE);
+	gOP2C2.statusUncached = (stUnc != NULL) ? stUnc[0] : 0xffffffffU;
+	gOP2C2.statusUncached2 = (stUnc != NULL) ? stUnc[1] : 0xffffffffU;
+	gOP2C2.statusWord2 = st32[1];
+
+	gOP2C2.rbStatus = op2_rd(fGPU, A3XX_RBBM_STATUS);
+	gOP2C2.hwFault = op2_rd(fGPU, A3XX_CP_HW_FAULT);
+	gOP2C2.ahbError = op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS);
+
+	gOP2C2.vbifClkon = op2_rd(fGPU, A3XX_VBIF_CLKON);
+	gOP2C2.vbifGateOffWr = op2_rd(fGPU, A3XX_VBIF_GATE_OFF_WRREQ);
+	gOP2C2.vbifArbCtl = op2_rd(fGPU, A3XX_VBIF_ARB_CTL);
+	gOP2C2.intStatus = op2_rd(fGPU, A3XX_RBBM_INT_0_STATUS);
+
+	IOLog("OP2 GPU8916 C2: scratch=0x%08x exec=%u | mem cached=0x%08x "
+	    "uncached=0x%08x want=0x%08x fill=0x%08x | RPTR=%u WPTR=%u\n",
+	    gOP2C2.scratchValue, gOP2C2.scratchOk ? 1 : 0,
+	    gOP2C2.statusWord, gOP2C2.statusUncached, A306_MAGIC3,
+	    A306_FILL, gOP2C2.rptrAfter, gOP2C2.wptrAfter);
+	IOLog("OP2 GPU8916 C2: RBBM=0x%08x HW_FAULT=0x%08x AHB_ERR=0x%08x "
+	    "INT0=0x%08x VBIF_CLKON=0x%08x GATE_OFF_WRREQ=0x%08x ARB_CTL=0x%08x\n",
+	    gOP2C2.rbStatus, gOP2C2.hwFault, gOP2C2.ahbError, gOP2C2.intStatus,
+	    gOP2C2.vbifClkon, gOP2C2.vbifGateOffWr, gOP2C2.vbifArbCtl);
+
+	if (gOP2C2.scratchOk && !gOP2C2.magicSeen) {
+		IOLog("OP2 GPU8916 C2: the ME EXECUTES (scratch landed) but no "
+		    "memory write lands - the write port is the problem, not "
+		    "the CP\n");
+	} else if (!gOP2C2.scratchOk) {
+		IOLog("OP2 GPU8916 C2: the ME did not even write a scratch "
+		    "register - it is not executing, so the memory path is "
+		    "not the fault\n");
+	} else {
+		IOLog("OP2 GPU8916 C2: scratch AND memory both landed - the "
+		    "ringbuffer path works end to end\n");
+	}
+
+	return gOP2C2.magicSeen && gOP2C2.scratchOk;
+}
+
+/*
+ * RBBM_STATUS names *which* block is busy, which is the cheapest way to see
+ * how far into the 3D pipe a packet got. Bit 0 is "always on", i.e. idle;
+ * the rest are per-block busy flags from a3xx.xml's a3xx_rbbm_status enum.
+ * Written by hand rather than with snprintf so this file keeps no dependency
+ * the rest of it does not already have.
+ */
+static const char *
+op2_gpu8916_busy_names(uint32_t v, char *buf, size_t len)
+{
+	static const char *const n[32] = {
+		[1] = "ME", [2] = "PFP", [14] = "NRT", [15] = "VBIF",
+		[16] = "TSE", [17] = "RAS", [18] = "RB", [19] = "PC_DCALL",
+		[20] = "PC_VSD", [21] = "VFD", [22] = "VPC", [23] = "UCHE",
+		[24] = "SP", [25] = "TPL1", [26] = "MARB", [27] = "VSC",
+		[28] = "ARB", [29] = "HLSQ", [30] = "NOHC", [31] = "BUSY",
+	};
+	size_t o = 0;
+
+	if (len == 0) {
+		return buf;
+	}
+	buf[0] = '\0';
+	for (unsigned i = 0; i < 32; i++) {
+		const char *p;
+
+		if ((v & (1U << i)) == 0 || n[i] == NULL) {
+			continue;
+		}
+		if (o != 0 && o + 1 < len) {
+			buf[o++] = ',';
+		}
+		for (p = n[i]; *p != '\0' && o + 1 < len; p++) {
+			buf[o++] = *p;
+		}
+		buf[o] = '\0';
+	}
+	return buf;
+}
+
+/*
+ * Stage C3, first step: an indirect buffer, and the cheapest honest test of
+ * whether the 3D front end is alive.
+ *
+ * Deliberately NOT a draw. A draw needs HLSQ state uploads, shaders, VSC/GRAS/
+ * RB/PC setup and a render target -- hundreds of register writes, every one of
+ * them a chance to hang the pipe with no way to tell which one did it. So this
+ * boot adds exactly two new things, and each answers one question:
+ *
+ *   1. CP_INDIRECT_BUFFER  -- does the CP follow a pointer and parse a second
+ *      buffer? Proven by memory writes that only exist inside that buffer.
+ *
+ *   2. CP_EVENT_WRITE(CACHE_FLUSH_TS) -- does the CP complete a flush
+ *      handshake with UCHE? This is the first packet in the whole port that
+ *      requires a 3D block to answer, which makes it the real C3 threshold.
+ *
+ * CP_WAIT_FOR_IDLE is left out on purpose. It retires only when the engine
+ * reports idle, and we do not yet know that it ever will; a wait packet that
+ * never retires would block the ring and destroy the evidence from (1) and (2)
+ * in the same boot. One new variable at a time.
+ *
+ * Results are logged the moment they are known, not batched at the end: if the
+ * flush wedges the CP, the log still has the IB result.
+ */
+bool
+OP2GPU8916::drawProbe(void)
+{
+	gOP2C3.ran = true;
+
+	/*
+	 * An IB on a ring that C2 could not prove says nothing -- a missing
+	 * write would have two possible causes and no way to separate them.
+	 */
+	if (!gOP2C2.scratchOk || !gOP2C2.magicSeen) {
+		IOLog("OP2 GPU8916 C3: C2 did not prove the ring (exec=%u mem=%u) "
+		    "- not submitting an IB\n",
+		    gOP2C2.scratchOk ? 1 : 0, gOP2C2.magicSeen ? 1 : 0);
+		return false;
+	}
+
+	IOPhysicalAddress ibPhys = 0;
+	IOPhysicalAddress stPhys = 0;
+	fIbVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE, &ibPhys);
+	fC3Virt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE, &stPhys);
+	if (fIbVirt == NULL || fC3Virt == NULL) {
+		IOLog("OP2 GPU8916 C3: contiguous alloc failed (ib=%p st=%p)\n",
+		    fIbVirt, fC3Virt);
+		return false;
+	}
+	fIbPhys = ibPhys;
+	fC3Phys = stPhys;
+	gOP2C3.allocated = true;
+	gOP2C3.ibPhys = (uint32_t)ibPhys;
+	gOP2C3.statusPhys = (uint32_t)stPhys;
+
+	/*
+	 * Pattern pre-fill, for the reason C2 taught: a zeroed page cannot tell
+	 * "the GPU wrote 0" from "the GPU wrote nothing", and that blind spot
+	 * hid a real packet bug for three boots.
+	 */
+	uint32_t *st = (uint32_t *)fC3Virt;
+	for (uint32_t i = 0; i < PAGE_SIZE / 4; i++) {
+		st[i] = A306_C3_FILL;
+	}
+	memset(fIbVirt, 0xaa, PAGE_SIZE);
+
+	volatile uint32_t *ib = (volatile uint32_t *)fIbVirt;
+	uint32_t sp = (uint32_t)stPhys;
+	uint32_t n = 0;
+
+	/* 1. register-only: the ME executed a packet inside the IB. */
+	ib[n++] = (0U << 30) | (0U << 16) | A3XX_CP_SCRATCH_REG0_DW;
+	ib[n++] = A306_C3_SCRATCH;
+
+	/* 2. the IB was parsed and reached memory. */
+	ib[n++] = cp_type3_packet(CP_MEM_WRITE_OP, 2);
+	ib[n++] = sp + 0;
+	ib[n++] = A306_C3_PRE;
+
+	/*
+	 * 3. the threshold: the CP must flush, get an ack from UCHE, then write.
+	 *    Payload is event, address, value -- the same shape the reference
+	 *    uses for its fence (CP_EVENT_WRITE, 3).
+	 */
+	ib[n++] = cp_type3_packet(CP_EVENT_WRITE_OP, 3);
+	ib[n++] = CP_EVENT_CACHE_FLUSH_TS;
+	ib[n++] = sp + 8;
+	ib[n++] = A306_C3_FLUSH;
+
+	/* 4. did the flush retire, or did the CP stop there? */
+	ib[n++] = cp_type3_packet(CP_MEM_WRITE_OP, 2);
+	ib[n++] = sp + 4;
+	ib[n++] = A306_C3_POST;
+
+	/* 5. and once more, so "stopped at the flush" is its own fact. */
+	ib[n++] = cp_type3_packet(CP_MEM_WRITE_OP, 2);
+	ib[n++] = sp + 12;
+	ib[n++] = A306_C3_ALIVE;
+
+	gOP2C3.ibDwords = n;
+	op2_flush_dcache((vm_offset_t)fIbVirt, PAGE_SIZE);
+	op2_flush_dcache((vm_offset_t)fC3Virt, PAGE_SIZE);
+
+	/*
+	 * Append after C2 rather than rewinding the ring: rewinding means
+	 * writing CP_RB_RPTR while the ME is running, and a wrong RPTR is a
+	 * silent corruption of the one structure everything else depends on.
+	 * gOP2C2.wptrAfter is where C2 published, and C2's memory write landing
+	 * proves the CP consumed all of it.
+	 */
+	uint32_t tail = gOP2C2.wptrAfter;
+	if (tail == 0 || tail + 6 > A306_RB_DWORDS) {
+		IOLog("OP2 GPU8916 C3: no room after C2 (wptr=%u) - skipping\n",
+		    tail);
+		return false;
+	}
+	gOP2C3.ringTail = tail;
+
+	volatile uint32_t *ring = (volatile uint32_t *)fRingVirt;
+	uint32_t r = tail;
+
+	ring[r++] = cp_type3_packet(CP_INDIRECT_BUFFER_OP, 2);
+	ring[r++] = (uint32_t)ibPhys;
+	ring[r++] = n;                    /* dwords, not bytes */
+
+	/*
+	 * After the IB, not before it: this write is the ring's own witness
+	 * that the CP returned from the indirect buffer and kept going. If the
+	 * IB's words land and this one does not, the CP never came back.
+	 */
+	ring[r++] = cp_type3_packet(CP_MEM_WRITE_OP, 2);
+	ring[r++] = sp + 16;
+	ring[r++] = A306_C3_RINGTAIL;
+
+	op2_flush_dcache((vm_offset_t)fRingVirt, A306_RB_BYTES);
+
+	IOLog("OP2 GPU8916 C3: IB 0x%08x %u dw, status 0x%08x; submit at "
+	    "ring[%u] -> WPTR %u\n",
+	    gOP2C3.ibPhys, n, gOP2C3.statusPhys, tail, r);
+
+	op2_wr(fGPU, AXXX_CP_RB_WPTR, r);
+	/* Plain 0, for the reason C2 documents: a masked clear leaves the ME
+	 * halted while the PFP keeps fetching. */
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, 0);
+	IODelay(100);
+	op2_barrier();
+
+	/*
+	 * Poll the last thing the submission writes. 300 ms is generous: the
+	 * whole IB is a handful of CP operations and no 3D work.
+	 */
+	for (uint32_t i = 0; i < 300; i++) {
+		op2_flush_dcache((vm_offset_t)fC3Virt, 64);
+		if (st[4] == A306_C3_RINGTAIL) {
+			break;
+		}
+		IODelay(1000);
+	}
+
+	op2_flush_dcache((vm_offset_t)fC3Virt, 64);
+	gOP2C3.pre = st[0];
+	gOP2C3.post = st[1];
+	gOP2C3.flush = st[2];
+	gOP2C3.alive = st[3];
+	gOP2C3.ringTailWord = st[4];
+	gOP2C3.scratch = op2_rd(fGPU, A3XX_CP_SCRATCH_REG0);
+	gOP2C3.rptr = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+	gOP2C3.wptr = op2_rd(fGPU, AXXX_CP_RB_WPTR);
+	gOP2C3.rbStatus = op2_rd(fGPU, A3XX_RBBM_STATUS);
+	gOP2C3.hwFault = op2_rd(fGPU, A3XX_CP_HW_FAULT);
+	gOP2C3.intStatus = op2_rd(fGPU, A3XX_RBBM_INT_0_STATUS);
+	gOP2C3.ahbError = op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS);
+
+	/* Logged before the UCHE probe: a reset below must not lose this. */
+	IOLog("OP2 GPU8916 C3: scratch=0x%08x pre=0x%08x flush=0x%08x "
+	    "post=0x%08x alive=0x%08x ringtail=0x%08x (fill=0x%08x)\n",
+	    gOP2C3.scratch, gOP2C3.pre, gOP2C3.flush, gOP2C3.post,
+	    gOP2C3.alive, gOP2C3.ringTailWord, A306_C3_FILL);
+	IOLog("OP2 GPU8916 C3: RPTR=%u WPTR=%u HW_FAULT=0x%08x INT0=0x%08x "
+	    "AHB_ERR=0x%08x\n",
+	    gOP2C3.rptr, gOP2C3.wptr, gOP2C3.hwFault, gOP2C3.intStatus,
+	    gOP2C3.ahbError);
+	{
+		char busy[96];
+
+		IOLog("OP2 GPU8916 C3: RBBM_STATUS=0x%08x [%s]\n",
+		    gOP2C3.rbStatus,
+		    op2_gpu8916_busy_names(gOP2C3.rbStatus, busy,
+		    sizeof(busy)));
+	}
+
+	if (gOP2C3.scratch == A306_C3_SCRATCH && gOP2C3.pre == A306_C3_PRE &&
+	    gOP2C3.ringTailWord == A306_C3_RINGTAIL) {
+		IOLog("OP2 GPU8916 C3: the CP follows an indirect buffer and "
+		    "returns from it - IB addressing and dword sizing are right\n");
+	} else if (gOP2C3.pre == A306_C3_PRE) {
+		IOLog("OP2 GPU8916 C3: the IB executed but the CP did not come "
+		    "back to the ring (ringtail=0x%08x)\n",
+		    gOP2C3.ringTailWord);
+	} else {
+		IOLog("OP2 GPU8916 C3: nothing from inside the IB landed - the "
+		    "CP did not parse it\n");
+	}
+
+	if (gOP2C3.flush == A306_C3_FLUSH) {
+		IOLog("OP2 GPU8916 C3: CACHE_FLUSH_TS retired - the CP completed "
+		    "a flush handshake with UCHE, so the 3D front end answers\n");
+	} else if (gOP2C3.post == A306_C3_POST) {
+		IOLog("OP2 GPU8916 C3: the flush did NOT retire but the CP kept "
+		    "running - the event was dropped, not fatal\n");
+	} else {
+		IOLog("OP2 GPU8916 C3: the CP stopped at the flush (post=0x%08x "
+		    "alive=0x%08x) - CACHE_FLUSH_TS wedges this pipe, as it did "
+		    "on the reference's a4xx before 3D init\n",
+		    gOP2C3.post, gOP2C3.alive);
+	}
+
+	/*
+	 * The CPU-side UCHE invalidate. Weaker evidence than the flush -- it
+	 * proves the block answers register writes, not that the CP can talk
+	 * to it -- but independent, and it is the mechanism a3xx actually uses
+	 * for cache maintenance (fd3_emit_cache_flush), so it has to work
+	 * before any draw can.
+	 */
+	gOP2C3.ucheInv0Before = op2_rd(fGPU, A3XX_UCHE_CACHE_INVALIDATE0);
+	gOP2C3.ucheInv1Before = op2_rd(fGPU, A3XX_UCHE_CACHE_INVALIDATE1);
+	op2_wr(fGPU, A3XX_UCHE_CACHE_INVALIDATE0, 0);
+	op2_wr(fGPU, A3XX_UCHE_CACHE_INVALIDATE1,
+	    A3XX_UCHE_INV1_OPCODE_INVALIDATE | A3XX_UCHE_INV1_ENTIRE_CACHE);
+	IODelay(100);
+	gOP2C3.ucheInv0After = op2_rd(fGPU, A3XX_UCHE_CACHE_INVALIDATE0);
+	gOP2C3.ucheInv1After = op2_rd(fGPU, A3XX_UCHE_CACHE_INVALIDATE1);
+	gOP2C3.ucheModeCtl = op2_rd(fGPU, A3XX_UCHE_CACHE_MODE_CTL);
+	IOLog("OP2 GPU8916 C3: UCHE inv0 0x%08x -> 0x%08x, inv1 0x%08x -> "
+	    "0x%08x, mode_ctl=0x%08x\n",
+	    gOP2C3.ucheInv0Before, gOP2C3.ucheInv0After,
+	    gOP2C3.ucheInv1Before, gOP2C3.ucheInv1After,
+	    gOP2C3.ucheModeCtl);
+
+	return gOP2C3.pre == A306_C3_PRE && gOP2C3.ringTailWord == A306_C3_RINGTAIL;
+}
+
+/*
+ * Re-print the result every minute, for the reason in gOP2GPUResult's
+ * comment: the ring keeps its tail, so this is the only way the numbers are
+ * still in the log when the capture happens at the cap.
+ */
+static void
+op2_gpu8916_report_thread(__unused void *param, __unused wait_result_t wr)
+{
+	for (;;) {
+		IOSleep(60000);
+		if (!gOP2GPUResult.ran) {
+			continue;
+		}
+		IOLog("OP2 GPU8916 alive: powered=%u gdscr=0x%08x clk=%u/%u "
+		    "hwv=0x%08x rel=0x%08x cfg=0x%08x status=0x%08x idle=%u "
+		    "ahb_err=0x%08x\n",
+		    gOP2GPUResult.powered ? 1 : 0, gOP2GPUResult.gdscr,
+		    gOP2GPUResult.clockSrc, gOP2GPUResult.clockDiv,
+		    gOP2GPUResult.hwVersion, gOP2GPUResult.hwRelease,
+		    gOP2GPUResult.hwConfig, gOP2GPUResult.status,
+		    (gOP2GPUResult.status & RBBM_STATUS_ALWAYS_ON) ? 1 : 0,
+		    gOP2GPUResult.ahbError);
+		if (gOP2GPUResult.hwInited) {
+			IOLog("OP2 GPU8916 B: inited=1 prot=%u/%u ucode_bad=%u/%u "
+			    "qthresh=0x%08x cpdbg=0x%08x me=0x%08x hwfault=0x%08x\n",
+			    gOP2GPUResult.protOk, gOP2GPUResult.protWant,
+			    gOP2GPUResult.ucodeBad, gOP2GPUResult.ucodeWant,
+			    gOP2GPUResult.qthresh, gOP2GPUResult.cpDebug,
+			    gOP2GPUResult.meCntlAfter, gOP2GPUResult.hwFault);
+		} else {
+			IOLog("OP2 GPU8916 B: inited=0 fail=%u me=0x%08x "
+			    "(0=none 1=soft reset 2=ME not halted)\n",
+			    gOP2GPUResult.failCode, gOP2GPUResult.meCntlAfter);
+		}
+		if (gOP2TZ.ran) {
+			IOLog("OP2 GPU8916 TZ: avail=%u rc=%d ver=0x%08x rc=%d "
+			    "ptbl=%u/%u rc=%d\n",
+			    gOP2TZ.avail, gOP2TZ.rcAvail, gOP2TZ.ver,
+			    gOP2TZ.rcVer, gOP2TZ.ptblSize, gOP2TZ.ptblStatus,
+			    gOP2TZ.rcPtbl);
+		}
+		if (gOP2TZ.secRan) {
+			IOLog("OP2 GPU8916 SEC: pool=0x%08x/%u init_rc=%d "
+			    "init_ret=%u sec0=%d/%u sec1=%d/%u\n",
+			    gOP2TZ.poolPhys, gOP2TZ.poolSize, gOP2TZ.rcInit,
+			    gOP2TZ.initRet, gOP2TZ.rcSec[0], gOP2TZ.secRet[0],
+			    gOP2TZ.rcSec[1], gOP2TZ.secRet[1]);
+		}
+		if (gOP2TZ.cbRan) {
+			IOLog("OP2 GPU8916 CB: sctlr0=0x%08x sctlr1=0x%08x "
+			    "ttbr0_0=0x%08x ttbr0_1=0x%08x fsr0=0x%08x fsr1=0x%08x\n",
+			    gOP2TZ.cbSctlr[0], gOP2TZ.cbSctlr[1],
+			    gOP2TZ.cbTtbr0[0], gOP2TZ.cbTtbr0[1],
+			    gOP2TZ.cbFsr[0], gOP2TZ.cbFsr[1]);
+		}
+		if (gOP2C2.ran) {
+			IOLog("OP2 GPU8916 C2: alloc=%u ring=0x%08x status=0x%08x "
+			    "rb=0x%08x/0x%08x me=0x%08x exec=%u scratch=0x%08x "
+			    "mem=%u word=0x%08x rptr=%u wptr=%u fault=0x%08x "
+			    "vbif=0x%08x/0x%08x/0x%08x\n",
+			    gOP2C2.allocated ? 1 : 0, gOP2C2.ringPhys,
+			    gOP2C2.statusPhys, gOP2C2.rbBase, gOP2C2.rbCntl,
+			    gOP2C2.meCntlAfter, gOP2C2.scratchOk ? 1 : 0,
+			    gOP2C2.scratchValue, gOP2C2.magicSeen ? 1 : 0,
+			    gOP2C2.statusWord, gOP2C2.rptrAfter,
+			    gOP2C2.wptrAfter, gOP2C2.hwFault,
+			    gOP2C2.vbifClkon, gOP2C2.vbifGateOffWr,
+			    gOP2C2.vbifArbCtl);
+		}
+		if (gOP2C3.ran) {
+			IOLog("OP2 GPU8916 C3: ib=0x%08x/%u dw tail=%u "
+			    "scratch=0x%08x pre=0x%08x flush=0x%08x "
+			    "post=0x%08x alive=0x%08x ringtail=0x%08x "
+			    "rptr=%u wptr=%u rbbm=0x%08x fault=0x%08x\n",
+			    gOP2C3.ibPhys, gOP2C3.ibDwords, gOP2C3.ringTail,
+			    gOP2C3.scratch, gOP2C3.pre, gOP2C3.flush,
+			    gOP2C3.post, gOP2C3.alive, gOP2C3.ringTailWord,
+			    gOP2C3.rptr, gOP2C3.wptr, gOP2C3.rbStatus,
+			    gOP2C3.hwFault);
+		}
+	}
+}
+
+static void
+op2_gpu8916_start_reporter(void)
+{
+	thread_t th = THREAD_NULL;
+	if (kernel_thread_start(op2_gpu8916_report_thread, NULL,
+	    &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+	} else {
+		IOLog("OP2 GPU8916: reporter thread failed; the result will "
+		    "only be in the log's early part\n");
+	}
+}
+
+bool
+OP2GPU8916::start(IOService *provider)
+{
+	if (!IOService::start(provider)) {
+		return false;
+	}
+
+	/*
+	 * op2_gpu is a bitmask: 1 = run the probe, +2 = RBBM tuning/CP_PROTECT,
+	 * +4 = VBIF. Parsed here so both programBlock() and hwInit() read one
+	 * value, and so a test costs an argument change rather than a rebuild.
+	 */
+	fFlags = 0;
+	PE_parse_boot_argn("op2_gpu", &fFlags, sizeof(fFlags));
+	IOLog("OP2 GPU8916: op2_gpu=0x%x (probe=%u tune=%u vbif=%u tz=%u "
+	    "sec=%u cb=%u ring=%u)\n",
+	    fFlags, (fFlags & OP2_GPU_FLAG_ON) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_TUNE) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_VBIF) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_TZ) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_SEC) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_CB) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_RING) ? 1 : 0);
+
+	fGCC = (volatile uint32_t *)ml_io_map(GCC_OXILI_PHYS, GCC_OXILI_SIZE);
+	fBimc = (volatile uint32_t *)ml_io_map(GCC_BIMC_PHYS, GCC_BIMC_SIZE);
+	fGccTop = (volatile uint32_t *)ml_io_map(GCC_TOP_PHYS, GCC_TOP_SIZE);
+	fGPU = (volatile uint32_t *)ml_io_map(ADRENO_PHYS, ADRENO_SIZE);
+	if (fGCC == NULL || fBimc == NULL || fGccTop == NULL || fGPU == NULL) {
+		IOLog("OP2 GPU8916: mmio map failed (gcc=%p bimc=%p top=%p "
+		    "gpu=%p)\n", fGCC, fBimc, fGccTop, fGPU);
+		return false;
+	}
+	IOLog("OP2 GPU8916: GCC oxili @0x%llx, kgsl_3d0 @0x%llx mapped\n",
+	    GCC_OXILI_PHYS, ADRENO_PHYS);
+
+	if (!powerOnGDSC()) {
+		/*
+		 * Leave the GPU untouched: nothing below is safe. Still start
+		 * the timer, so "the domain never came up" is visible in the
+		 * captured tail and not just in a line from t=2 s.
+		 */
+		gOP2GPUResult.ran = true;
+		op2_gpu8916_start_reporter();
+		return false;
+	}
+
+	/*
+	 * AHB first: it is the clock the register interface itself runs on, so
+	 * every read that follows depends on it. Then the core.
+	 */
+	bool ok = enableBranch(fGCC, GCC_OXILI_AHB_CBCR, "oxili_ahb");
+	ok = enableBranch(fGCC, GCC_OXILI_GFX3D_CBCR, "oxili_gfx3d") && ok;
+
+	reportClock();
+	if (ok) {
+		reportIdentity();
+		bool b = hwInit();
+		IOLog("OP2 GPU8916: stage B %s\n", b ? "complete" : "failed");
+		/*
+		 * TZ last: stage B's results are already in the ring, so if the
+		 * secure world does something unexpected the earlier evidence
+		 * survives.
+		 */
+		if (fFlags & OP2_GPU_FLAG_TZ) {
+			op2_gpu8916_probe_tz();
+			if (fFlags & OP2_GPU_FLAG_SEC) {
+				op2_gpu8916_sec_setup();
+			}
+			if (fFlags & OP2_GPU_FLAG_CB) {
+				/*
+				 * The SMMU's own clocks before any context-bank
+				 * read. Without them the read hangs the bus and
+				 * the SoC resets -- measured on b283, where the
+				 * log stopped mid-line at exactly this point.
+				 * This lives here rather than in read_cb()
+				 * because enableVoted() is a member and that
+				 * function is file-static.
+				 */
+				if (enableVoted(GCC_VOTED_ENABLE,
+				    GCC_SMMU_CFG_MASK, GCC_SMMU_CFG_HALT,
+				    "smmu_cfg") &&
+				    enableVoted(GCC_VOTED_ENABLE,
+				    GCC_GFX_TCU_MASK, GCC_GFX_TCU_HALT,
+				    "gfx_tcu")) {
+					op2_gpu8916_read_cb();
+				} else {
+					IOLog("OP2 GPU8916: SMMU clocks not "
+					    "running - NOT reading the context "
+					    "banks\n");
+				}
+			}
+			/*
+			 * C2 needs the bypass measurement above, so it is
+			 * gated on the same TZ bit and refuses on its own if
+			 * a context bank turns out to be translating.
+			 */
+			if (fFlags & OP2_GPU_FLAG_RING) {
+				ringStart();
+			}
+			/*
+			 * C3 depends on C2 having proved the ring, and says so
+			 * itself rather than silently producing a null result.
+			 */
+			if (fFlags & OP2_GPU_FLAG_IB) {
+				drawProbe();
+			}
+		}
+	} else {
+		IOLog("OP2 GPU8916: a branch clock stayed halted - not reading the core\n");
+	}
+
+	gOP2GPUResult.ran = true;
+	op2_gpu8916_start_reporter();
+
+	setProperty("DeviceName", "Qualcomm Adreno 306");
+	setProperty("ChipID", 0x03000600, 32);   /* vivo.dtb qcom,chipid */
+	setProperty("GPUModel", "Adreno 306");
+	setProperty("IOClass", "OP2GPU");        /* the name the userland looks up */
+	registerService();
+	IOLog("OP2 GPU8916: stage A %s, service published as OP2GPU\n",
+	    ok ? "complete" : "incomplete");
+	return true;
+}
+
+void
+OP2GPU8916::stop(IOService *provider)
+{
+	/* Clocks and the domain stay as we found them: userland may be using it. */
+	IOService::stop(provider);
+}
+
+#endif /* ARM64_BOARD_CONFIG_MSM8916 */

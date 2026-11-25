@@ -1767,9 +1767,83 @@ extern "C" void op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16,
  * when one line at the call site is unambiguous. */
 extern "C" void op2_digitizer_queue_probe(void);
 extern "C" uint32_t op2_digitizer_autoinput_mode(void);
+/* Same quirk as op2_digitizer_queue_probe above: the file-scope prototype
+ * does not resolve inside this thread, so it is declared again here. */
+extern "C" void op2_home_button_post(uint32_t down);
 
 #define VIVO_TS_MAX_X   1120
 #define VIVO_TS_MAX_Y   1993
+
+/*
+ * Capacitive keys and the bottom-edge home swipe.
+ *
+ * The three keys under the panel are NOT GPIOs on this board. vivo.dtb
+ * describes them as virtual keys on the touch sensor, in the same node as
+ * the digitizer:
+ *
+ *   ts-virt-key = "0x01:139:64:893:90:64  0x01:251:154:893:90:64
+ *                  0x01:172:244:893:90:64 0x01:251:332:893:87:64
+ *                  0x01:158:416:893:80:64";
+ *
+ * That is enable:keycode:x:y:w:h in a 480x960 space -- the panel is 480x854
+ * (lcd-dimension-x/y) and the key strip sits below it. 251 marks the gaps
+ * between real keys; 139 is menu, 172 is home, 158 is back, and only 172
+ * has an iOS meaning.
+ *
+ * This is why the home button "does nothing": a press on it arrives as a
+ * normal touch at the bottom edge of the display, so SpringBoard sees a tap
+ * on empty screen. Scaled to the sensor's 1120x1993 that strip is
+ * Y 1854..1987, with menu at X 149..359, home at 569..779, back at
+ * 971..1157.
+ *
+ * Boot args: op2_vkey=0 disables the block; op2_vkey_y=<raw Y> overrides
+ * the strip start. The 960-space is inferred from the DT, so the first boot
+ * is expected to print the raw X/Y of every press -- that is the
+ * measurement that corrects vkey_y0 if it is wrong.
+ */
+#define VIVO_VKEY_Y0_DEFAULT  1854u
+#define VIVO_VKEY_Y1          1987u
+#define VIVO_EDGE_Y0          1754u   /* bottom 12%: home-swipe start */
+#define VIVO_EDGE_TRAVEL       200u   /* ~10% of the panel height */
+#define VIVO_KEY_HOME           172u
+
+struct vivo_vkey_rect {
+	uint32_t x0, x1, code;
+};
+
+static const struct vivo_vkey_rect vivo_vkey_rects[] = {
+	{  149,  359, 139 },  /* menu */
+	{  569,  779, VIVO_KEY_HOME },
+	{  971, 1157, 158 },  /* back */
+};
+
+static uint32_t
+vivo_vkey_lookup(uint32_t x)
+{
+	uint32_t i;
+
+	for (i = 0; i < sizeof(vivo_vkey_rects) / sizeof(vivo_vkey_rects[0]);
+	    i++) {
+		if (x >= vivo_vkey_rects[i].x0 &&
+		    x < vivo_vkey_rects[i].x1) {
+			return vivo_vkey_rects[i].code;
+		}
+	}
+	return 0;
+}
+
+/*
+ * One Home click. 120 ms is the hold the wake pulse uses (case 0 -> case 18
+ * in OP2Digitizer), i.e. the one duration known to read as a single click
+ * rather than a double -- a double would open the app switcher instead.
+ */
+static void
+vivo_home_click(void)
+{
+	op2_home_button_post(1);
+	IOSleep(120);
+	op2_home_button_post(0);
+}
 
 static void
 vivo_f11_thread(__unused void *param, __unused wait_result_t wr)
@@ -1780,6 +1854,42 @@ vivo_f11_thread(__unused void *param, __unused wait_result_t wr)
 	uint32_t i;
 	uint32_t prev_down = 0;
 	uint32_t last_xf = 0, last_yf = 0;
+
+	/*
+	 * Virtual-key / home-swipe state. heldKey is the keycode currently
+	 * down (0 = none) so a held key posts exactly one down and one up.
+	 */
+	uint32_t heldKey = 0;
+	bool     edgeArmed = false;
+	bool     touchPosted = false;
+	uint32_t edgeStart = 0, edgeMin = 0;
+	/*
+	 * A stroke that began on the virtual-key strip, tracked from press to
+	 * release independently of what the current sample says. stripGesture
+	 * latches once the travel qualifies, so the decision cannot be lost on
+	 * the way back down.
+	 */
+	bool     stripDown = false;
+	bool     stripGesture = false;
+	uint32_t stripStartY = 0, stripMinY = 0;
+	uint32_t vkeyPresses = 0, swipeCount = 0;
+	uint32_t vkeyOn = 1;
+	uint32_t vkeyY0 = VIVO_VKEY_Y0_DEFAULT;
+	{
+		uint32_t v = 0;
+
+		if (PE_parse_boot_argn("op2_vkey", &v, sizeof(v))) {
+			vkeyOn = v;
+		}
+		v = 0;
+		if (PE_parse_boot_argn("op2_vkey_y", &v, sizeof(v)) &&
+		    v > VIVO_EDGE_Y0) {
+			vkeyY0 = v;
+		}
+	}
+	IOLog("OP2 VKEY: virtual keys %s, strip Y>=%u, home swipe from "
+	    "Y>=%u travel>=%u\n", vkeyOn ? "enabled" : "disabled",
+	    vkeyY0, VIVO_EDGE_Y0, VIVO_EDGE_TRAVEL);
 
 	/*
 	 * Wait out the one-shot probe: it power-cycles the rails and drives
@@ -1850,32 +1960,210 @@ vivo_f11_thread(__unused void *param, __unused wait_result_t wr)
 		 */
 		{
 			uint32_t down = cur[0] & 0x03U;
+			uint32_t X = 0, Y = 0;
 
 			if (down != 0) {
-				uint32_t X = ((uint32_t)cur[3] << 4) |
+				X = ((uint32_t)cur[3] << 4) |
 				    (cur[5] & 0x0FU);
-				uint32_t Y = ((uint32_t)cur[4] << 4) |
+				Y = ((uint32_t)cur[4] << 4) |
 				    (cur[5] >> 4);
-				uint32_t xf = (X << 16) / VIVO_TS_MAX_X;
-				uint32_t yf = (Y << 16) / VIVO_TS_MAX_Y;
-
-				if (xf > 0xFFFFU) {
-					xf = 0xFFFFU;
-				}
-				if (yf > 0xFFFFU) {
-					yf = 0xFFFFU;
-				}
-				if (prev_down == 0 || xf != last_xf ||
-				    yf != last_yf) {
-					op2_digitizer_post(1, xf, yf,
-					    cur[7]);
-					last_xf = xf;
-					last_yf = yf;
-				}
-			} else if (prev_down != 0) {
-				op2_digitizer_post(0, last_xf, last_yf, 0);
 			}
-			prev_down = down;
+
+			uint32_t key = 0;
+			if (down != 0 && vkeyOn != 0 && Y >= vkeyY0) {
+				key = vivo_vkey_lookup(X);
+			}
+			bool inStrip = (vkeyOn != 0 && Y >= vkeyY0);
+
+			/*
+			 * A stroke that began on the strip is tracked as ONE
+			 * thing -- stripDown -- from the press until the
+			 * release, whatever it does in between. It must not be
+			 * re-derived from the current sample, because the
+			 * strip is only 133 raw units tall (1854..1987) while a
+			 * gesture needs 200 of travel: the finger leaves the
+			 * strip long before the gesture is satisfied.
+			 *
+			 * B270 derived it from the sample instead, so `key`
+			 * became 0 the moment Y dropped below vkeyY0 -- after
+			 * 47 units of travel, with stripSwipe still false --
+			 * and control fell through to the "not a strip touch"
+			 * branch, which posted Home *up* and abandoned the
+			 * stroke. A strip swipe could therefore never complete,
+			 * which is exactly what the operator reported.
+			 *
+			 * `!touchPosted` is the other half: a finger that
+			 * starts on the screen and slides down into the strip
+			 * has already been delivered to SpringBoard, so it must
+			 * keep being delivered there -- starting a strip stroke
+			 * on it would drop the touch-up and leave a finger
+			 * stuck down.
+			 */
+			if (down != 0 && (stripDown || (inStrip && !touchPosted))) {
+				if (!stripDown) {
+					stripDown = true;
+					stripGesture = false;
+					stripStartY = Y;
+					stripMinY = Y;
+					heldKey = key;   /* 0 when the finger
+					                  * landed in a gap */
+					if (heldKey != 0) {
+						vkeyPresses++;
+						IOLog("OP2 VKEY: code=%u down "
+						    "X=%u Y=%u%s\n", heldKey,
+						    X, Y,
+						    heldKey == VIVO_KEY_HOME ?
+						    " (home)" : "");
+					}
+				} else {
+					if (Y < stripMinY) {
+						stripMinY = Y;
+					}
+					if (!stripGesture &&
+					    (stripStartY - stripMinY) >=
+					    VIVO_EDGE_TRAVEL) {
+						stripGesture = true;
+						IOLog("OP2 SWIPE: strip "
+						    "key=%u Y=%u -> %u "
+						    "travel=%u, gesture\n",
+						    heldKey, stripStartY,
+						    stripMinY,
+						    stripStartY - stripMinY);
+					}
+				}
+				touchPosted = false;
+				prev_down = 0;
+			} else if (stripDown) {
+				/*
+				 * Release. Nothing was posted on the way down,
+				 * so there is no half-pressed key to cancel and
+				 * no chance of the cancel reading as a second
+				 * click: one stroke produces exactly one event.
+				 */
+				uint32_t travel = stripStartY - stripMinY;
+				IOLog("OP2 SWIPE: strip release Y=%u -> %u "
+				    "travel=%u (need %u) key=%u gesture=%u\n",
+				    stripStartY, stripMinY, travel,
+				    VIVO_EDGE_TRAVEL, heldKey,
+				    stripGesture ? 1 : 0);
+				if (stripGesture || travel >= VIVO_EDGE_TRAVEL) {
+					swipeCount++;
+					vivo_home_click();
+				} else if (heldKey == VIVO_KEY_HOME) {
+					vivo_home_click();   /* a tap */
+					IOLog("OP2 VKEY: home tap\n");
+				} else if (heldKey != 0) {
+					/* menu/back: logged, not delivered */
+					IOLog("OP2 VKEY: code=%u tap\n",
+					    heldKey);
+				}
+				stripDown = false;
+				stripGesture = false;
+				heldKey = 0;
+				prev_down = 0;
+			} else {
+				if (heldKey != 0) {
+					IOLog("OP2 VKEY: code=%u up\n",
+					    heldKey);
+					if (heldKey == VIVO_KEY_HOME) {
+						op2_home_button_post(0);
+					}
+					heldKey = 0;
+				}
+
+				if (down != 0) {
+					uint32_t xf, yf;
+
+					/*
+					 * The strip is never screen area. A
+					 * touch that lands in a gap between
+					 * keys must not become a phantom tap
+					 * at the bottom edge, but it can
+					 * still be a pull-up gesture.
+					 */
+					if (vkeyOn == 0 || Y < vkeyY0) {
+						xf = (X << 16) /
+						    VIVO_TS_MAX_X;
+						yf = (Y << 16) /
+						    VIVO_TS_MAX_Y;
+						if (xf > 0xFFFFU) {
+							xf = 0xFFFFU;
+						}
+						if (yf > 0xFFFFU) {
+							yf = 0xFFFFU;
+						}
+						if (prev_down == 0 ||
+						    xf != last_xf ||
+						    yf != last_yf) {
+							op2_digitizer_post(1,
+							    xf, yf, cur[7]);
+							last_xf = xf;
+							last_yf = yf;
+						}
+						touchPosted = true;
+					}
+
+					/*
+					 * Bottom-edge home swipe: armed by
+					 * where the finger lands, judged on
+					 * where it is released, so a swipe
+					 * that comes back down is not a Home
+					 * press.
+					 */
+					if (!edgeArmed &&
+					    Y >= VIVO_EDGE_Y0) {
+						edgeArmed = true;
+						edgeStart = Y;
+						edgeMin = Y;
+					}
+					if (edgeArmed && Y < edgeMin) {
+						edgeMin = Y;
+					}
+				} else if (prev_down != 0) {
+					/*
+					 * Did this stroke ever reach SpringBoard?
+					 *
+					 * If it did, the bottom edge already
+					 * belongs to the system -- on this iOS
+					 * version a pull up from the bottom edge
+					 * is Control Center's gesture -- and
+					 * firing a Home click on top of it would
+					 * make one stroke act twice. Only a
+					 * stroke that was never delivered is
+					 * turned into Home here.
+					 */
+					bool posted = touchPosted;
+					if (touchPosted) {
+						op2_digitizer_post(0,
+						    last_xf, last_yf, 0);
+						touchPosted = false;
+					}
+					/*
+					 * Log the travel even when it is short:
+					 * "the swipe did nothing" and "the
+					 * swipe was not seen" are different
+					 * problems, and only this number
+					 * separates them.
+					 */
+					if (edgeArmed) {
+						IOLog("OP2 SWIPE: screen release "
+						    "Y=%u -> %u travel=%u "
+						    "(need %u) posted=%u\n",
+						    edgeStart, edgeMin,
+						    edgeStart - edgeMin,
+						    VIVO_EDGE_TRAVEL,
+						    posted ? 1 : 0);
+					}
+					if (!posted && edgeArmed &&
+					    (edgeStart - edgeMin) >=
+					    VIVO_EDGE_TRAVEL) {
+						swipeCount++;
+						vivo_home_click();
+					}
+					edgeArmed = false;
+				}
+				prev_down = down;
+			}
 		}
 
 		if (!have_prev) {
@@ -1918,12 +2206,20 @@ vivo_f11_thread(__unused void *param, __unused wait_result_t wr)
 		}
 
 		if ((gVivoF11Samples % 60) == 0) {
+			/*
+			 * Counters as well as the state, because the ring is
+			 * circular and keeps only its tail: a press whose
+			 * single line scrolled out is still accounted for
+			 * here, and "vkey=0" then means the key was never
+			 * seen rather than never pressed.
+			 */
 			IOLog("VivoTouch: F11 alive n=%u changes=%u attn=%u "
-			    "f01=%02x nfing=%u\n",
+			    "f01=%02x nfing=%u vkey=%u swipe=%u\n",
 			    (unsigned)gVivoF11Samples,
 			    (unsigned)gVivoF11Changes,
 			    gVivoTlmm[VIVO_TLMM_IO(VIVO_TS_ATTN_PIN) / 4] & 1U,
-			    f01, (unsigned)(cur[0] & 0x03U));
+			    f01, (unsigned)(cur[0] & 0x03U),
+			    (unsigned)vkeyPresses, (unsigned)swipeCount);
 		}
 
 		/*
@@ -1962,7 +2258,15 @@ vivo_f11_thread(__unused void *param, __unused wait_result_t wr)
 			op2_digitizer_post(0, 0x8000, 0x8000, 0);
 		}
 
-		IOSleep(120);
+		/*
+		 * 120 ms is fine for a held finger and hopeless for a tap:
+		 * a key press lasts ~100 ms, so at this rate the state byte
+		 * can go 0 -> 1 -> 0 between two samples and the press is
+		 * lost. While the panel reports contact, poll fast enough to
+		 * see the release; the cost is one extra I2C burst and only
+		 * while somebody is touching the screen.
+		 */
+		IOSleep((cur[0] & 0x03U) ? 20 : 120);
 	}
 }
 
