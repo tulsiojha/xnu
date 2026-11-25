@@ -29,6 +29,7 @@
 #include <kern/processor.h>
 #include <kern/task.h>
 #include <kern/thread.h>
+#include <kern/ledger.h>
 #include <kern/locks.h>
 #include <kern/clock.h>
 #include <mach/arm/thread_status.h>
@@ -2232,6 +2233,236 @@ op2_msgcounters(int32_t elapsed)
 }
 
 /*
+ * Where did the last window's CPU actually go?
+ *
+ * The open question is why the Home Screen takes ~400 s. The eMMC read rate
+ * plateaus around t=340 s while the UI appears after t=400 s, so the tail is
+ * not I/O -- but "not I/O" is a negative. It does not say what the time IS,
+ * and the three plausible answers (a CPU hog, a lot of small processes each
+ * doing a little, or a genuinely idle system waiting on a timeout) call for
+ * completely different fixes. This prints the positive answer: CPU time
+ * consumed per task *in the last window*, and the total as a fraction of the
+ * CPUs available.
+ *
+ * The counter is task_ledgers.cpu_time, in nanoseconds. It is the only CPU
+ * accounting that is actually maintained in this XNU. The obvious BSD fields
+ * are all dead here and would each read a flat zero while looking healthy:
+ *
+ *   p_uticks / p_sticks / p_iticks  declared, but written nowhere in the tree
+ *   p_pctcpu                        only ever copied by kern_sysctl.c
+ *   total_user_time                 "terminated threads only" per task.h
+ *
+ * Delta, not absolute. SpringBoard has burned seconds of CPU by t=200 s, so
+ * an absolute number cannot separate "working now" from "finished at t=120
+ * and has been blocked since". A zero delta across a 60 s window cannot be
+ * misread.
+ *
+ * Locking: references are taken under tasks_threads_lock, the ledgers are
+ * read after releasing it, because ledger_get_entry_info() takes the ledger's
+ * own lock. Same order as op2_msgcounters() above -- nothing inspects a task
+ * while holding the task-list lock.
+ */
+#define OP2_CPUTOP_SLOTS 64
+#define OP2_CPUTOP_SHOW  6
+
+static struct {
+	int32_t  pid;
+	uint64_t ns;
+} op2_cputop_prev[OP2_CPUTOP_SLOTS];
+static int      op2_cputop_prev_n;
+static int32_t  op2_cputop_last_t;
+
+static void
+op2_cputop(int32_t elapsed)
+{
+	task_t t;
+	task_t refs[OP2_DUMP_MAX_TASKS];
+	int32_t pids[OP2_DUMP_MAX_TASKS];
+	uint64_t delta[OP2_DUMP_MAX_TASKS];
+	uint64_t nowv[OP2_DUMP_MAX_TASKS];
+	int order[OP2_DUMP_MAX_TASKS];
+	int n = 0, i, j, k, m, best;
+	uint64_t total = 0;
+	int32_t window = elapsed - op2_cputop_last_t;
+	/*
+	 * On the very first pass every task is new, so every delta is zero.
+	 * Printing "0 ms of 60000 ms avail (0%)" would be a lie that reads as
+	 * "the system is idle"; say plainly that this pass only baselines.
+	 */
+	int baseline = (op2_cputop_prev_n == 0);
+
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, t, task_t, tasks) {
+		if (n >= OP2_DUMP_MAX_TASKS) {
+			break;
+		}
+		if (!t->active || t->bsd_info == NULL || task_is_a_corpse(t)) {
+			continue;
+		}
+		task_reference(t);
+		refs[n] = t;
+		pids[n] = proc_pid_kdp(t);
+		n++;
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+
+	op2_progress_suppress++;
+	for (i = 0; i < n; i++) {
+		struct ledger_entry_info lei;
+		uint64_t now = 0;
+
+		/*
+		 * ledger_get_entry_info() returns void and leaves the struct
+		 * untouched when the entry index is out of range -- and the
+		 * index is -1 until task_ledger_template_init() runs. Zero it
+		 * first and check the index, or an early probe reads
+		 * uninitialised stack and reports it as CPU time.
+		 */
+		memset(&lei, 0, sizeof(lei));
+		if (LEDGER_VALID(refs[i]->ledger) &&
+		    task_ledgers.cpu_time >= 0) {
+			ledger_get_entry_info(refs[i]->ledger,
+			    task_ledgers.cpu_time, &lei);
+			if (lei.lei_balance > 0) {
+				now = (uint64_t)lei.lei_balance;
+			}
+		}
+
+		/*
+		 * Match by pid, never by name or slot: a recycled pid must not
+		 * inherit its predecessor's balance, which would show either a
+		 * huge bogus delta or a negative one.
+		 */
+		for (j = 0; j < op2_cputop_prev_n; j++) {
+			if (op2_cputop_prev[j].pid == pids[i]) {
+				break;
+			}
+		}
+		if (j < op2_cputop_prev_n && now >= op2_cputop_prev[j].ns) {
+			delta[i] = now - op2_cputop_prev[j].ns;
+		} else {
+			delta[i] = 0;
+		}
+		total += delta[i];
+
+		if (j < op2_cputop_prev_n) {
+			op2_cputop_prev[j].ns = now;
+		} else if (op2_cputop_prev_n < OP2_CPUTOP_SLOTS) {
+			op2_cputop_prev[op2_cputop_prev_n].pid = pids[i];
+			op2_cputop_prev[op2_cputop_prev_n].ns = now;
+			op2_cputop_prev_n++;
+		}
+		nowv[i] = now;
+		order[i] = i;
+	}
+
+	/*
+	 * Partial selection sort: only the top OP2_CPUTOP_SHOW positions need
+	 * to be in order, and n is at most 64, so this is cheaper and shorter
+	 * than a full sort.
+	 */
+	for (m = 0; m < OP2_CPUTOP_SHOW && m < n; m++) {
+		best = m;
+		for (k = m + 1; k < n; k++) {
+			if (delta[order[k]] > delta[order[best]]) {
+				best = k;
+			}
+		}
+		j = order[m];
+		order[m] = order[best];
+		order[best] = j;
+		if (delta[order[m]] == 0) {
+			break;
+		}
+	}
+	if (m > n) {
+		m = n;
+	}
+
+	/*
+	 * The headline. window * processor_count is the CPU-time that existed
+	 * to be spent; total is what was actually spent. If this sits near
+	 * 100% the boot is compute-bound and the fix is to make something
+	 * cheaper. If it sits low, nothing is busy and the delay is a wait,
+	 * which is a completely different bug -- and one that a "CPU-bound"
+	 * assumption would hide indefinitely.
+	 */
+	if (window > 0) {
+		uint64_t avail = (uint64_t)window * 1000000000ULL *
+		    (processor_count ? processor_count : 1);
+		kprintf("OP2 CPU: t=%ds total=%llu ms of %llu ms avail "
+		    "(%llu%% of %u cpu) tasks=%d%s\n", elapsed,
+		    total / 1000000ULL, avail / 1000000ULL,
+		    avail ? (total * 100ULL) / avail : 0,
+		    processor_count, n, baseline ? " [baseline]" : "");
+	}
+	for (i = 0; i < m; i++) {
+		char nm[24];
+		int idx = order[i];
+
+		proc_name_kdp(refs[idx], nm, sizeof(nm));
+		kprintf("OP2 CPU:   %-20s pid=%-4d %llu ms\n", nm, pids[idx],
+		    delta[idx] / 1000000ULL);
+	}
+
+	/*
+	 * Cumulative, since boot -- and this is the half that survives the
+	 * ramoops ring.
+	 *
+	 * The ring is circular and keeps only its tail: at op2_maxboot=900 it
+	 * holds roughly the last 130 s, so the per-window lines from the part
+	 * of the boot that actually matters (the handover at t~110 and the
+	 * Home Screen at t~400) have long since been overwritten by the time
+	 * anything can read them. A single surviving sample of the *delta*
+	 * form says nothing about where the missing four minutes went.
+	 *
+	 * The ledger is monotonic, so the absolute figure at t=890 still
+	 * accounts for every microsecond since the task was created. That
+	 * makes one late sample sufficient: it answers "what did this boot
+	 * spend its CPU on" without needing to have observed the middle of
+	 * the boot at all.
+	 *
+	 * Printed on every sample rather than once, because "once" is exactly
+	 * the mistake that lost the earlier diagnostic: a line printed at
+	 * t=150 does not exist at t=300.
+	 */
+	for (i = 0; i < n; i++) {
+		order[i] = i;
+	}
+	for (m = 0; m < OP2_CPUTOP_SHOW && m < n; m++) {
+		best = m;
+		for (k = m + 1; k < n; k++) {
+			if (nowv[order[k]] > nowv[order[best]]) {
+				best = k;
+			}
+		}
+		j = order[m];
+		order[m] = order[best];
+		order[best] = j;
+		if (nowv[order[m]] == 0) {
+			break;
+		}
+	}
+	if (m > n) {
+		m = n;
+	}
+	for (i = 0; i < m; i++) {
+		char nm[24];
+		int idx = order[i];
+
+		proc_name_kdp(refs[idx], nm, sizeof(nm));
+		kprintf("OP2 CPUTOT: %-20s pid=%-4d %llu ms since boot\n",
+		    nm, pids[idx], nowv[idx] / 1000000ULL);
+	}
+	op2_progress_suppress--;
+	op2_cputop_last_t = elapsed;
+
+	for (i = 0; i < n; i++) {
+		task_deallocate(refs[i]);
+	}
+}
+
+/*
  * How much of a task's IPC is unreachable right now -- as a time series.
  *
  * The per-port watch answers "is *this* queue dead". This answers "is the
@@ -2683,6 +2914,20 @@ op2_probe_thread(void *param __unused, wait_result_t wr __unused)
 		kprintf("OP2 ULOGCNT: sb_w=%u sb_s=%u bb_w=%u bb_s=%u "
 		    "ld_s=%u\n", op2_ulog_sbw, op2_ulog_sbs,
 		    op2_ulog_bbw, op2_ulog_bbs, op2_ulog_lds);
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+		/*
+		 * A live console that emits nothing has three causes that look
+		 * identical from the far end of a silent tty: the hook was never
+		 * installed, the host is not reading, or the endpoint never
+		 * retires. These counters separate them -- and they only exist
+		 * because the live log is now the primary record, so "it went
+		 * quiet" has to be diagnosable from inside the kernel.
+		 */
+		if (elapsed % 30 == 0) {
+			extern void op2_usb_ci_report(void);
+			op2_usb_ci_report();
+		}
+#endif
 		/*
 		 * Only when the timebase has actually regressed. "hw" is the raw
 		 * CNTVCT read and "base" the per-CPU offset that is added to it:
@@ -2827,6 +3072,13 @@ op2_probe_thread(void *param __unused, wait_result_t wr __unused)
 			op2_watch_launchd_ports();
 			op2_dump_tasks();
 			op2_msgcounters(elapsed);
+			/*
+			 * Runs after op2_msgcounters() so that a task which
+			 * died between the two walks cannot make the CPU
+			 * totals disagree with the IPC totals by more than
+			 * one task.
+			 */
+			op2_cputop(elapsed);
 			/*
 			 * Is the system making progress, or is the same set of
 			 * queues rotting? Watch the count, not the state.

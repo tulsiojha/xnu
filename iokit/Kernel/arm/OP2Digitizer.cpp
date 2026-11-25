@@ -1213,7 +1213,31 @@ OP2Digitizer::tapTimerFired(OSObject *owner, IOTimerEventSource *sender)
 		 * SpringBoard starts in SBDashBoardScreenOff mode on boot.
 		 * If no non-zero frame is rendered yet, pulse the Home button
 		 * every 6 seconds to turn on the screen.
+		 *
+		 * ONCE HANDS-ON HAS BEEN REACHED, NEVER PULSE AGAIN.
+		 *
+		 * "wake-only" is documented as "pulse Home until the Lock
+		 * Screen is lit, then stop forever", but the stop condition is
+		 * op2_lock_screen_lit(), which is a framebuffer heuristic and a
+		 * known-unreliable one: with op2fb_scanout=1 the pipe points at
+		 * direct_phys while the counters sample the shadow buffer, and
+		 * `presents` is intermittent rather than a regression signal.
+		 * When it fails to fire -- during an app launch, a surface
+		 * change, a page swipe -- case 18 below sends the state machine
+		 * back here and the kernel presses Home every ~6 s, which
+		 * closes whatever app the user just opened. That is the
+		 * "apps close while opening or navigating" symptom, and it is
+		 * self-inflicted.
+		 *
+		 * The user has already unlocked the phone by the time this
+		 * matters, so the honest answer is that the harness has done its
+		 * job and must get out of the way permanently.
 		 */
+		if (op2_autoinput_mode == 1 && sHandsOnUnlocked) {
+			me->fTapStep = 7;
+			sender->setTimeoutMS(5000);
+			break;
+		}
 		static uint32_t sPollCycles = 0;
 		sPollCycles++;
 		/*
@@ -1437,7 +1461,14 @@ OP2Digitizer::tapTimerFired(OSObject *owner, IOTimerEventSource *sender)
 
 	case 18:
 		op2_home_button_post(0);
-		if (op2_lock_screen_lit()) {
+		/*
+		 * Do not consult op2_lock_screen_lit() once the user has had
+		 * control: see the note in case 0. A failed heuristic here is
+		 * what put the driver back into the Home-pulsing loop.
+		 */
+		if (op2_autoinput_mode == 1 && sHandsOnUnlocked) {
+			me->fTapStep = 7;
+		} else if (op2_lock_screen_lit()) {
 			me->fTapStep = (op2_autoinput_mode == 1) ? (sHandsOnUnlocked ? 7 : 1) : 15;
 		} else {
 			me->fTapStep = 0;
