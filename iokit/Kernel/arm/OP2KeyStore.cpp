@@ -136,6 +136,18 @@ op2_aks_device_state(IOExternalMethodArguments *args)
 	for (unsigned int i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
 		n += op2_aks_der_pair(buf + n, fields[i].key, fields[i].value);
 	}
+	/*
+	 * DER dictionary, outer tag 0x31 (SET), entries SEQUENCE { UTF8String,
+	 * INTEGER }. The tag is unverified against a real reference blob.
+	 *
+	 * B182 suspected this tag was why SpringBoard re-asked for the device
+	 * state thousands of times, and B185 tested 0x30 against the original
+	 * 0x31. The rate did not move at all -- it is exactly 50/s (one call
+	 * every 20 ms) with either tag. That cadence is a polling timer, not a
+	 * retry after a rejected parse, so the tag was never the cause and the
+	 * original value is restored rather than left changed on a hunch.
+	 * Whoever next has a real reference blob should still check it.
+	 */
 	buf[0] = 0x31;
 	buf[1] = (uint8_t)(n - 2);
 	return op2_aks_struct_out(args, buf, n);
@@ -212,10 +224,29 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		break;
 	}
 
-	char name[32] = {0};
-	proc_selfname(name, sizeof(name));
-	IOLog("OP2 AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
-	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
+	/*
+	 * Log throttling, PER SELECTOR.
+	 *
+	 * Throttling only kAKSGetDeviceState was not enough: once that went
+	 * quiet, selectors 8, 26 and 27 took over and emitted ~1100 lines each
+	 * in a 60 s window. That is what shrank the replayed ramoops window
+	 * from ~260 s (B185) down to 60 s (B187) and hid every other
+	 * diagnostic. Throttle by selector number so whichever one is hot
+	 * stays bounded. First 3 and every 500th keeps the rate readable.
+	 */
+	{
+		static uint32_t sSelCount[256];
+		char name[32] = {0};
+		uint32_t idx = (selector < 256) ? selector : 255;
+
+		proc_selfname(name, sizeof(name));
+		sSelCount[idx]++;
+		if (sSelCount[idx] <= 3 || (sSelCount[idx] % 500) == 0) {
+			IOLog("OP2 AKS: %s sel %u #%u arg0 %llu in %u/%u out %u/%u -> 0x%x\n",
+			    name, selector, sSelCount[idx], arg0, in_scalars, in_struct,
+			    out_scalars, out_struct, ret);
+		}
+	}
 	return ret;
 }
 #endif /* MSM8994 || MSM8916 */

@@ -395,6 +395,27 @@ OP2Digitizer::free(void)
 
 extern "C" void op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_t z_raw);
 extern "C" void op2_home_button_post(uint32_t down);
+extern "C" void op2_home_button_post_path(uint32_t down, uint32_t path);
+
+/*
+ * Per-call override of the Home delivery path.
+ *
+ * postHomeButtonEvent() caches op2_homepath once and never revisits it, which
+ * is fine for normal use but useless for diagnosis: from the outside we cannot
+ * tell whether backboardd is reading OP2Buttons, the digitizer queue, or both,
+ * and the symptom is identical (a press that does nothing). Letting one caller
+ * force a path means a single boot can try all three.
+ */
+static uint32_t sHomePathOverride = 0;
+
+extern "C" void
+op2_home_button_post_path(uint32_t down, uint32_t path)
+{
+	uint32_t saved = sHomePathOverride;
+	sHomePathOverride = path;
+	op2_home_button_post(down);
+	sHomePathOverride = saved;
+}
 
 extern "C" void
 op2_home_button_post(uint32_t down)
@@ -508,11 +529,14 @@ OP2Digitizer::postHomeButtonEvent(uint32_t down)
 		sHomePath = 1;   /* Mode 1: OP2Buttons (backboardd consumer control input stream) */
 		PE_parse_boot_argn("op2_homepath", &sHomePath, sizeof(sHomePath));
 	}
-	IOLog("OP2 Home: post down=%u path=0x%x buttons=%p bqueue=%p dqueue=%p\n", down, sHomePath,
+	/* A caller-supplied path wins for this one press (see
+	 * op2_home_button_post_path); 0 means "use the boot-arg default". */
+	uint32_t path = sHomePathOverride ? sHomePathOverride : sHomePath;
+	IOLog("OP2 Home: post down=%u path=0x%x buttons=%p bqueue=%p dqueue=%p\n", down, path,
 	    gOP2Buttons, gOP2Buttons ? gOP2Buttons->getQueue() : NULL, fQueue);
-	if ((sHomePath & 1) && gOP2Buttons != NULL) {
+	if ((path & 1) && gOP2Buttons != NULL) {
 		gOP2Buttons->key(0x0040, down);
-		if (!(sHomePath & 2)) {
+		if (!(path & 2)) {
 			return;
 		}
 	}
@@ -555,6 +579,9 @@ extern "C" uint32_t op2_fb_get_last_content_w(void);
 extern "C" uint32_t op2_fb_get_last_content_h(void);
 extern "C" uint32_t op2_fb_get_last_width(void);
 extern "C" bool op2_fb_is_power_off(void);
+extern "C" void op2_fb_ascii_panel(const char *tag);
+extern "C" uint32_t op2_fb_panel_mean(void);
+extern "C" int op2_touch_probe(void);
 
 static bool sHandsOnUnlocked = false;
 
@@ -711,6 +738,293 @@ op2_g3_tick(OP2Digitizer *me, IOTimerEventSource *sender)
 	sender->setTimeoutMS(g->wait_ms);
 }
 
+/*
+ * op2_autoinput=6: Setup Assistant advancer.
+ *
+ * Why this mode exists. B193-B196 brought the touch bus up far enough to prove
+ * it is clocked, out of reset and pinmuxed, but the controller still does not
+ * answer (bus error, no NACK) -- the touch rails are RPM-controlled. Setup
+ * Assistant is therefore driven with synthetic HID events, which are known to
+ * be delivered and consumed on this port.
+ *
+ * It deliberately does NOT press Home. Setup Assistant is a full-screen app,
+ * not the Lock Screen, so a Home press would background it. The only gesture
+ * needed first is the swipe-up that dismisses a Lock Screen if one is showing.
+ *
+ * After that it taps a rotating set of plausible button positions. iOS 12
+ * Setup Assistant puts its primary button at the bottom, centred, so that is
+ * tried first and most often; the other entries cover the language/country
+ * lists and the higher "Get Started" placement. Every tenth tap photographs
+ * the panel as ASCII and logs the surface id, so one boot says which screen
+ * the taps are reaching instead of only that nothing happened.
+ */
+static const struct {
+	uint32_t x, y;
+	const char *what;
+} op2_setup_taps[] = {
+	{ 0x8000, 0xe800, "bottom centre (Continue)" },
+	{ 0x8000, 0xd000, "lower third" },
+	{ 0x8000, 0x3000, "upper list row" },
+	{ 0x8000, 0x8000, "centre" },
+	{ 0xe000, 0xe800, "bottom right" },
+};
+static uint32_t op2_setup_i, op2_setup_down, op2_setup_n;
+
+static void
+op2_setup_tick(OP2Digitizer *me, IOTimerEventSource *sender)
+{
+	static bool started;
+	static uint32_t swipe;
+
+	if (!started) {
+		started = true;
+		IOLog("OP2 Digitizer: SETUP mode armed; unlock swipe in 90 s\n");
+		sender->setTimeoutMS(90000);
+		return;
+	}
+
+	/* Phase 0: swipe up from the bottom edge to clear a Lock Screen. */
+	if (swipe < 24) {
+		uint32_t y = 0xfff0 - ((0xfff0 - 0x2000) * swipe) / 24;
+		if (swipe == 0) {
+			IOLog("OP2 Digitizer: SETUP swipe up (unlock)\n");
+		}
+		me->postDigitizerEvent(1, 0x8000, y, 0, true);
+		swipe++;
+		sender->setTimeoutMS(16);
+		return;
+	}
+	if (swipe == 24) {
+		me->postDigitizerEvent(0, 0x8000, 0x2000, 0, true);
+		swipe++;
+		sender->setTimeoutMS(3000);
+		return;
+	}
+
+	/* Phase 1: tap the rotating targets. */
+	if (op2_setup_down) {
+		op2_setup_down = 0;
+		me->postDigitizerEvent(0, op2_setup_taps[op2_setup_i].x,
+		    op2_setup_taps[op2_setup_i].y, 0, true);
+		op2_setup_n++;
+		if ((op2_setup_n % 10) == 0) {
+			IOLog("OP2 Digitizer: SETUP %u taps, shown=%u\n",
+			    op2_setup_n, op2_fb_get_last_shown());
+			op2_fb_ascii_panel("setup");
+		}
+		if (++op2_setup_i ==
+		    sizeof op2_setup_taps / sizeof op2_setup_taps[0]) {
+			op2_setup_i = 0;
+		}
+		sender->setTimeoutMS(2800);
+		return;
+	}
+	IOLog("OP2 Digitizer: SETUP tap %u: %s\n", op2_setup_n,
+	    op2_setup_taps[op2_setup_i].what);
+	me->postDigitizerEvent(1, op2_setup_taps[op2_setup_i].x,
+	    op2_setup_taps[op2_setup_i].y, 0, true);
+	op2_setup_down = 1;
+	sender->setTimeoutMS(70);
+}
+
+/*
+ * op2_autoinput=4: the unlock hunter.
+ *
+ * Why this exists. The mode-1 sequence presses Home twice and then simply
+ * *asserts* success -- it prints "HANDS-ON MODE: Home Screen unlocked!" and
+ * stops. B182 and B185 both reached that line and both left the Lock Screen
+ * on the panel, so the claim is false: the sequence never verifies anything.
+ *
+ * This mode verifies. Each attempt photographs the panel as ASCII, acts once,
+ * waits, and photographs again, so one boot answers "did that press do
+ * anything" from the log alone.
+ *
+ * It also escalates across the delivery paths, because from the outside they
+ * are indistinguishable: op2_homepath defaults to 1 (OP2Buttons) in this port,
+ * but the OnePlus 2 reference reached its Home Screen with BOTH paths posting
+ * for the same press (milestone-19, section 3.3), and only one of the two is
+ * certainly wired to backboardd here. The last two entries try a swipe-up in
+ * case this Lock Screen is the cover-sheet style rather than "Press home".
+ */
+enum { OP2_HUNT_HOME = 0, OP2_HUNT_SWIPE = 1 };
+
+struct op2_hunt_plan {
+	uint8_t  kind;
+	uint8_t  path;
+	uint16_t hold;
+	uint16_t gap;
+};
+
+static const struct op2_hunt_plan op2_hunt[] = {
+	{ OP2_HUNT_HOME,  1, 120, 7000 },	/* OP2Buttons only (port default) */
+	{ OP2_HUNT_HOME,  2, 120, 7000 },	/* digitizer queue only */
+	{ OP2_HUNT_HOME,  3, 120, 7000 },	/* both, like the reference */
+	{ OP2_HUNT_HOME,  3, 500, 7000 },	/* both, long hold */
+	{ OP2_HUNT_SWIPE, 0,   0, 7000 },	/* cover-sheet style unlock */
+	{ OP2_HUNT_SWIPE, 0,   0, 12000 },
+};
+
+#define OP2_HUNT_N (sizeof op2_hunt / sizeof op2_hunt[0])
+
+static uint32_t op2_hunt_idx;		/* plan entry being tried */
+static uint32_t op2_hunt_phase;		/* 0 act, 1 release, 2 observe, 3 swiping */
+static uint32_t op2_hunt_cycle;		/* completed passes */
+static uint32_t op2_hunt_wait;		/* throttle for the waiting log */
+static uint32_t op2_hunt_sw;		/* swipe sample counter */
+static uint32_t op2_hunt_done;		/* attempts completed */
+static bool     op2_hunt_armed;
+
+/*
+ * Dump RATE, not a dump cap.
+ *
+ * The ramoops ring is 256 KiB and keeps only the tail, so the replayed log is
+ * always the LAST ~260 s of the boot (measured: B185 covered t=320..580 of a
+ * 600 s run). A hard cap of N dumps is therefore wrong for a long boot -- the
+ * pictures get spent in the first two minutes and the tail, which is the only
+ * part we ever see, contains none of them.
+ *
+ * Instead: dump the "before" frame once, then one "after" frame every fourth
+ * attempt. That keeps a recent picture near the tail no matter how long the
+ * boot runs, and costs ~2.4 KB per dump against 256 KiB.
+ */
+#define OP2_HUNT_DUMP_EVERY 4
+
+static void
+op2_unlock_hunt(OP2Digitizer *me, IOTimerEventSource *sender)
+{
+	if (!op2_hunt_armed) {
+		op2_hunt_armed = true;
+		IOLog("OP2 Hunt: armed, %u attempts planned, waiting for the Lock Screen\n",
+		    (unsigned)OP2_HUNT_N);
+		sender->setTimeoutMS(10000);
+		return;
+	}
+
+	/*
+	 * Hold until a full-width UI is actually on the panel. Pressing Home
+	 * before SpringBoard has drawn anything is what the old sequence did,
+	 * and a press into a screen that does not exist yet is lost.
+	 *
+	 * But do not wait forever: op2_lock_screen_lit() is a heuristic
+	 * (shown>=2, nz>=32, content width >=30% of the surface) and if it
+	 * never trips this mode would sit silent and waste the boot. After
+	 * eight waits (~48 s) press anyway -- a wasted press costs nothing,
+	 * a wasted boot costs fifteen minutes.
+	 */
+	if (!op2_lock_screen_lit()) {
+		op2_hunt_wait++;
+		if (op2_hunt_wait <= 8) {
+			if ((op2_hunt_wait % 6) == 1) {
+				IOLog("OP2 Hunt: waiting: shown=%u nz=%u cw=%u ch=%u\n",
+				    op2_fb_get_last_shown(), op2_fb_get_last_nz(),
+				    op2_fb_get_last_content_w(), op2_fb_get_last_content_h());
+			}
+			sender->setTimeoutMS(6000);
+			return;
+		}
+		if (op2_hunt_wait == 9) {
+			IOLog("OP2 Hunt: no lit UI after 8 waits -- attempting anyway\n");
+		}
+	}
+
+	const struct op2_hunt_plan *p = &op2_hunt[op2_hunt_idx];
+
+	switch (op2_hunt_phase) {
+	case 0:
+		if (op2_hunt_done == 0) {
+			op2_fb_ascii_panel("before");
+		}
+		IOLog("OP2 Hunt: attempt %u/%u kind=%s path=%u hold=%u "
+		    "shown=%u nz=%u cw=%u ch=%u mean=%u enq=%llu drop=%llu\n",
+		    op2_hunt_idx + 1, (unsigned)OP2_HUNT_N,
+		    p->kind == OP2_HUNT_HOME ? "home" : "swipe", p->path, p->hold,
+		    op2_fb_get_last_shown(), op2_fb_get_last_nz(),
+		    op2_fb_get_last_content_w(), op2_fb_get_last_content_h(),
+		    op2_fb_panel_mean(), gOP2BtnEnq, gOP2BtnDrop);
+		if (p->kind == OP2_HUNT_HOME) {
+			op2_home_button_post_path(1, p->path);
+			op2_hunt_phase = 1;
+			sender->setTimeoutMS(p->hold ? p->hold : 120);
+		} else {
+			op2_hunt_sw = 0;
+			me->postDigitizerEvent(1, 0x8000, 0xffe0, 0, true);
+			op2_hunt_phase = 3;
+			sender->setTimeoutMS(16);
+		}
+		break;
+
+	case 1:
+		op2_home_button_post_path(0, p->path);
+		op2_hunt_phase = 2;
+		sender->setTimeoutMS(2500);
+		break;
+
+	case 2:
+		if ((op2_hunt_done % OP2_HUNT_DUMP_EVERY) == 0) {
+			op2_fb_ascii_panel("after");
+			/*
+			 * peek() returns NULL when the queue is empty. That is
+			 * the only way to tell "backboardd consumed our Home
+			 * press" from "the event is sitting in shared memory
+			 * forever" -- enq only proves we wrote it. Sampled 2.5 s
+			 * after the release, so a live consumer has had ample
+			 * time to drain.
+			 */
+			IOSharedDataQueue *bq = gOP2Buttons ? gOP2Buttons->getQueue() : NULL;
+			IOSharedDataQueue *dq = me->getQueue();
+			IOLog("OP2 HID: btn_map=%u dig_map=%u enq=%llu drop=%llu "
+			    "btn_pend=%d dig_pend=%d\n",
+			    gOP2BtnMapCount, gOP2DigMapCount, gOP2BtnEnq, gOP2BtnDrop,
+			    (bq && bq->peek() != NULL), (dq && dq->peek() != NULL));
+		}
+		IOLog("OP2 Hunt: attempt %u done: shown=%u nz=%u cw=%u ch=%u "
+		    "mean=%u enq=%llu drop=%llu\n",
+		    op2_hunt_idx + 1, op2_fb_get_last_shown(), op2_fb_get_last_nz(),
+		    op2_fb_get_last_content_w(), op2_fb_get_last_content_h(),
+		    op2_fb_panel_mean(), gOP2BtnEnq, gOP2BtnDrop);
+		op2_hunt_done++;
+		op2_hunt_phase = 0;
+		op2_hunt_idx++;
+		if (op2_hunt_idx >= (uint32_t)OP2_HUNT_N) {
+			/*
+			 * Restart the whole escalation rather than parking on
+			 * path=3. The first pass runs while the panel is still
+			 * blank, so the only pass that can tell us which
+			 * delivery path works is one that runs after the Lock
+			 * Screen is actually up -- and we cannot know in
+			 * advance when that is.
+			 */
+			op2_hunt_idx = 0;
+			op2_hunt_cycle++;
+			IOLog("OP2 Hunt: pass %u complete, restarting escalation\n",
+			    op2_hunt_cycle);
+		}
+		sender->setTimeoutMS(p->gap);
+		break;
+
+	case 3: {
+		/* ~0.25 s drag from the bottom edge to 9% of the height. */
+		int64_t y;
+		op2_hunt_sw++;
+		y = 0xffe0 + ((int64_t)0x1800 - 0xffe0) * (int64_t)op2_hunt_sw / 14;
+		me->postDigitizerEvent(1, 0x8000, (uint32_t)y, 0, true);
+		if (op2_hunt_sw >= 14) {
+			me->postDigitizerEvent(0, 0x8000, (uint32_t)y, 0, true);
+			op2_hunt_phase = 2;
+			sender->setTimeoutMS(2500);
+		} else {
+			sender->setTimeoutMS(18);
+		}
+		break;
+	}
+
+	default:
+		op2_hunt_phase = 0;
+		sender->setTimeoutMS(5000);
+		break;
+	}
+}
+
 void
 OP2Digitizer::tapTimerFired(OSObject *owner, IOTimerEventSource *sender)
 {
@@ -721,7 +1035,7 @@ OP2Digitizer::tapTimerFired(OSObject *owner, IOTimerEventSource *sender)
 		op2_autotap_parsed = 1;
 		PE_parse_boot_argn("op2_tapms", &op2_autotap_ms, sizeof(op2_autotap_ms));
 		PE_parse_boot_argn("op2_autoinput", &op2_autoinput_mode, sizeof(op2_autoinput_mode));
-		IOLog("OP2 Digitizer: synthetic input mode %u (0=off, 1=wake-only, 2=full test script, 3=X gestures)\n",
+		IOLog("OP2 Digitizer: synthetic input mode %u (0=off, 1=wake-only, 2=full test script, 3=X gestures, 4=unlock hunter, 5=touch bus probe, 6=setup advancer, 7=observe only)\n",
 		    op2_autoinput_mode);
 	}
 
@@ -736,6 +1050,41 @@ OP2Digitizer::tapTimerFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 	if (op2_autoinput_mode == 3) {
 		op2_g3_tick(me, sender);
+		return;
+	}
+	if (op2_autoinput_mode == 4) {
+		op2_unlock_hunt(me, sender);
+		return;
+	}
+	if (op2_autoinput_mode == 5) {
+		/*
+		 * Read-only touch-bus probe. Runs late (this timer first fires
+		 * well into the boot) so the log line survives in the ramoops
+		 * ring.
+		 */
+		int rc = op2_touch_probe();
+		IOLog("OP2 Digitizer: touch bus probe returned %d\n", rc);
+		sender->setTimeoutMS(60000);
+		return;
+	}
+	if (op2_autoinput_mode == 6) {
+		op2_setup_tick(me, sender);
+		return;
+	}
+	if (op2_autoinput_mode == 7) {
+		/*
+		 * Observe only: photograph the panel on a slow cadence and do
+		 * nothing else. Used to verify a rootfs change (the Setup
+		 * Assistant bypass) without synthetic input confounding the
+		 * result -- mode 6 taps, which is exactly what we must not do
+		 * when the question is "did the device come up past setup".
+		 */
+		static uint32_t obs;
+		obs++;
+		IOLog("OP2 Digitizer: OBSERVE tick %u shown=%u\n", obs,
+		    op2_fb_get_last_shown());
+		op2_fb_ascii_panel("obs");
+		sender->setTimeoutMS(45000);
 		return;
 	}
 

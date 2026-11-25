@@ -7,7 +7,7 @@
  * Author: Veer Hooda / Antigravity pair programming
  */
 
-#if defined(ARM64_BOARD_CONFIG_MSM8994)
+#if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -19,11 +19,46 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
+/*
+ * Per-platform MMIO. The SMD protocol is identical across these two SoCs;
+ * only the addresses differ. On MSM8916 they come from this device's own DTB:
+ *
+ *   qcom,smem@86300000  reg = <0x86300000 0x100000   ... 0xb011008 0x04 ...>
+ *                       -> smem 1 MB at 0x86300000  (eight digits, not nine)
+ *                       -> irq-reg-base 0x0b011008, i.e. the APCS IPC
+ *                          doorbell at 0x0b011000 + 0x8, bit 0
+ *   qcom,smd-rpm        qcom,smd-edge = 15, irq-bitmask = 1
+ *   qcom,rpm-smd        rpm-channel-name = "rpm_requests", type 0x0f
+ *
+ * The 8994 values are left untouched so the reference port still builds.
+ */
+#if defined(ARM64_BOARD_CONFIG_MSM8916)
+/*
+ * 0x86300000, NOT 0x08630000. The DTB reads `qcom,smem@86300000` with
+ * `reg = <0x86300000 0x100000 ...>`; adding a leading zero moves the base a
+ * factor of sixteen down into the peripheral space, and a read there does not
+ * fault -- it stalls the interconnect, which is how B213/B214 hung with no
+ * panic and no trace past the first read.
+ *
+ * The SMD half-channel structures are NOT in the main SMEM heap. B215 found
+ * the alloc table and cid=4 fine, then reported "unmapped aux SMEM region
+ * 0x00060000" -- i.e. the channel entry's reserved word points at the DTB's
+ * third region, aux-mem1 = <0x60000 0x8000>. That is what has to be mapped
+ * as the auxiliary arena, not the RPM message RAM.
+ */
+#define OP2_SMEM_PHYS_BASE        0x86300000UL
+#define OP2_SMEM_SIZE             0x00100000UL  /* 1 MB */
+#define OP2_APCS_IPC_PHYS_BASE    0x0b011000UL
+#define OP2_RPM_MSGRAM_PHYS_BASE  0x00060000UL  /* DTB aux-mem1 */
+#define OP2_RPM_MSGRAM_SIZE       0x00008000UL  /* 32 KB */
+#else
 #define OP2_SMEM_PHYS_BASE        0x06a00000UL
 #define OP2_SMEM_SIZE             0x00200000UL  /* 2 MB */
+#define OP2_APCS_IPC_PHYS_BASE    0xf900d000UL
 #define OP2_RPM_MSGRAM_PHYS_BASE  0xfc428000UL
 #define OP2_RPM_MSGRAM_SIZE       0x00004000UL  /* 16 KB */
-#define OP2_APCS_IPC_PHYS_BASE    0xf900d000UL
+#endif
+
 #define OP2_APCS_IPC_SIZE         0x00001000UL  /* 4 KB */
 #define OP2_APCS_IPC_DOORBELL     0x008         /* offset +0x8: write bit 0 to kick RPM */
 
@@ -168,25 +203,62 @@ op2_rpm_init(void)
 		op2_rpm_grp = lck_grp_alloc_init("op2_rpm", LCK_GRP_ATTR_NULL);
 		op2_rpm_lock = lck_mtx_alloc_init(op2_rpm_grp, LCK_ATTR_NULL);
 	}
+	printf("OP2 RPM: step 1/6 locks ok (grp=%p mtx=%p)\n",
+	       (void *)op2_rpm_grp, (void *)op2_rpm_lock);
 
-	/* Map physical regions */
+	/*
+	 * B213 hung here with no panic -- the ring stopped at the line above
+	 * and the next bytes were garbage, which is a stall, not a fault. So
+	 * every step from here on announces itself BEFORE it can hang: the
+	 * last line in the ring then names the offending call, which is the
+	 * only way to locate a hang that leaves no trace.
+	 */
+	printf("OP2 RPM: step 2/6 mapping SMEM 0x%08lx (%lu bytes)\n",
+	       (unsigned long)OP2_SMEM_PHYS_BASE, (unsigned long)OP2_SMEM_SIZE);
 	op2_rpm_dev.smem_va = ml_io_map(OP2_SMEM_PHYS_BASE, OP2_SMEM_SIZE);
 	if (!op2_rpm_dev.smem_va) {
 		printf("OP2 RPM: ERROR: failed to map SMEM at 0x%08lx\n", OP2_SMEM_PHYS_BASE);
 		return false;
 	}
+	printf("OP2 RPM: step 3/6 smem va=0x%lx\n", (unsigned long)op2_rpm_dev.smem_va);
 
+	/*
+	 * Prove the region is readable and is really SMEM before trusting
+	 * heap_toc: the legacy header is proc_comm[4] then version[32]. A
+	 * wrong physical base reads as zeros or all-ones, and walking a bogus
+	 * heap_toc entry would build a wild pointer.
+	 */
+	{
+		volatile struct smem_shared *sh =
+		    (volatile struct smem_shared *)op2_rpm_dev.smem_va;
+		uint32_t v0 = sh->version[0];
+		uint32_t v1 = sh->version[1];
+		uint32_t hi = sh->heap_info.initialized;
+		printf("OP2 RPM: step 4/6 smem hdr ver0=0x%08x ver1=0x%08x "
+		       "heap_init=%u\n", v0, v1, hi);
+		if (v0 == 0 || v0 == 0xFFFFFFFFU || hi != 1U) {
+			printf("OP2 RPM: ABORT: 0x%08lx does not look like SMEM\n",
+			       (unsigned long)OP2_SMEM_PHYS_BASE);
+			return false;
+		}
+	}
+
+	printf("OP2 RPM: step 5/6 mapping msgram 0x%08lx\n",
+	       (unsigned long)OP2_RPM_MSGRAM_PHYS_BASE);
 	op2_rpm_dev.aux_mem1_va = ml_io_map(OP2_RPM_MSGRAM_PHYS_BASE, OP2_RPM_MSGRAM_SIZE);
 	if (!op2_rpm_dev.aux_mem1_va) {
 		printf("OP2 RPM: WARNING: failed to map RPM Message RAM at 0x%08lx\n",
 		       OP2_RPM_MSGRAM_PHYS_BASE);
 	}
 
+	printf("OP2 RPM: step 6/6 mapping apcs ipc 0x%08lx\n",
+	       (unsigned long)OP2_APCS_IPC_PHYS_BASE);
 	op2_rpm_dev.apcs_ipc_va = ml_io_map(OP2_APCS_IPC_PHYS_BASE, OP2_APCS_IPC_SIZE);
 	if (!op2_rpm_dev.apcs_ipc_va) {
 		printf("OP2 RPM: ERROR: failed to map APCS IPC at 0x%08lx\n", OP2_APCS_IPC_PHYS_BASE);
 		return false;
 	}
+	printf("OP2 RPM: all regions mapped; reading channel table\n");
 
 	/* Scan SMEM channel allocation table for "rpm_requests" */
 	uint32_t tbl_sz = 0;
@@ -195,6 +267,8 @@ op2_rpm_init(void)
 		printf("OP2 RPM: ERROR: SMEM channel allocation table not found!\n");
 		return false;
 	}
+	printf("OP2 RPM: alloc table at %p, %u bytes, %u entries\n",
+	       (void *)tbl, tbl_sz, tbl_sz / (uint32_t)sizeof(struct smd_alloc_elm));
 
 	uint32_t n_entries = tbl_sz / sizeof(struct smd_alloc_elm);
 	int rpm_cid = -1;
@@ -515,4 +589,4 @@ op2_rpm_power_on_gfx(void)
 	return act_ok;
 }
 
-#endif /* ARM64_BOARD_CONFIG_MSM8994 */
+#endif /* ARM64_BOARD_CONFIG_MSM8994 || ARM64_BOARD_CONFIG_MSM8916 */

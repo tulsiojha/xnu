@@ -3282,7 +3282,25 @@ op2_sb_capture_dst(uint32_t rmt, char *out, int outn)
 		ipc_port_t pp = (ipc_port_t)e->ie_object;
 
 		portp = (uint64_t)(uintptr_t)pp;
-		if (pp->ip_receiver == IS_NULL) {
+		/*
+		 * e->ie_object is only an ipc_port when the object really is a
+		 * live port. It is not always one: a send-time port pointer can
+		 * be stale or recycled, and then every field past ip_object is
+		 * arbitrary data rather than a space pointer.
+		 *
+		 * B181 took a kernel data abort exactly here -- pp->ip_receiver
+		 * (offset 0x60) read back as 0xfffffff000000d97, and the next
+		 * instruction, pp->ip_receiver->is_task (offset 0x28), faulted
+		 * in the unmapped hole below the kernel base. The three
+		 * comparisons below are all against constants, so none of them
+		 * can reject a garbage value; they simply fall through to the
+		 * dereference. Test the object first, the same way
+		 * op2_port_report() already does before reading a port.
+		 */
+		if (!io_active(&pp->ip_object) ||
+		    io_otype(&pp->ip_object) != IOT_PORT) {
+			strlcpy(out, "<nonport>", outn);
+		} else if (pp->ip_receiver == IS_NULL) {
 			strlcpy(out, "<dead>", outn);
 		} else if (pp->ip_receiver == ipc_space_kernel) {
 			strlcpy(out, "<kspace>", outn);

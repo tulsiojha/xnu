@@ -79,14 +79,13 @@ op2_gpu_pool_give(uint64_t off, uint64_t len)
 	(void)len;
 }
 
-extern "C" bool
-op2_rpm_set_corner(uint32_t rsc_type, uint32_t rsc_id, uint32_t corner)
-{
-	(void)rsc_type;
-	(void)rsc_id;
-	(void)corner;
-	return false;
-}
+/*
+ * op2_rpm_set_corner is NOT stubbed here any more. The RPM SMD client in
+ * bsd/dev/op2_rpm.c is now built for MSM8916 as well (its SMEM and APCS IPC
+ * addresses are per-platform), so the real symbol exists and a stub would be
+ * a duplicate definition. The 8994 boost thread that calls it from start()
+ * is still compiled out here, so nothing on this board votes a corner.
+ */
 
 extern "C" int op2_temp_throttled = 0;
 
@@ -179,6 +178,44 @@ static uint32_t op2_fb_dbg_w = 0, op2_fb_dbg_h = 0, op2_fb_dbg_bpr = 0;
 static uint32_t op2_fb_dbg_dst_nz = 0;
 static uint64_t op2_fb_dbg_off = 0, op2_fb_dbg_len = 0;
 static uint64_t op2_fb_n_copy = 0, op2_fb_n_skip_src = 0, op2_fb_n_skip_bounds = 0;
+/*
+ * Display instrument (B179). Why these live here and are printed from the
+ * timeline timer rather than where they change:
+ *
+ * the ramoops ring keeps only its TAIL (256 KiB). Every existing diagnostic
+ * on the swap path is one-shot -- the per-selector line
+ * `OP2 FB: <proc> sel N in A/B out C/D -> 0xRRRR` prints on the FIRST call
+ * only, and swap()/present() log only their first 8/6 frames. Those all
+ * happen in the first seconds of the boot, so a 240 s capture shows none of
+ * them. That is why three boots in a row could not answer the one question
+ * that matters: is userland still submitting swaps, and what is in them?
+ *
+ * These are printed every TL tick, so they survive regardless of when the
+ * boot reached the interesting state.
+ */
+static uint32_t op2_fb_dbg_src_nz = 0;   /* source content measured AT COPY TIME */
+static uint64_t op2_fb_begin_count = 0;  /* kOP2FBSwapBegin calls */
+static uint64_t op2_fb_end_ok = 0;       /* kOP2FBSwapEnd accepted -> swap() */
+static uint64_t op2_fb_end_bad = 0;      /* kOP2FBSwapEnd rejected */
+static uint64_t op2_fb_end_desc = 0;     /* of the rejects: descriptor != NULL */
+static uint64_t op2_fb_notify_sent = 0;  /* vsync callbacks actually posted */
+static uint64_t op2_fb_notify_skip = 0;  /* dropped: no port or no fFunc */
+static uint32_t op2_fb_last_target = 0;  /* last target_id present() resolved */
+static uint32_t op2_fb_last_shown_id = 0;/* last surface id actually copied */
+/*
+ * The surface ASCII dump lives far below present() (it needs the ASCII ramp
+ * helpers), so declare it here. Present() is the only caller: that is the one
+ * point where a surface is guaranteed alive AND populated, so it is the only
+ * safe place to read one for a dump.
+ */
+extern "C" void op2_fb_ascii_surface(OP2Surface *s, const char *tag);
+extern uint64_t op2_fb_ascii_surface_last;
+/* Moved up from the perf block so vsyncFired() can read them (B179). */
+static uint64_t op2_fb_perf_deferred, op2_fb_perf_early;
+static uint64_t op2_fb_swapwait_timeouts, op2_fb_swapwait_waits;
+/* Same reason: these were declared just above swap(), far below the timer. */
+static uint64_t op2_fb_swap_count;
+static uint64_t op2_fb_present_no_target;
 static uint8_t op2_fb_last_rec[0x278];    /* last swap record, for deadline dump */
 static uint32_t op2_fb_last_nz = 0;       /* its sampled content */
 static uint32_t op2_fb_last_cx0 = 0, op2_fb_last_cx1 = 0;   /* content extent */
@@ -366,6 +403,26 @@ public:
 	IOMemoryMap        *fBufMap;
 	uint32_t            fFrontBuf;
 	bool                fDoubleBuffer;
+
+	/*
+	 * Panel scanout orientation. Default OFF.
+	 *
+	 * B182 added this as a 180-degree rotation because a photo of the phone
+	 * showed the iOS 12 lock screen with "Searching" bottom-right and
+	 * "Press home to open" top-centre -- exactly opposite their real
+	 * positions. That inference was WRONG: the photo had been taken with the
+	 * phone upside down. The tell is the "vivo" logo on the phone's bottom
+	 * chin, which only reads normally after rotating the photo 180 degrees,
+	 * so the screen text was in fact upright on the device. A position
+	 * argument from the screen alone cannot separate "the panel is rotated"
+	 * from "the camera was rotated"; the handset's own branding can.
+	 *
+	 * Kept as a switch rather than deleted: it costs one predictable branch
+	 * per row and it is the only way to correct the panel orientation
+	 * without a rebuild if a board revision ever does mount the panel
+	 * inverted. op2fb_rot180=1 turns it on.
+	 */
+	bool                fRotate180;
 
 	/* Swap completion: SwapEnd arms an immediate present; SwapWait
 	 * blocks the render server until its frame has left its buffer. */
@@ -1145,6 +1202,13 @@ AppleCLCD::start(IOService *provider)
 	int cui = 1;
 	PE_parse_boot_argn("op2fb_client_ui", &cui, sizeof(cui));
 	fClientUI = (cui != 0);
+	{
+		uint32_t rot = 0;   /* see the fRotate180 comment: default OFF, B182's
+		                     * "the panel is inverted" reading was a bad
+		                     * inference from an upside-down photograph. */
+		PE_parse_boot_argn("op2fb_rot180", &rot, sizeof(rot));
+		fRotate180 = (rot != 0);
+	}
 	fVsync->setTimeoutUS(OP2_FB_VSYNC_US);
 
 	IOLog("OP2 FB: fPixels=0x%lx fPhys=0x%llx %ux%u stride=%u\n",
@@ -1389,6 +1453,90 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		    op2_fb_n_copy, op2_fb_n_skip_src, op2_fb_n_skip_bounds,
 		    op2_fb_dbg_w, op2_fb_dbg_h, op2_fb_dbg_bpr,
 		    op2_fb_dbg_off, op2_fb_dbg_len, op2_fb_dbg_dst_nz);
+		/*
+		 * Swap-path census, printed here because it has to survive the
+		 * ring (see the comment on op2_fb_begin_count).
+		 *
+		 * swap  = swap() ran          -> SwapEnd accepted AND presented
+		 * begin = SwapBegin calls     -> what userland asked for
+		 * bad   = SwapEnd rejected    -> descriptor != NULL, or < 0x278
+		 * desc  = of bad, descriptor  -> the guard that rejects a memory
+		 *                                descriptor instead of a struct
+		 * wait  = SwapWait calls      -> proves userland still runs its
+		 *                                frame loop even if it stops swapping
+		 * nsent/nskip = vsync callbacks posted vs dropped (no port/fFunc)
+		 */
+		IOLog("OP2 FB SW: swap=%llu begin=%llu end_ok=%llu bad=%llu desc=%llu "
+		    "wait=%llu wait_to=%llu nsent=%llu nskip=%llu sid=%u eid=%u cid=%u "
+		    "target=%u shown=%u\n",
+		    op2_fb_swap_count, op2_fb_begin_count, op2_fb_end_ok,
+		    op2_fb_end_bad, op2_fb_end_desc,
+		    op2_fb_swapwait_waits, op2_fb_swapwait_timeouts,
+		    op2_fb_notify_sent, op2_fb_notify_skip,
+		    op2_fb_instance ? op2_fb_instance->fSwapID : 0,
+		    op2_fb_instance ? op2_fb_instance->fLastSwapEndID : 0,
+		    op2_fb_instance ? op2_fb_instance->fCompletedSwapID : 0,
+		    op2_fb_last_target, op2_fb_last_shown_id);
+		/*
+		 * The swap record itself. Three boots have now guessed at this
+		 * layout from the outside (0x40 swapID, 0x44+4*l surface,
+		 * 0xc8 mask) and the guesses are what `presents=2` keeps
+		 * contradicting, so print the bytes instead of reasoning about
+		 * them. 0x40/0x44/0x48/0x4c/0x50 are the documented fields;
+		 * 0xc8/0x104 the two mask candidates.
+		 */
+		{
+			const uint32_t *r = (const uint32_t *)op2_fb_last_rec;
+			IOLog("OP2 FB REC: 40=%u 44=%u 48=%u 4c=%u 50=%u c8=0x%x 104=0x%x "
+			    "| w0=%08x w1=%08x w2=%08x\n",
+			    r[0x40 / 4], r[0x44 / 4], r[0x48 / 4], r[0x4c / 4],
+			    r[0x50 / 4], r[0xc8 / 4], r[0x104 / 4],
+			    r[0], r[1], r[2]);
+		}
+		IOLog("OP2 FB SRC: src_nz_at_copy=%u (cap 200) dst_nz=%u panel_nz=%u "
+		    "surface_nz=%u\n", op2_fb_dbg_src_nz, op2_fb_dbg_dst_nz, tl_nz,
+		    op2_fb_last_nz);
+		/*
+		 * Panel geometry. Three boots went by without a single log line
+		 * saying how big the scanout buffer actually is, which is why
+		 * "is the destination 480x854 or 1242x2208" kept being guessed
+		 * from a comment. Print it.
+		 */
+		IOLog("OP2 FB GEO: panel=%ux%u stride=%u phys=0x%llx surface=%u "
+		    "(%ux%u) dbl=%d clientui=%d rot180=%d\n",
+		    op2_fb_instance ? op2_fb_instance->fWidth : 0,
+		    op2_fb_instance ? op2_fb_instance->fHeight : 0,
+		    op2_fb_instance ? op2_fb_instance->fRowBytes : 0,
+		    op2_fb_instance ? op2_fb_instance->fPhys : 0,
+		    op2_fb_instance && op2_fb_instance->fSurface ?
+		    op2_fb_instance->fSurface->id : 0,
+		    op2_fb_instance && op2_fb_instance->fSurface ?
+		    op2_fb_instance->fSurface->width : 0,
+		    op2_fb_instance && op2_fb_instance->fSurface ?
+		    op2_fb_instance->fSurface->height : 0,
+		    op2_fb_instance ? (int)op2_fb_instance->fDoubleBuffer : 0,
+		    op2_fb_instance ? (int)op2_fb_instance->fClientUI : 0,
+		    op2_fb_instance ? (int)op2_fb_instance->fRotate180 : 0);
+		/*
+		 * Effective CPU clock. The only existing print of this is the
+		 * one-shot at start() (line ~813), which the ring always eats.
+		 *
+		 * This matters because on MSM8916 the entire clock/RPM block --
+		 * including op2_cpu_boost(), the 768 -> 1536 MHz bring-up -- is
+		 * compiled out (see the comment at that #if). There is no 8916
+		 * PLL/APC0 equivalent in this port, so the A53s run at whatever
+		 * clock LK left them at. CoreAnimation composites on the CPU
+		 * here (no accelerator is published at metal=0), so if that
+		 * clock is low, a 1242x2208 composite is slow enough that a
+		 * 240 s capture would show no new frame at all.
+		 *
+		 * Measured once per TL tick: it spins 10 ms with interrupts off.
+		 */
+		{
+			uint32_t mhz = op2_measure_cpu_mhz();
+			IOLog("OP2 FB CLK: cpu=%u MHz (no 8916 boost compiled in)\n",
+			    mhz);
+		}
 	}
 
 	/* Animate authentic Apple boot progress bar smoothly until real userland UI takes over */
@@ -1435,7 +1583,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 #define OP2_FB_MIN_KICK_TICKS 300000ULL
 
 static uint64_t op2_fb_perf_n, op2_fb_perf_sum_us, op2_fb_perf_max_us;
-static uint64_t op2_fb_perf_deferred, op2_fb_perf_early, op2_fb_swapwait_timeouts, op2_fb_swapwait_waits;
+/* op2_fb_perf_swapwait_* and op2_fb_perf_* now live with the B179 instrument
+ * block above, so the timeline timer can read them without a forward
+ * declaration. */
 static bool op2_fb_hwscale_active = false;  /* VIG scaler currently programmed (must be cleared for copy path) */
 static uint64_t op2_fb_hwscale_count = 0;
 static void op2_fb_thumb(OP2Surface *s, uint64_t pc);
@@ -1653,8 +1803,8 @@ op2_fb_sample_nz_bottom(OP2Surface *s, uint32_t cap)
 	return nz;
 }
 
-static uint64_t op2_fb_swap_count;
-static uint64_t op2_fb_present_no_target;
+/* op2_fb_swap_count and op2_fb_present_no_target moved to the B179 instrument
+ * block above (the timeline timer reads them). */
 static uint64_t op2_fb_direct_cur;   /* pipe SRC0 set by direct scanout, 0 = copy mode */
 
 /*
@@ -1925,6 +2075,7 @@ AppleCLCD::present(const uint8_t *rec)
 		return;
 	}
 
+	op2_fb_last_target = target_id;
 	OP2Surface *s = (target_id == (fSurface ? fSurface->id : 1)) ? fSurface : op2_surface_copy(target_id);
 	if (s == NULL) {
 		return;
@@ -2090,6 +2241,21 @@ AppleCLCD::present(const uint8_t *rec)
 	static bool sHasNonZeroUI = false;
 	if (shown_nz > 0) {
 		sHasNonZeroUI = true;
+		/*
+		 * Rate-limited snapshot of the frame that is about to reach the
+		 * panel. This is the only place a surface is guaranteed alive and
+		 * populated, so it is the only safe place to read one for the
+		 * ASCII dump. 45 s of wall clock, not a frame count: the whole
+		 * point is to sample states that appear at unpredictable times
+		 * (lock screen, home screen, first icon grid).
+		 */
+		uint64_t now_ascii = mach_absolute_time();
+		/* 19.2 MHz counter, per this file's us = ticks*10/192 convention. */
+		uint64_t gap_ascii = (now_ascii - op2_fb_ascii_surface_last) / 19200000ULL;
+		if (op2_fb_ascii_surface_last == 0 || gap_ascii >= 45) {
+			op2_fb_ascii_surface_last = now_ascii;
+			op2_fb_ascii_surface(s, "live");
+		}
 	} else {
 		/*
 		 * Incoming frame has no visible RGB pixels.
@@ -2202,6 +2368,16 @@ AppleCLCD::present(const uint8_t *rec)
 			op2_civac((vm_offset_t)(src + s->offset), (vm_size_t)len);
 		}
 		if (src != 0 && bpe == 4 && dstPixels != 0) {
+			/*
+			 * Measure the source as the COPY sees it, not as present()
+			 * saw it a few dozen lines earlier. If these two disagree,
+			 * the surface is being cleared between selection and copy --
+			 * a completely different bug from "the copy writes black",
+			 * and the two were indistinguishable in the earlier logs
+			 * because only the earlier (selection-time) number survived.
+			 */
+			op2_fb_dbg_src_nz = op2_fb_sample_nz(s, 200);
+			op2_fb_last_shown_id = s->id;
 			op2_fb_n_copy++;
 			/*
 			 * The 54-block/20-pixel downsampler below is OP2-specific: it
@@ -2300,12 +2476,42 @@ AppleCLCD::present(const uint8_t *rec)
 				    last <= s->memory->getLength()) {
 					if (s->width > fWidth || s->height > fHeight) {
 						for (int32_t y = 0; y < (int32_t)fHeight; y++) {
-							uint32_t sy_coord = (uint32_t)(((uint64_t)y * s->height) / fHeight);
+							/*
+							 * 180-degree rotation (op2fb_rot180): map
+							 * destination row y to the source row that
+							 * is its vertical mirror, and reverse the
+							 * column index inside the row. Destination
+							 * stores stay sequential ascending; only the
+							 * source index walks backwards, so this costs
+							 * nothing beyond losing read prefetch.
+							 */
+							uint32_t sy_coord = fRotate180
+							    ? (uint32_t)(((uint64_t)(fHeight - 1 - y) * s->height) / fHeight)
+							    : (uint32_t)(((uint64_t)y * s->height) / fHeight);
 							const uint32_t *src_row = (const uint32_t *)(src + s->offset +
 							    (uint64_t)sy_coord * s->bytesPerRow);
 							uint32_t *dst_row = (uint32_t *)(dstPixels + (uint64_t)y * fRowBytes);
-							for (int32_t x = 0; x < (int32_t)fWidth; x++) {
-								dst_row[x] = src_row[(uint32_t)(((uint64_t)x * s->width) / fWidth)];
+							if (fRotate180) {
+								for (int32_t x = 0; x < (int32_t)fWidth; x++) {
+									uint32_t sx_coord = (uint32_t)(((uint64_t)(fWidth - 1 - x) * s->width) / fWidth);
+									dst_row[x] = src_row[sx_coord];
+								}
+							} else {
+								for (int32_t x = 0; x < (int32_t)fWidth; x++) {
+									dst_row[x] = src_row[(uint32_t)(((uint64_t)x * s->width) / fWidth)];
+								}
+							}
+						}
+					} else if (fRotate180) {
+						/* Same panel-sized case as the memcpy below, but
+						 * reversed on both axes, so it cannot stay a
+						 * row-wise memcpy. */
+						for (int32_t y = 0; y < (int32_t)s->height; y++) {
+							const uint32_t *src_line = (const uint32_t *)(src + s->offset +
+							    (uint64_t)(s->height - 1 - y) * s->bytesPerRow);
+							uint32_t *dst_line = (uint32_t *)(dstPixels + (uint64_t)y * fRowBytes);
+							for (int32_t x = 0; x < (int32_t)s->width; x++) {
+								dst_line[x] = src_line[s->width - 1 - x];
 							}
 						}
 					} else {
@@ -2511,6 +2717,264 @@ op2_fb_get_last_width(void)
 	return op2_fb_last_cw;
 }
 
+/*
+ * Text-mode photograph of the panel.
+ *
+ * Every conclusion this port has drawn about the display came from pixel
+ * *counts*, and a count cannot answer the one question that actually matters
+ * for input: is the Lock Screen still up, or did the Home press dismiss it?
+ * `nz` is nearly identical either way, and op2_lock_screen_lit() cannot tell
+ * them apart by construction -- it answers "is a full-width UI drawn", which
+ * is true of the Home Screen too.
+ *
+ * So print the panel as a coarse image and read it out of the log.
+ *
+ * 48 columns x 40 rows over a 480x854 panel: 10 px per column, 21 px per row,
+ * close to the 2:1 cell of a terminal font. Each cell reports the MEAN of a
+ * 3x3 sample.
+ *
+ * Mean, not maximum. The first cut used max on the reasoning that the Lock
+ * Screen is thin white text on a dark wallpaper -- but `dst_nz` says the panel
+ * is ~99.8% non-black, i.e. there is a full-screen wallpaper behind the UI, so
+ * a max statistic saturates every cell and prints a solid block. The mean keeps
+ * contrast in both polarities and reproduces the *layout* (status bar, clock,
+ * button row, icon grid), which is what separates the Lock Screen from the Home
+ * Screen. The header line carries the whole-frame mean as well, so the polarity
+ * is known even when the ramp is ambiguous.
+ *
+ * Called from the digitizer's timer (workloop context), so IOLog is safe here.
+ * op2_fb_dump_stats() is NOT safe the same way: it runs from the deadline dump
+ * with interrupts disabled and must stay kprintf-only.
+ */
+#define OP2_ASCII_COLS 48
+#define OP2_ASCII_ROWS 40
+
+static inline uint32_t
+op2_ascii_lum(uint32_t v)
+{
+	return ((v & 0xff) + ((v >> 8) & 0xff) + ((v >> 16) & 0xff)) / 3;
+}
+
+/*
+ * ASCII dump of the PRESENTED SURFACE.
+ *
+ * Every ASCII dump before B201 read fPixels, and fPixels is only ever
+ * written by the CPU copy path. When a frame takes the VIG0 hardware-scaler
+ * path (op2fb_hwscale) or direct scanout, nothing writes fPixels at all, so
+ * the dump showed the same frozen frame for the whole session: B200 logged
+ * nz=5001 mean=8 identically across six Home attempts while the user was
+ * photographing a live home screen. That is an instrumentation bug, not a
+ * display bug, and it hid the answer to "did the press change the screen".
+ *
+ * The surface IS what the panel scans out, so dump that. Called from
+ * present() while s is still owned, which is why this is not a timer --
+ * a timer would have to dereference a surface that may already be released.
+ *
+ * Ramp renders CONTRAST (mx-mn), not darkness. A light UI with dark text and
+ * a dark UI with bright icons both produce dense glyphs where there is
+ * detail and spaces where there is not, so the layout (status bar, clock,
+ * icon grid, dock) is legible without knowing the polarity up front.
+ */
+extern "C" void op2_fb_ascii_surface(OP2Surface *s, const char *tag);
+uint64_t op2_fb_ascii_surface_last = 0;
+
+extern "C" void
+op2_fb_ascii_surface(OP2Surface *s, const char *tag)
+{
+	static const char ramp[] = " .:-=+*#%@";
+	const char *what = tag ? tag : "?";
+
+	if (s == NULL) {
+		return;
+	}
+	uintptr_t psrc = s->kernelAddress();
+	uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+	uint32_t w = s->width, h = s->height, bpr = s->bytesPerRow;
+	if (psrc == 0 || bpe != 4 || s->memory == NULL || w == 0 || h == 0 ||
+	    bpr < w * 4 ||
+	    (uint64_t)s->offset + (uint64_t)h * bpr > s->memory->getLength()) {
+		IOLog("OP2 FB SASCII %s: rejected (src=%p bpe=%u mem=%p %ux%u bpr=%u off=%llu)\n",
+		    what, (void *)psrc, bpe, (void *)s->memory, w, h, bpr,
+		    (uint64_t)s->offset);
+		return;
+	}
+
+	/* The GPU wrote this surface; invalidate so we read RAM, not a stale
+	 * cache line. Same discipline as the copy path. */
+	if (op2_gpu_renders()) {
+		op2_civac((vm_offset_t)(psrc + s->offset), (vm_size_t)((uint64_t)h * bpr));
+	}
+
+	uint32_t cw = w / OP2_ASCII_COLS;
+	uint32_t ch = h / OP2_ASCII_ROWS;
+	if (cw == 0) cw = 1;
+	if (ch == 0) ch = 1;
+
+	IOLog("OP2 FB SASCII %s: surf %u %ux%u bpr=%u off=%llu nz=%u\n",
+	    what, s->id, w, h, bpr, (uint64_t)s->offset, op2_fb_last_nz);
+
+	char line[OP2_ASCII_COLS + 1];
+	uint64_t sum_all = 0;
+	uint32_t n_all = 0;
+	uint32_t gmin = 255, gmax = 0;
+	for (uint32_t r = 0; r < OP2_ASCII_ROWS; r++) {
+		uint32_t y0 = r * ch;
+		uint32_t y1 = y0 + ch - 1;
+		if (y1 >= h) y1 = h - 1;
+		for (uint32_t c = 0; c < OP2_ASCII_COLS; c++) {
+			uint32_t x0 = c * cw;
+			uint32_t x1 = x0 + cw - 1;
+			if (x1 >= w) x1 = w - 1;
+			uint32_t mn = 255, mx = 0;
+			uint64_t sum = 0;
+			uint32_t cnt = 0;
+			/* Every 2nd pixel: a 25-px cell still contains any 2-px
+			 * glyph stroke, and it halves the cost of a 2.7 Mpx scan. */
+			for (uint32_t y = y0; y <= y1; y += 2) {
+				const uint32_t *row = (const uint32_t *)(psrc + s->offset +
+				    (uint64_t)y * bpr);
+				for (uint32_t x = x0; x <= x1; x += 2) {
+					uint32_t l = op2_ascii_lum(row[x]);
+					sum += l;
+					cnt++;
+					if (l < mn) mn = l;
+					if (l > mx) mx = l;
+				}
+			}
+			uint32_t mean = cnt ? (uint32_t)(sum / cnt) : 0;
+			sum_all += mean;
+			n_all++;
+			if (mn < gmin) gmin = mn;
+			if (mx > gmax) gmax = mx;
+			line[c] = ramp[((mx - mn) * 9) / 255];
+		}
+		line[OP2_ASCII_COLS] = '\0';
+		IOLog("OP2 FB SASCII %s r%02u|%s|\n", what, r, line);
+	}
+	IOLog("OP2 FB SASCII %s: frame min=%u mean=%u max=%u (/255)\n", what,
+	    gmin, n_all ? (uint32_t)(sum_all / n_all) : 0, gmax);
+}
+
+extern "C" void op2_fb_ascii_panel(const char *tag);
+
+extern "C" void
+op2_fb_ascii_panel(const char *tag)
+{
+	static const char ramp[] = " .:-=+*#%@";
+	const char *what = tag ? tag : "?";
+
+	if (op2_fb_instance == NULL || op2_fb_instance->fPixels == 0) {
+		IOLog("OP2 FB ASCII %s: no panel buffer\n", what);
+		return;
+	}
+
+	uint32_t w = op2_fb_instance->fWidth;
+	uint32_t h = op2_fb_instance->fHeight;
+	if (w < OP2_ASCII_COLS || h < OP2_ASCII_ROWS) {
+		IOLog("OP2 FB ASCII %s: panel %ux%u too small\n", what, w, h);
+		return;
+	}
+
+	const uint32_t *px = (const uint32_t *)op2_fb_instance->fPixels;
+	uint32_t stride = op2_fb_instance->fRowBytes / 4;
+	if (stride < w) {
+		stride = w;
+	}
+	uint32_t cw = w / OP2_ASCII_COLS;
+	uint32_t ch = h / OP2_ASCII_ROWS;
+	if (cw == 0) cw = 1;
+	if (ch == 0) ch = 1;
+
+	IOLog("OP2 FB ASCII %s: panel %ux%u stride=%u shown=%u nz=%u cw=%u ch=%u\n",
+	    what, w, h, stride, op2_fb_last_shown, op2_fb_last_nz,
+	    op2_fb_get_last_content_w(), op2_fb_get_last_content_h());
+
+	char line[OP2_ASCII_COLS + 1];
+	uint64_t sum_all = 0;
+	uint32_t n_all = 0;
+	uint32_t gmin = 255, gmax = 0;
+	for (uint32_t r = 0; r < OP2_ASCII_ROWS; r++) {
+		uint32_t y0 = r * ch;
+		uint32_t y1 = y0 + ch - 1;
+		if (y1 >= h) y1 = h - 1;
+		for (uint32_t c = 0; c < OP2_ASCII_COLS; c++) {
+			uint32_t x0 = c * cw;
+			uint32_t x1 = x0 + cw - 1;
+			if (x1 >= w) x1 = w - 1;
+			/*
+			 * Scan the WHOLE cell for min/max/mean rather than a
+			 * 3x3 cross. The vivo Lock Screen is a white background
+			 * with thin dark text, so the only informative value is
+			 * the darkest pixel in the cell -- and a sparse cross
+			 * misses 2-px glyph strokes entirely.
+			 */
+			uint32_t mn = 255, mx = 0;
+			uint32_t sum = 0, cnt = 0;
+			for (uint32_t y = y0; y <= y1; y++) {
+				const uint32_t *row = px + (uint64_t)y * stride;
+				for (uint32_t x = x0; x <= x1; x++) {
+					uint32_t l = op2_ascii_lum(row[x]);
+					sum += l;
+					cnt++;
+					if (l < mn) mn = l;
+					if (l > mx) mx = l;
+				}
+			}
+			uint32_t mean = cnt ? (sum / cnt) : 0;
+			sum_all += mean;
+			n_all++;
+			if (mn < gmin) gmin = mn;
+			if (mx > gmax) gmax = mx;
+			/*
+			 * Render DARKNESS, not brightness: 0 = the cell is
+			 * uniformly white (blank), 255 = the cell contains
+			 * black. Text then reads as dense glyphs on a field of
+			 * spaces instead of disappearing into a wall of '@'.
+			 */
+			line[c] = ramp[((255 - mn) * 9) / 255];
+		}
+		line[OP2_ASCII_COLS] = '\0';
+		IOLog("OP2 FB ASCII %s r%02u|%s|\n", what, r, line);
+	}
+	IOLog("OP2 FB ASCII %s: frame min=%u mean=%u max=%u (/255)\n", what,
+	    gmin, n_all ? (uint32_t)(sum_all / n_all) : 0, gmax);
+}
+
+/*
+ * Cheap per-attempt brightness probe. Sparse (every 8th pixel) so it can be
+ * called on every Home attempt without perturbing timing, but dense enough to
+ * separate the states we care about: a white Lock Screen reads ~250, a dark
+ * wallpaper or a black/off panel reads near 0. One number per attempt means
+ * the log shows whether a press changed the screen even when the heavier
+ * ASCII dumps have been evicted from the ring.
+ */
+extern "C" uint32_t op2_fb_panel_mean(void);
+
+extern "C" uint32_t
+op2_fb_panel_mean(void)
+{
+	if (op2_fb_instance == NULL || op2_fb_instance->fPixels == 0) {
+		return 0;
+	}
+	const uint32_t *px = (const uint32_t *)op2_fb_instance->fPixels;
+	uint32_t w = op2_fb_instance->fWidth;
+	uint32_t h = op2_fb_instance->fHeight;
+	uint32_t stride = op2_fb_instance->fRowBytes / 4;
+	if (stride < w) {
+		stride = w;
+	}
+	uint64_t sum = 0;
+	uint32_t n = 0;
+	for (uint32_t y = 0; y < h; y += 8) {
+		const uint32_t *row = px + (uint64_t)y * stride;
+		for (uint32_t x = 0; x < w; x += 8) {
+			sum += op2_ascii_lum(row[x]);
+			n++;
+		}
+	}
+	return n ? (uint32_t)(sum / n) : 0;
+}
+
 extern "C" bool op2_fb_is_power_off(void);
 extern "C" uint64_t op2_fb_get_last_kick(void);
 
@@ -2634,8 +3098,10 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
 	OSAsyncReference64 ref;
 
 	if (type >= OP2_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort == MACH_PORT_NULL) {
+		op2_fb_notify_skip++;
 		return;
 	}
+	op2_fb_notify_sent++;
 	bzero(ref, sizeof(ref));
 	setAsyncReference64(ref, fPort, (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
 	sendAsyncResult64WithOptions(ref, kIOReturnSuccess, (io_user_reference_t *)values, count,
@@ -2685,6 +3151,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		outCount = 1;
 		break;
 	case kOP2FBSwapBegin:
+		op2_fb_begin_count++;
 		IOLockLock(fFB->fLock);
 		out[0] = ++fFB->fSwapID;
 		IOLockUnlock(fFB->fLock);
@@ -2695,11 +3162,16 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		bzero(rec, sizeof(rec));
 		if (args->structureInputDescriptor != NULL ||
 		    args->structureInputSize < 0x278) {
+			op2_fb_end_bad++;
+			if (args->structureInputDescriptor != NULL) {
+				op2_fb_end_desc++;
+			}
 			ret = kIOReturnBadArgument;
 			break;
 		}
 		uint32_t cplen = args->structureInputSize < sizeof(rec) ? (uint32_t)args->structureInputSize : (uint32_t)sizeof(rec);
 		memcpy(rec, args->structureInput, cplen);
+		op2_fb_end_ok++;
 		fFB->swap(rec);
 		break;
 	}
