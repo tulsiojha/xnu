@@ -2508,8 +2508,59 @@ AppleCLCD::present(const uint8_t *rec)
 									dst_row[x] = src_row[sx_coord];
 								}
 							} else {
-								for (int32_t x = 0; x < (int32_t)fWidth; x++) {
-									dst_row[x] = src_row[(uint32_t)(((uint64_t)x * s->width) / fWidth)];
+								/*
+								 * Point sampling throws away 60% of the
+								 * image here: 1242 -> 480 is a 2.59x
+								 * reduction, so the plain index below
+								 * reads one source pixel out of every
+								 * ~6.7 and the result looks soft and
+								 * jagged. A 2x2 box average is the
+								 * cheapest real low-pass -- four loads
+								 * and three adds per destination pixel,
+								 * no multiplies, no weights.
+								 *
+								 * Not bilinear: op2_blend_pixel() above
+								 * exists and was deliberately taken off
+								 * this path ("the per-frame CPU path must
+								 * not blend"), so anything added here has
+								 * to stay cheap. Gated by op2fb_box=1
+								 * until its cost has been measured, since
+								 * the post-handover phase is already
+								 * CPU-bound.
+								 */
+								static int32_t sBox = -1;
+								if (sBox < 0) {
+									uint32_t b = 0;
+									PE_parse_boot_argn("op2fb_box", &b, sizeof(b));
+									sBox = (b != 0) ? 1 : 0;
+								}
+								if (sBox != 0) {
+									uint32_t sy2 = (sy_coord + 1 < s->height)
+									    ? sy_coord + 1 : sy_coord;
+									const uint32_t *src_row2 =
+									    (const uint32_t *)(src + s->offset +
+									    (uint64_t)sy2 * s->bytesPerRow);
+									for (int32_t x = 0; x < (int32_t)fWidth; x++) {
+										uint32_t sx = (uint32_t)(((uint64_t)x * s->width) / fWidth);
+										uint32_t sx2 = (sx + 1 < s->width) ? sx + 1 : sx;
+										uint32_t p00 = src_row[sx];
+										uint32_t p01 = src_row[sx2];
+										uint32_t p10 = src_row2[sx];
+										uint32_t p11 = src_row2[sx2];
+										/* 4-way sum per 16-bit lane cannot carry into its neighbour */
+										uint32_t rb = ((p00 & 0x00FF00FFu) + (p01 & 0x00FF00FFu) +
+										    (p10 & 0x00FF00FFu) + (p11 & 0x00FF00FFu)) >> 2;
+										uint32_t ag = (((p00 >> 8) & 0x00FF00FFu) +
+										    ((p01 >> 8) & 0x00FF00FFu) +
+										    ((p10 >> 8) & 0x00FF00FFu) +
+										    ((p11 >> 8) & 0x00FF00FFu)) >> 2;
+										dst_row[x] = (rb & 0x00FF00FFu) |
+										    ((ag & 0x00FF00FFu) << 8);
+									}
+								} else {
+									for (int32_t x = 0; x < (int32_t)fWidth; x++) {
+										dst_row[x] = src_row[(uint32_t)(((uint64_t)x * s->width) / fWidth)];
+									}
 								}
 							}
 						}
