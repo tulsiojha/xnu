@@ -1449,6 +1449,87 @@ OP2DigitizerUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, 
 	return kIOReturnBadArgument;
 }
 
+/*
+ * Which selector is which, without trusting a header version.
+ *
+ * Our case labels came from a macOS IOHIDLibUserClientCommandCodes enum and
+ * this device runs iOS 12.2, so the mapping may be shifted. Rather than guess
+ * a second time (two layout guesses already cost a cycle each), log the ABI
+ * shape of every call: the scalar/structure counts differ per command, so one
+ * run names each selector regardless of which header applies.
+ *
+ * DeviceIsValid is 0-in / 2-out (bool*, uint64_t*), Open 0/0, Close 0/0,
+ * CreateQueue 2/1, GetElementCount 0/2, GetElements 1-in-struct/1-out-struct.
+ *
+ * Tally per selector and only print the first few, or the touch-post selector
+ * floods the 256 KiB ramoops ring and evicts the very lines we want.
+ */
+static uint32_t gOP2DigMethodCount[128];
+
+static void
+op2_dig_log_shape(const char *name, uint32_t selector,
+    IOExternalMethodArguments *arguments)
+{
+	uint32_t idx = (selector < 128) ? selector : 127;
+	uint32_t n = gOP2DigMethodCount[idx]++;
+
+	if (n >= 4) {
+		return;
+	}
+
+	IOLog("OP2 Digitizer: %s METHOD sel=%u n=%u in=%u out=%u sIn=%lu sOut=%lu\n",
+	    name, selector, n,
+	    (unsigned)arguments->scalarInputCount,
+	    (unsigned)arguments->scalarOutputCount,
+	    (unsigned long)arguments->structureInputSize,
+	    (unsigned long)arguments->structureOutputSize);
+
+	/* The scalar arguments name the command far more often than not. */
+	if (arguments->scalarInput && arguments->scalarInputCount) {
+		uint32_t k, lim = arguments->scalarInputCount < 4 ?
+		    arguments->scalarInputCount : 4;
+		IOLog("OP2 Digitizer: %s   in[%u] = %llu %llu %llu %llu\n", name, lim,
+		    lim > 0 ? arguments->scalarInput[0] : 0,
+		    lim > 1 ? arguments->scalarInput[1] : 0,
+		    lim > 2 ? arguments->scalarInput[2] : 0,
+		    lim > 3 ? arguments->scalarInput[3] : 0);
+		for (k = lim; k < arguments->scalarInputCount && k < 8; k++) {
+			IOLog("OP2 Digitizer: %s   in[%u] = %llu\n", name, k,
+			    arguments->scalarInput[k]);
+		}
+	}
+
+	/*
+	 * A structure payload identifies the command outright: a serialized
+	 * property dictionary is ASCII key/value, a HID report is binary. 60
+	 * bytes round-tripped by selector 2 is the one call backboardd makes
+	 * before it stops talking to us, so print the bytes instead of
+	 * theorising about them a third time.
+	 */
+	if (arguments->structureInput && arguments->structureInputSize) {
+		const uint8_t *p = (const uint8_t *)arguments->structureInput;
+		uint32_t len = (uint32_t)arguments->structureInputSize;
+		uint32_t off;
+
+		if (len > 64) {
+			len = 64;
+		}
+		for (off = 0; off < len; off += 16) {
+			uint32_t j, end = off + 16 < len ? off + 16 : len;
+			char line[16 * 3 + 1];
+			char *o = line;
+			for (j = off; j < end; j++) {
+				static const char hx[] = "0123456789abcdef";
+				*o++ = hx[p[j] >> 4];
+				*o++ = hx[p[j] & 0xf];
+				*o++ = ' ';
+			}
+			*o = '\0';
+			IOLog("OP2 Digitizer: %s   data+%02x: %s\n", name, off, line);
+		}
+	}
+}
+
 IOReturn
 OP2DigitizerUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
     IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
@@ -1456,17 +1537,49 @@ OP2DigitizerUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 	char name[32] = {0};
 	proc_selfname(name, sizeof(name));
 
+	op2_dig_log_shape(name, selector, arguments);
+
 	switch (selector) {
-	case 0: /* kIOHIDLibUserClientOpen */
-		IOLog("OP2 Digitizer: %s client open (selector 0)\n", name);
+	case 0: /* Open -- proven: 1 scalar in, no outputs (B247) */
+		/*
+		 * B247 settled the header question with the ABI shape: selector 0
+		 * arrives with in=1/out=0, selector 1 with in=1/out=0 and is
+		 * immediately followed by clientClose(), so 0=Open and 1=Close.
+		 * The "DeviceIsValid needs two outputs" theory was wrong; the
+		 * guarded fill below can therefore never fire. It is kept only
+		 * because writing nothing to a declared output buffer would hand
+		 * back stack garbage if a future caller ever declares one.
+		 */
+		if (arguments->scalarOutput && arguments->scalarOutputCount >= 2) {
+			arguments->scalarOutput[0] = 1; /* valid */
+			arguments->scalarOutput[1] = 0; /* no extra token */
+			IOLog("OP2 Digitizer: %s sel 0 answered valid=1\n", name);
+		}
+		IOLog("OP2 Digitizer: %s client open (selector 0, type %llu)\n",
+		    name, arguments->scalarInputCount ? arguments->scalarInput[0] : 0);
 		return kIOReturnSuccess;
 
-	case 1: /* kIOHIDLibUserClientClose */
+	case 1: /* Close -- proven: 1 scalar in, no outputs (B247) */
 		IOLog("OP2 Digitizer: %s client close (selector 1)\n", name);
 		return kIOReturnSuccess;
 
-	case 2: /* kIOHIDLibUserClientStop */
-		IOLog("OP2 Digitizer: %s client stop (selector 2)\n", name);
+	case 2: /* Unknown, and it is where backboardd goes quiet */
+		/*
+		 * B247: this arrives as in=2/out=0 with a 60-byte structure both
+		 * ways, and it is the last thing backboardd ever sends us - it
+		 * never reaches GetElementCount/GetElements (14/15) or any queue
+		 * selector, so no events can ever be consumed. It is NOT Close:
+		 * Close is selector 1, and ioupsd's call to it is what triggers
+		 * clientClose().
+		 *
+		 * Behaviour is deliberately unchanged here so this run isolates
+		 * the question. The shape log above dumps the 60 bytes, which
+		 * will name the command (ASCII keys => serialized properties,
+		 * binary => a report) and tell us whether the empty 60-byte
+		 * output buffer is what makes backboardd give up.
+		 */
+		IOLog("OP2 Digitizer: %s sel 2 (60-byte payload) - output not "
+		    "written\n", name);
 		return kIOReturnSuccess;
 
 	case 14: /* kIOHIDLibUserClientGetElementCount */
@@ -1527,8 +1640,14 @@ OP2DigitizerUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
 		return kIOReturnBadArgument;
 
 	default:
-		IOLog("OP2 Digitizer: %s method selector %u (inScalars %u, inStruct %lu)\n",
-		    name, selector, arguments->scalarInputCount, (unsigned long)arguments->structureInputSize);
+		/*
+		 * Unhandled selector. The shape line above already named it; say so
+		 * once more only for the first hit so a hot unknown selector cannot
+		 * evict the ring.
+		 */
+		if (selector < 128 && gOP2DigMethodCount[selector] == 1) {
+			IOLog("OP2 Digitizer: %s UNHANDLED selector %u\n", name, selector);
+		}
 		return kIOReturnSuccess;
 	}
 }
