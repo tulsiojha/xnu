@@ -94,6 +94,7 @@ private:
 	bool drawProbe(void);
 	bool pipeProbe(void);
 	bool stateProbe(void);
+	bool drawState(void);
 };
 
 #endif /* _OP2_GPU8916_H_ */

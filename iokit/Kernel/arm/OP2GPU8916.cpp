@@ -191,6 +191,7 @@ static struct {
 #define OP2_GPU_FLAG_IB     (1U << 7)   /* +128: C3 indirect buffer + flush  */
 #define OP2_GPU_FLAG_PIPE   (1U << 8)   /* +256: 3D block reachability sweep */
 #define OP2_GPU_FLAG_STATE  (1U << 9)   /* +512: C3/2b HLSQ state upload      */
+#define OP2_GPU_FLAG_DRAW   (1U << 10)  /* +1024: C3/2c minimal draw state    */
 
 /* ---- Adreno 306, kgsl_3d0_reg_memory (0x01c00000 + 0x10000) -------------- */
 /* vivo.dtb qcom,iommu@1f00000 qcom,iommu-secure-id; same value the reference
@@ -2306,6 +2307,258 @@ OP2GPU8916::stateProbe(void)
 	return gOP2C3S.landed == A306_S2_FENCES;
 }
 
+/* =========================================================================
+ * C3 step 2c -- the minimal draw state
+ *
+ * 2b proved the two mechanisms a draw needs: CP type-0 writes reach the PIPE
+ * window, and HLSQ accepts CP_LOAD_STATE. 2c programs the *state* those
+ * mechanisms will be used to program, in four groups, each closed by its own
+ * fence so the last landed fence names the group that stopped the CP.
+ *
+ * Deliberately no draw yet, and deliberately no render target: 2c answers
+ * "does the 3D register file accept a draw configuration", and a target would
+ * add RB_MRT[0].BUF_BASE, whose shift is the one field not yet settled (see
+ * docs/08). Everything here is a value that cannot fault if it is merely
+ * wrong -- tests off, blend off, one sample, no fetches.
+ *
+ * The values are freedreno's for a point with no vertex buffer, reduced to
+ * what a first pixel needs. Where a field's encoding is not yet pinned the
+ * value is 0 and the comment says so, rather than guessing a bitfield: 2c is
+ * about acceptance, and 2d/2e will correct the encodings that a pixel cares
+ * about.
+ * ========================================================================= */
+#define A306_D2_BASE            0xc3d20000U
+#define A306_D2_G1              (A306_D2_BASE + 1U)   /* GRAS/VSC      */
+#define A306_D2_G2              (A306_D2_BASE + 2U)   /* RB            */
+#define A306_D2_G3              (A306_D2_BASE + 3U)   /* PC/VFD        */
+#define A306_D2_G4              (A306_D2_BASE + 4U)   /* VPC/SP        */
+#define A306_D2_FENCES          4U
+/* Fence words 32..35: clear of C3S's 16..23 so both stay readable. */
+static const uint32_t kDrawFenceDw[A306_D2_FENCES] = { 32, 33, 34, 35 };
+
+#define A306_D2_FENCE_ALL       0x0000ffffU   /* "every group ran" */
+
+struct op2_c3_draw {
+	bool     ran;
+	uint32_t landed;
+	uint32_t fences[A306_D2_FENCES];
+	uint32_t rptr, wptr;
+	uint32_t meCntl;
+	uint32_t rbStatus;
+	uint32_t hwFault, intStatus, ahbError;
+} gOP2C3D;
+
+bool
+OP2GPU8916::drawState(void)
+{
+	gOP2C3D.ran = true;
+
+	/*
+	 * 2c sits on top of 2b: if the upload chain did not retire, the state
+	 * path is not ready and a failure here would be blamed on the draw
+	 * registers. Say so instead of producing a null result.
+	 */
+	if (gOP2C3S.landed != A306_S2_FENCES) {
+		IOLog("OP2 GPU8916 C3D: 2b landed %u/%u fences - not programming "
+		    "draw state\n", gOP2C3S.landed, A306_S2_FENCES);
+		return false;
+	}
+
+	uint32_t *ring = (uint32_t *)fRingVirt;
+	uint32_t *st32 = (uint32_t *)fStatusVirt;
+	uint32_t statusPhys = (uint32_t)fStatusPhys;
+	uint32_t w;
+
+	for (uint32_t i = 0; i < 48; i++) {
+		st32[i] = A306_FILL;
+	}
+	op2_flush_dcache((vm_offset_t)fStatusVirt, PAGE_SIZE);
+
+	/* Rewind, exactly as 2b does: CP_RB_RPTR is read-only. */
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+	IODelay(100);
+	op2_barrier();
+	(void)op2_gpu_rewind(fGPU);
+
+	/*
+	 * The template b313 proved: 16 sacrificial dwords (the line a rewind
+	 * loses) and then a type-0 primer, because the first packet the CP
+	 * executes after a rewind must be a type-0 register write.
+	 */
+	w = 0;
+	{
+		uint32_t i;
+		const uint32_t zero = 0;
+
+		for (i = 0; i < 3; i++) {
+			w = op2_c3_fence(ring, w, statusPhys,
+			    A306_S2_SCRATCH_DW, 0U);
+		}
+		{
+			const uint32_t v[4] = {
+				A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+			};
+			w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
+		}
+		{
+			const uint32_t v[2] = {
+				(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
+				    ((A306_INSTRLEN & 0xffU) << 24),
+				(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+				    ((A306_INSTRLEN & 0xffU) << 24),
+			};
+			w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, v, 2);
+		}
+		w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW, &zero, 1);
+	}
+
+	/* G1 -- geometry: clip, viewport, scissor, no polygon offset. */
+	{
+		const uint32_t clip = 0U;                 /* no user planes    */
+		/*
+		 * 64x64 target, y flipped the way GL wants it. Floats, because
+		 * GRAS_CL_VPORT_* is a float register (a3xx.xml).
+		 */
+		const uint32_t vp[6] = {
+			0x42000000U,   /* XOFFSET 32.0f */
+			0x42000000U,   /* XSCALE  32.0f */
+			0x42000000U,   /* YOFFSET 32.0f */
+			0xc2000000U,   /* YSCALE  -32.0f */
+			0x3f000000U,   /* ZOFFSET 0.5f  */
+			0x3f000000U,   /* ZSCALE  0.5f  */
+		};
+		const uint32_t scissor[2] = { 0U, 0x003f003fU };  /* 0,0..63,63 */
+		const uint32_t sc = 0U;                   /* no discard        */
+		const uint32_t su = 0U;                   /* offset off        */
+
+		w = op2_c3_type0(ring, w, 0x2040U, &clip, 1);
+		w = op2_c3_type0(ring, w, 0x2048U, vp, 6);
+		w = op2_c3_type0(ring, w, 0x2079U, scissor, 2);
+		w = op2_c3_type0(ring, w, 0x2072U, &sc, 1);
+		w = op2_c3_type0(ring, w, 0x2070U, &su, 1);
+	}
+	w = op2_c3_fence(ring, w, statusPhys, kDrawFenceDw[0], A306_D2_G1);
+
+	/* G2 -- render backend: no GMEM, one sample, no depth, no blend. */
+	{
+		/*
+		 * ENABLE_GMEM (bit 13) clear means BUF_BASE is a system memory
+		 * address, which is what removes binning and the resolve pass
+		 * from the first draw. ALPHA_TEST_FUNC stays NEVER (0).
+		 */
+		const uint32_t rc = 0U;
+		const uint32_t msaa = 0U;                 /* one sample        */
+		const uint32_t mrtc = 0x0f000000U;        /* COMPONENT_ENABLE  */
+		const uint32_t blend = 0U;
+		const uint32_t depth = 0U;                /* test off          */
+		const uint32_t stencil = 0U;              /* test off          */
+		const uint32_t woff = 0U;
+		const uint32_t zclamp[2] = { 0U, 0x3f800000U };  /* 0 .. 1.0f  */
+		const uint32_t bref[4] = { 0U, 0U, 0U, 0U };
+
+		w = op2_c3_type0(ring, w, 0x20c1U, &rc, 1);
+		w = op2_c3_type0(ring, w, 0x20c2U, &msaa, 1);
+		w = op2_c3_type0(ring, w, 0x20c4U, &mrtc, 1);   /* MRT0.CONTROL */
+		w = op2_c3_type0(ring, w, 0x20c7U, &blend, 1);  /* MRT0.BLEND   */
+		w = op2_c3_type0(ring, w, 0x2100U, &depth, 1);
+		w = op2_c3_type0(ring, w, 0x2104U, &stencil, 1);
+		w = op2_c3_type0(ring, w, 0x210eU, &woff, 1);
+		w = op2_c3_type0(ring, w, 0x2114U, zclamp, 2);
+		w = op2_c3_type0(ring, w, 0x20e4U, bref, 4);
+	}
+	w = op2_c3_fence(ring, w, statusPhys, kDrawFenceDw[1], A306_D2_G2);
+
+	/* G3 -- primitive assembly and the vertex fetch block (no fetches). */
+	{
+		const uint32_t reuse = 0x0000000bU;       /* fd3_draw.c        */
+		/*
+		 * PRIMTYPE uses the same enum as the PM4 VGT_DRAW_INITIATOR,
+		 * so 9 is POINTLIST; 2d sends the same number in the packet.
+		 */
+		const uint32_t prim = 9U;
+		const uint32_t restart = 0xffffffffU;
+		const uint32_t vfd = 0U;                  /* no fetches        */
+		const uint32_t bounds[4] = { 0U, 0U, 0U, 0U };  /* min,max,inst,off */
+
+		w = op2_c3_type0(ring, w, 0x21eaU, &reuse, 1);
+		w = op2_c3_type0(ring, w, 0x21ecU, &prim, 1);
+		w = op2_c3_type0(ring, w, 0x21edU, &restart, 1);
+		w = op2_c3_type0(ring, w, 0x2240U, &vfd, 1);
+		w = op2_c3_type0(ring, w, 0x2242U, bounds, 4);
+	}
+	w = op2_c3_fence(ring, w, statusPhys, kDrawFenceDw[2], A306_D2_G3);
+
+	/* G4 -- varyings and the shader's private memory windows. */
+	{
+		const uint32_t cyl[2] = { 0U, 0U };
+		const uint32_t pvt[3] = { 0U, 0U, 0U };
+
+		w = op2_c3_type0(ring, w, 0x228aU, cyl, 2);
+		w = op2_c3_type0(ring, w, 0x22d6U, pvt, 3);   /* SP_VS_PVT_MEM */
+		w = op2_c3_type0(ring, w, 0x22e4U, pvt, 3);   /* SP_FS_PVT_MEM */
+	}
+	w = op2_c3_fence(ring, w, statusPhys, kDrawFenceDw[3], A306_D2_G4);
+
+	op2_flush_dcache((vm_offset_t)fRingVirt, A306_RB_BYTES);
+	op2_barrier();
+
+	IOLog("OP2 GPU8916 C3D: submitting %u dwords (2c state, 4 groups)\n",
+	    w);
+
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+	IODelay(100);
+	op2_barrier();
+	op2_wr(fGPU, AXXX_CP_RB_WPTR, w);
+	IODelay(100);
+	op2_barrier();
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, 0);
+	IODelay(100);
+	op2_barrier();
+
+	for (uint32_t i = 0; i < 300; i++) {
+		op2_flush_dcache((vm_offset_t)fStatusVirt, 256);
+		if (st32[kDrawFenceDw[A306_D2_FENCES - 1]] == A306_D2_G4) {
+			break;
+		}
+		IODelay(1000);
+	}
+
+	gOP2C3D.landed = 0;
+	for (uint32_t i = 0; i < A306_D2_FENCES; i++) {
+		gOP2C3D.fences[i] = st32[kDrawFenceDw[i]];
+		if (gOP2C3D.fences[i] == A306_D2_BASE + 1U + i) {
+			gOP2C3D.landed++;
+		}
+	}
+	gOP2C3D.rptr = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+	gOP2C3D.wptr = op2_rd(fGPU, AXXX_CP_RB_WPTR);
+	gOP2C3D.meCntl = op2_rd(fGPU, AXXX_CP_ME_CNTL);
+	gOP2C3D.rbStatus = op2_rd(fGPU, A3XX_RBBM_STATUS);
+	gOP2C3D.hwFault = op2_rd(fGPU, A3XX_CP_HW_FAULT);
+	gOP2C3D.intStatus = op2_rd(fGPU, A3XX_RBBM_INT_0_STATUS);
+	gOP2C3D.ahbError = op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS);
+
+	IOLog("OP2 GPU8916 C3D: groups %u/%u gras=0x%08x rb=0x%08x pc=0x%08x "
+	    "vpc=0x%08x\n",
+	    gOP2C3D.landed, A306_D2_FENCES, gOP2C3D.fences[0],
+	    gOP2C3D.fences[1], gOP2C3D.fences[2], gOP2C3D.fences[3]);
+	IOLog("OP2 GPU8916 C3D: RPTR=%u WPTR=%u ME_CNTL=0x%08x RBBM=0x%08x "
+	    "HW_FAULT=0x%08x INT0=0x%08x AHB_ERR=0x%08x\n",
+	    gOP2C3D.rptr, gOP2C3D.wptr, gOP2C3D.meCntl, gOP2C3D.rbStatus,
+	    gOP2C3D.hwFault, gOP2C3D.intStatus, gOP2C3D.ahbError);
+
+	if (gOP2C3D.landed == A306_D2_FENCES) {
+		IOLog("OP2 GPU8916 C3D: the 3D register file accepts a draw "
+		    "configuration - VSC/GRAS, RB, PC/VFD and VPC/SP all took "
+		    "their state through CP type-0\n");
+	} else {
+		IOLog("OP2 GPU8916 C3D: stopped after %u of 4 groups - the first "
+		    "missing fence names the block\n", gOP2C3D.landed);
+	}
+
+	return gOP2C3D.landed == A306_D2_FENCES;
+}
+
 /*
  * RBBM_STATUS names *which* block is busy, which is the cheapest way to see
  * how far into the 3D pipe a packet got. Bit 0 is "always on", i.e. idle;
@@ -2993,6 +3246,13 @@ OP2GPU8916::start(IOService *provider)
 			 */
 			if (fFlags & OP2_GPU_FLAG_STATE) {
 				stateProbe();
+			}
+			/*
+			 * 2c programs the draw state on top of 2b's upload
+			 * chain, and refuses on its own if that did not retire.
+			 */
+			if (fFlags & OP2_GPU_FLAG_DRAW) {
+				drawState();
 			}
 		}
 	} else {
