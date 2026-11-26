@@ -1742,6 +1742,13 @@ OP2GPU8916::ringStart(void)
 #define A306_S2_FS_CONST            (A306_S2_BASE + 8U)
 #define A306_S2_FENCES              8U
 /*
+ * No head pad. b309 wrote one 64-byte line of CP_NOP at the head and the CP
+ * stopped dead at the packet after it (0/8 fences, RPTR stuck at 48) -- the
+ * same signature b307 got from its 16-dword pad, which is how we know the pad
+ * is the fault rather than its position. The stream now starts at the
+ * pointer the CP reports after the rewind instead; see stateProbe().
+ */
+/*
  * Fence dword offsets in the status page. Kept clear of dwords 0-15: b305 put
  * fences at 0 and 4 and both read back as the fill while the six at 5-10 landed,
  * which in-order execution says cannot happen unless those two words were
@@ -1963,25 +1970,51 @@ OP2GPU8916::stateProbe(void)
 	op2_barrier();
 	gOP2C3S.rptrBeforeRewind = op2_gpu_rewind(fGPU);
 	gOP2C3S.rptrAfterRewind = op2_rd(fGPU, AXXX_CP_RB_RPTR);
-	w = 0;
+
+	/*
+	 * b308 measured this, and it is the useful half of the answer: the
+	 * rewind took, and the ME still began at dword 16.
+	 *
+	 * The proof that the rewind took is fence 2. Before the fix the CP
+	 * resumed at 11 and fence 2 -- which sits at ring dwords 13..15 --
+	 * landed every time. In b308 it did not: everything inside dwords 0..15
+	 * was lost, and CP_RB_RPTR read 16 after the rewind. 16 dwords is one
+	 * 64-byte ring line, so the sequence is: the pointer really does go to
+	 * 0, the PFP prefetches the first line while the ME is halted, and the
+	 * ME then starts at the next line boundary. The prefetch consumed the
+	 * line without executing it.
+	 *
+	 * b309 tried to absorb that line with a 16-dword CP_NOP pad and wedged
+	 * the CP instead: 0/8 fences, RPTR stuck at 48, ME busy. That is the
+	 * same signature b307 produced with its pad, so the pad is the fault,
+	 * not its position -- a multi-dword CP_NOP at the head of a stream
+	 * stops this CP dead. Do not reintroduce it in any size.
+	 *
+	 * So do the obvious thing instead of a workaround: start the stream at
+	 * the pointer the CP will actually use. `rptrAfterRewind` is that
+	 * number, measured in this boot rather than assumed, and dwords below
+	 * it keep the ring's CP_NOP filler. Nothing is skipped because nothing
+	 * is written before the start.
+	 */
+	w = gOP2C3S.rptrAfterRewind;
+	if (w >= A306_RB_DWORDS - 256U) {
+		IOLog("OP2 GPU8916 C3S: rewind left RPTR at %u - refusing to "
+		    "build a stream there\n", w);
+		return false;
+	}
 
 	gOP2C3S.ringStart = w;
 
-	IOLog("OP2 GPU8916 C3S: rewind: RPTR %u -> %u (RB_CNTL=0x%08x)%s\n",
+	IOLog("OP2 GPU8916 C3S: rewind: RPTR %u -> %u (RB_CNTL=0x%08x), "
+	    "stream starts at %u\n",
 	    gOP2C3S.rptrBeforeRewind, gOP2C3S.rptrAfterRewind,
-	    op2_rd(fGPU, AXXX_CP_RB_CNTL),
-	    (gOP2C3S.rptrAfterRewind == 0) ? "" :
-	    " - REWIND DID NOT TAKE, the stream will start at that offset");
+	    op2_rd(fGPU, AXXX_CP_RB_CNTL), w);
 
 	/*
-	 * b305-b307 lost the first two fences of every re-armed stream and the
-	 * cause was the no-op rewind above: the stream executed from the CP's
-	 * position (11, where C3 step 1 stopped) instead of from dword 0. With
-	 * CP_RB_RPTR_WR the whole stream should run, so fence 0 landing is now
-	 * the *expected* result and the old "first two fences are unavailable"
-	 * workaround is gone. If fences 0 and 1 are lost again, `rptrBefore`
-	 * above says whether the rewind took, which separates the two cases
-	 * that were indistinguishable before.
+	 * b305-b307 lost the first two fences of every re-armed stream because
+	 * the rewind was a no-op; the residue was the prefetched line, which
+	 * starting at the CP's own pointer avoids entirely. Every fence should
+	 * land now, so 8/8 is the expected result.
 	 */
 
 	/*
