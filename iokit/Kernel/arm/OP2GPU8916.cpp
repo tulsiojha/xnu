@@ -3463,6 +3463,87 @@ OP2GPU8916::drawSysmem(void)
 	}
 	op2_flush_dcache((vm_offset_t)fStatusVirt, PAGE_SIZE);
 
+	/*
+	 * THE CANARY. Two dwords of primer and one fence, appended exactly the
+	 * way every step below appends, and nothing else. It exists because
+	 * b316/b317/b318 each spent a whole boot proving only that the *first*
+	 * thing they submitted never ran, and a ladder whose step 0 fails
+	 * cannot say whether that is the ring or the 3D state.
+	 *
+	 * A canary that lands makes every later 0-fence a statement about the
+	 * stream's contents. A canary that fails stops the ladder here, and
+	 * the one line says the mechanism is still wrong -- which is a
+	 * different experiment, not another register.
+	 *
+	 * It uses fence dw 72, clear of the steps' 48..68 and the
+	 * confirmation's 69..71, and its own value band so it cannot be
+	 * mistaken for a step's.
+	 */
+	{
+		const uint32_t canaryDw = 72U;
+		const uint32_t canaryVal = A306_D4_BASE + 100U;
+		uint32_t w, idle, start, rpBefore, rpAfter;
+
+		idle = op2_gpu_idle(fGPU, 100);
+		start = op2_gpu_ring_append(fGPU, 8U, &rpBefore);
+		if (start == ~0U) {
+			IOLog("OP2 GPU8916 C3Y: canary: no room in the ring - "
+			    "not drawing\n");
+			return false;
+		}
+		{
+			const uint32_t zero = 0;
+
+			w = op2_c3_type0(ring + start, 0U,
+			    A3XX_CP_SCRATCH_REG0_DW, &zero, 1);
+		}
+		w = op2_c3_fence(ring + start, w, statusPhys, canaryDw,
+		    canaryVal);
+
+		/*
+		 * Submitted by hand rather than through op2_c3_sysmem_run: that
+		 * helper waits on fenceDw0 + 2, and the canary has exactly one
+		 * fence, so borrowing it would spend 300 ms waiting for a word
+		 * that was never going to be written.
+		 */
+		op2_flush_dcache((vm_offset_t)ring, A306_RB_BYTES);
+		op2_barrier();
+		op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+		IODelay(100);
+		op2_barrier();
+		op2_wr(fGPU, AXXX_CP_RB_WPTR, start + w);
+		IODelay(100);
+		op2_barrier();
+		op2_wr(fGPU, AXXX_CP_ME_CNTL, 0);
+		IODelay(100);
+		op2_barrier();
+
+		for (uint32_t i = 0; i < 50 && st32[canaryDw] != canaryVal; i++) {
+			op2_flush_dcache((vm_offset_t)st32, 512);
+			IODelay(1000);
+		}
+		op2_flush_dcache((vm_offset_t)st32, 512);
+		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+
+		IOLog("OP2 GPU8916 C3Y: canary (primer + 1 fence at %u): "
+		    "idle=%u rptr %u->%u wptr=%u fence=%s (0x%08x vs 0x%08x)\n",
+		    start, idle, rpBefore, rpAfter,
+		    op2_rd(fGPU, AXXX_CP_RB_WPTR),
+		    (st32[canaryDw] == canaryVal) ? "LANDED" : "MISSING",
+		    st32[canaryDw], canaryVal);
+
+		if (st32[canaryDw] != canaryVal) {
+			IOLog("OP2 GPU8916 C3Y: the ring still will not take a "
+			    "submission, so the ladder would measure the ring "
+			    "and not the 3D pipe. fault=0x%08x int0=0x%08x "
+			    "me=0x%08x - not drawing\n",
+			    op2_rd(fGPU, A3XX_CP_HW_FAULT),
+			    op2_rd(fGPU, A3XX_RBBM_INT_0_STATUS),
+			    op2_rd(fGPU, AXXX_CP_ME_CNTL));
+			return false;
+		}
+	}
+
 	IOLog("OP2 GPU8916 C3Y: ladder: %u steps, targets 0x%08x + %u KiB "
 	    "each, predicted pixel dw %u\n",
 	    A306_D4_STEPS, tgtBase, (unsigned)(A306_D4_TGT_STRIDE / 1024U),
