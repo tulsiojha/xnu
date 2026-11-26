@@ -193,6 +193,13 @@ static struct {
 #define OP2_GPU_FLAG_STATE  (1U << 9)   /* +512: C3/2b HLSQ state upload      */
 #define OP2_GPU_FLAG_DRAW   (1U << 10)  /* +1024: C3/2c minimal draw state    */
 #define OP2_GPU_FLAG_POINT  (1U << 11)  /* +2048: C3/2d CP_DRAW_INDX          */
+/*
+ * +4096: C3/2e, the sysmem draw ladder. Subsumes 2d -- its step 0 *is* 2d's
+ * stream -- so the two are not meant to be enabled together: 2d runs first
+ * and a wedge there would eat the ladder. b316 uses op2_gpu=6143 (everything
+ * up to 2c, plus this).
+ */
+#define OP2_GPU_FLAG_SYSMEM (1U << 12)  /* +4096: C3/2e sysmem draw ladder   */
 
 /* ---- Adreno 306, kgsl_3d0_reg_memory (0x01c00000 + 0x10000) -------------- */
 /* vivo.dtb qcom,iommu@1f00000 qcom,iommu-secure-id; same value the reference
@@ -2925,6 +2932,548 @@ OP2GPU8916::drawPoint(void)
 	return gOP2C3P.redAt != ~0U;
 }
 
+/* =========================================================================
+ * C3 step 2e -- the sysmem draw, as a ladder (b316)
+ *
+ * 2d asked the pipe to produce a pixel and looked for it. That is the right
+ * question and the wrong experiment, because it can only answer "yes" or
+ * "something is missing" -- and the missing thing could be any of six
+ * registers. This step keeps the measurement and removes the ambiguity: seven
+ * draws in one boot, each one register group apart, each read back before the
+ * next one is built. The first draw that leaves a pixel names the group.
+ *
+ * Two things made the list of suspects concrete rather than speculative.
+ *
+ * **mesa has this exact path.** `fd3_emit_sysmem_prep()` (fd3_gmem.c:750) is
+ * freedreno's "for rendering directly to system memory" setup -- the same
+ * bypassed target 2d was reconstructing by hand -- and it writes four
+ * registers 2d never did:
+ *
+ *   RB_FRAME_BUFFER_DIMENSION (0x0ce0)   the target's width and height
+ *   GRAS_SC_SCREEN_SCISSOR_TL/BR (0x2074) the *screen* scissor, not the window
+ *                                        one; a different register pair
+ *   RB_RENDER_CONTROL.BIN_WIDTH          the pitch, packed at bit 4 (shr 5)
+ *   SP_FS_IMAGE_OUTPUT (0x22f4)          the format the FS's output is in
+ *
+ * A stale zero in any of them is a silent no-op, and the RB deriving its tile
+ * walk from a zero-sized framebuffer is exactly "the draw retired and nothing
+ * reached the target". The screen scissor is the sharpest of the four: 2c wrote
+ * the *window* scissor and left the screen scissor at reset, and reset is a
+ * 1x1 box at the origin -- which scissor is applied where is not documented,
+ * so a point at (32,32) can be discarded by a register nobody wrote.
+ *
+ * **2c wrote a primtype into the wrong field.** PC_PRIM_VTX_CNTL (0x21ec) has
+ * no PRIMTYPE field at all (a3xx.xml): its low five bits are STRIDE_IN_VPC.
+ * 2c's G3 wrote 9 there, meaning "POINTLIST", which the block reads as "the
+ * varyings are 9 dwords apart". The primitive type belongs in
+ * VGT_DRAW_INITIATOR, inside the draw packet, where 2d already puts it. With no
+ * varyings at all the correct value is 0.
+ *
+ * **The half-pixel.** fd3 emits XOFFSET(translate - 0.5) (fd3_emit.c:707), and
+ * that is not cosmetic: with translate 32 and a point at NDC 0 the vertex lands
+ * at exactly 32.0, which is a pixel *corner*, so which of four pixels it covers
+ * depends on a rounding rule nobody has read. At 31.5 it lands on the centre of
+ * pixel 31 and the prediction becomes exact. 2d's "red at dw 2080" was a coin
+ * flip between 2015, 2016, 2079 and 2080 -- and if the pixel had landed at 2079
+ * the scan would have reported a hit at a surprising offset and BUF_BASE's
+ * encoding would have taken the blame. The ladder's step 1 removes that trap
+ * before any register is added.
+ *
+ * **BUF_BASE is settled, and not by argument.** fd3_gmem.c:128-132 writes the
+ * register through `OUT_RELOC` -- the raw address -- whenever the target is a
+ * real surface, and uses the (addr>>5)<<4 packing only for a GMEM offset or a
+ * dummy target. The sysmem path is the raw branch. So 2d's 64 KiB scan is no
+ * longer a search for the encoding; it is a check on a prediction, and the
+ * prediction is "row 31, column 31, dw 2015".
+ *
+ * The ladder, cumulative, cheapest first. Every step is one hypothesis:
+ *
+ *   0  b315 verbatim                        -- the control; if this works, 2d
+ *                                              was already right and the rest
+ *                                              is confirmation
+ *   1  + viewport at the pixel centre       -- the corner-rounding trap
+ *   2  + RB_FRAME_BUFFER_DIMENSION 64x64    -- the RB's tile walk
+ *   3  + SCREEN_SCISSOR + BIN_WIDTH         -- the other scissor, and the pitch
+ *   4  + PC_PRIM_VTX_CNTL.STRIDE_IN_VPC = 0 -- 2c's primtype in the wrong field
+ *   5  + VPC_ATTR/VPC_PACK + FS IMAGE_OUTPUT-- does VPC have threads per vertex
+ *   6  + CP_EVENT_WRITE(HLSQ_FLUSH)         -- fd3 emits it unconditionally; it
+ *                                              is last because it is the only
+ *                                              step that can wedge the pipe
+ *
+ * A step that lands a pixel stops the ladder, and then one more draw repeats
+ * *that* step's state into a fresh target at a different address, predicting
+ * dw 2015. A prediction that comes true is the difference between "we saw a
+ * number" and "the register means what we think it means".
+ *
+ * Reading the log, in order:
+ *
+ *   C3Y: step N/7 <what it adds>: fences a/2 changed K red DW
+ *   C3Y: FIRST PIXEL at step N -- <what it adds>
+ *   C3Y: confirm: fences a/2 changed K red DW (predicted 2015)
+ *   C3Y: CONFIRMED -- the pipe renders to system memory at the address we
+ *        wrote, into the pixel the viewport says
+ * ========================================================================= */
+
+/*
+ * The registers this step adds, all resolved by name from a3xx.xml.
+ *
+ * RB_FRAME_BUFFER_DIMENSION is at 0x0ce0 -- *below* the pipe window. That is
+ * not a licence to write it with the CPU: the pipe window is only where CPU
+ * writes reset the SoC, and this file's rule is that the 3D state goes through
+ * CP type-0 regardless. The CP addresses the whole register space, which is how
+ * freedreno writes this one too (from its gmem ring).
+ */
+#define A3XX_RB_FRAME_BUFFER_DIMENSION  (0x0ce0U)
+#define A3XX_GRAS_SC_SCREEN_SCISSOR_TL  (0x2074U)
+#define A3XX_VPC_ATTR_DW                (0x2280U)
+#define A3XX_SP_FS_IMAGE_OUTPUT_REG     (0x22f4U)
+
+/* VGT event 7 = HLSQ_FLUSH (adreno_pm4.xml, A3XX-A4XX). */
+#define CP_EVENT_HLSQ_FLUSH             7U
+
+#define A306_D4_BASE            0xc3d40000U
+#define A306_D4_STEPS           7U
+#define A306_D4_FENCE_DW0       48U     /* 2 per step: 48..61, confirm 62/63 */
+#define A306_D4_TGT_STRIDE      65536U  /* one 64 KiB window per step        */
+#define A306_D4_TGTS            (A306_D4_STEPS + 1U)
+#define A306_D4_ALLOC           (A306_D4_TGTS * A306_D4_TGT_STRIDE)
+#define A306_D4_WINDOW_DW       (A306_D4_TGT_STRIDE / 4U)
+/* 31.5f: fd3's translate - 0.5, i.e. the centre of pixel 31. */
+#define A306_D4_HALF            0x41fc0000U
+#define A306_D4_FBDIM           (A306_TGT_W | (A306_TGT_H << 14))
+#define A306_D4_VPC_ATTR        ((1U << 12) | (1U << 28))  /* THRDASSIGN, LMSIZE */
+#define A306_D4_BIN_WIDTH       (((A306_TGT_W >> 5) & 0xffU) << 4)
+/*
+ * Row 31, column 31: the point is at the centre of pixel (31,31), pitch 64
+ * dwords. Only used to judge a hit; the scan itself does not depend on it.
+ */
+#define A306_D4_CENTRE_DW       (31U * (A306_TGT_PITCH / 4U) + 31U)
+
+static const char *const kOP2D4What[A306_D4_STEPS] = {
+	"b315 verbatim",
+	"+ viewport at the pixel centre",
+	"+ RB_FRAME_BUFFER_DIMENSION",
+	"+ SCREEN_SCISSOR + BIN_WIDTH",
+	"+ PC_PRIM_VTX_CNTL.STRIDE_IN_VPC=0",
+	"+ VPC_ATTR/VPC_PACK + FS IMAGE_OUTPUT",
+	"+ HLSQ_FLUSH before the draw",
+};
+
+struct op2_c3_sysmem {
+	bool     ran;
+	uint32_t firstPixel;    /* step that first produced a pixel, ~0 none */
+	uint32_t attempted;
+	uint32_t hits[A306_D4_STEPS];
+	uint32_t redAt[A306_D4_STEPS];
+	uint32_t landed[A306_D4_STEPS];
+	uint32_t confirmLanded;
+	uint32_t confirmHits;
+	uint32_t confirmRedAt;
+} gOP2C3Y;
+
+/*
+ * One step's stream: the b313 head template, then the step's register groups,
+ * then the draw. Shared by the ladder and by the confirmation draw so that
+ * "the same state at a different address" is literally the same code.
+ *
+ * `step` is cumulative: everything a lower-numbered step added is still written
+ * by this one. The register file persists between submissions, so a step that
+ * omits its predecessor's writes would still inherit them -- but writing them
+ * again keeps each step readable on its own, which is what makes the log
+ * quotable.
+ */
+static uint32_t
+op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
+    uint32_t tgtPhys, uint32_t preDw, uint32_t postDw, uint32_t preVal,
+    uint32_t postVal)
+{
+	uint32_t w = 0;
+
+	/* b313's head, verbatim: the dead line, then a type-0 primer. */
+	{
+		uint32_t i;
+		const uint32_t zero = 0;
+
+		for (i = 0; i < 3; i++) {
+			w = op2_c3_fence(ring, w, statusPhys,
+			    A306_S2_SCRATCH_DW, 0U);
+		}
+		{
+			const uint32_t v[4] = {
+				A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+			};
+			w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
+		}
+		{
+			const uint32_t v[2] = {
+				(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
+				    ((A306_INSTRLEN & 0xffU) << 24),
+				(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+				    ((A306_INSTRLEN & 0xffU) << 24),
+			};
+			w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, v, 2);
+		}
+		w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW, &zero, 1);
+	}
+
+	/*
+	 * Step 1 -- the viewport, at the pixel centre. 64x64, y flipped the way
+	 * GL wants it, z mapped 0..1. Emitted again by every later step because
+	 * the values are identical, so it costs nothing to keep the stream
+	 * self-describing.
+	 */
+	if (step >= 1U) {
+		const uint32_t vp[6] = {
+			A306_D4_HALF, 0x42000000U,   /* XOFFSET 31.5, XSCALE 32 */
+			A306_D4_HALF, 0xc2000000U,   /* YOFFSET 31.5, YSCALE -32 */
+			0x3f000000U, 0x3f000000U,    /* ZOFFSET/ZSCALE 0.5 */
+		};
+
+		w = op2_c3_type0(ring, w, 0x2048U, vp, 6);
+	}
+
+	/* Step 2 -- how big the target is, which the RB cannot guess. */
+	if (step >= 2U) {
+		const uint32_t v = A306_D4_FBDIM;
+
+		w = op2_c3_type0(ring, w, A3XX_RB_FRAME_BUFFER_DIMENSION, &v, 1);
+	}
+
+	/* Step 3 -- the screen scissor (2c wrote the window one) and the pitch. */
+	if (step >= 3U) {
+		const uint32_t v[2] = { 0U, 0x003f003fU };
+
+		w = op2_c3_type0(ring, w, A3XX_GRAS_SC_SCREEN_SCISSOR_TL, v, 2);
+	}
+
+	/*
+	 * The base -- 2d's eight consecutive RB registers, with BIN_WIDTH folded
+	 * in at step 3 because RB_RENDER_CONTROL is one of them and a separate
+	 * write before this packet would be overwritten by it.
+	 */
+	{
+		const uint32_t rbrc = (step >= 3U) ? A306_D4_BIN_WIDTH : 0U;
+		const uint32_t v[8] = {
+			A306_RB_MODE_BYPASS,          /* 0x20c0 MODE_CONTROL */
+			rbrc,                         /* 0x20c1 RENDER_CNTL   */
+			0U,                           /* 0x20c2 MSAA_CONTROL  */
+			0U,                           /* 0x20c3 ALPHA_REF     */
+			A306_MRT0_CONTROL,            /* 0x20c4 MRT0.CONTROL  */
+			A306_MRT0_BUF_INFO,           /* 0x20c5 MRT0.BUF_INFO */
+			tgtPhys,                      /* 0x20c6 MRT0.BUF_BASE */
+			0U,                           /* 0x20c7 MRT0.BLEND    */
+		};
+
+		w = op2_c3_type0(ring, w, 0x20c0U, v, 8);
+	}
+
+	/* Step 4 -- the field 2c put a primtype in. No varyings, so stride 0. */
+	if (step >= 4U) {
+		const uint32_t v = 0U;
+
+		w = op2_c3_type0(ring, w, 0x21ecU, &v, 1);
+	}
+
+	/* Step 5 -- VPC's thread assignment, and the format the FS writes. */
+	if (step >= 5U) {
+		const uint32_t vpc[2] = { A306_D4_VPC_ATTR, 0U };
+		const uint32_t img = 8U;   /* RB_R8G8B8A8_UNORM */
+
+		w = op2_c3_type0(ring, w, A3XX_VPC_ATTR_DW, vpc, 2);
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_IMAGE_OUTPUT_REG, &img, 1);
+	}
+
+	/*
+	 * 2d's fragment-stage and point-size writes. Part of the control, not a
+	 * step: without SP_FS_MRT[0] the shader's r0 had nowhere to go, and a
+	 * point of size 0 is no pixels at all.
+	 */
+	{
+		const uint32_t out = (63U << 8);
+		const uint32_t mrt[4] = { 0U, 0U, 0U, 0U };
+		const uint32_t pt[2] = { 0x00100010U, 0x00000010U };
+
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &out, 1);
+		w = op2_c3_type0(ring, w, 0x22f0U, mrt, 4);
+		w = op2_c3_type0(ring, w, 0x2068U, pt, 2);
+	}
+
+	w = op2_c3_fence(ring, w, statusPhys, preDw, preVal);
+
+	/* Step 6 -- the flush fd3 emits before every draw. Last: it can wedge. */
+	if (step >= 6U) {
+		ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 1);
+		ring[w++] = CP_EVENT_HLSQ_FLUSH;
+	}
+
+	/* The draw: one point, auto-indexed, three payload dwords. */
+	ring[w++] = cp_type3_packet(CP_DRAW_INDX_OP, 3);
+	ring[w++] = 0U;                    /* viz query info      */
+	ring[w++] = A306_DI_ONE_POINT;     /* VGT_DRAW_INITIATOR  */
+	ring[w++] = 1U;                    /* NumIndices          */
+
+	w = op2_c3_fence(ring, w, statusPhys, postDw, postVal);
+
+	return w;
+}
+
+/*
+ * Publish one stream and wait for its last fence. Returns 1 if the draw's own
+ * fence landed, 0 if only the one before it did (the draw stopped the pipe),
+ * and ~0 if neither did (the state did).
+ */
+static uint32_t
+op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
+    uint32_t w, uint32_t preDw, uint32_t postDw, uint32_t preVal,
+    uint32_t postVal)
+{
+	op2_flush_dcache((vm_offset_t)ring, A306_RB_BYTES);
+	op2_barrier();
+
+	op2_wr(gpu, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+	IODelay(100);
+	op2_barrier();
+	op2_wr(gpu, AXXX_CP_RB_WPTR, w);
+	IODelay(100);
+	op2_barrier();
+	op2_wr(gpu, AXXX_CP_ME_CNTL, 0);
+	IODelay(100);
+	op2_barrier();
+
+	/*
+	 * Wait on the draw's own fence and nothing else. Breaking out on the
+	 * pre-fence would read the target before the draw had run, which is the
+	 * one way to turn a slow pipe into a false "nothing rendered".
+	 */
+	for (uint32_t i = 0; i < 300; i++) {
+		op2_flush_dcache((vm_offset_t)st32, 512);
+		if (st32[postDw] == postVal) {
+			break;
+		}
+		IODelay(1000);
+	}
+	op2_flush_dcache((vm_offset_t)st32, 512);
+
+	if (st32[postDw] == postVal) {
+		return 1U;
+	}
+	return (st32[preDw] == preVal) ? 0U : ~0U;
+}
+
+/* Count what the GPU changed in one window, and find the first red dword. */
+static void
+op2_c3_sysmem_scan(const uint32_t *buf, uint32_t dwords, uint32_t *hits,
+    uint32_t *redAt, uint32_t *firstOff, uint32_t *firstVal)
+{
+	*hits = 0;
+	*redAt = ~0U;
+	*firstOff = ~0U;
+	*firstVal = 0U;
+
+	for (uint32_t i = 0; i < dwords; i++) {
+		if (buf[i] == A306_TGT_PATTERN) {
+			continue;
+		}
+		if (*hits == 0U) {
+			*firstOff = i;
+			*firstVal = buf[i];
+		}
+		if (buf[i] == A306_TGT_RED && *redAt == ~0U) {
+			*redAt = i;
+		}
+		(*hits)++;
+	}
+}
+
+bool
+OP2GPU8916::drawSysmem(void)
+{
+	gOP2C3Y.ran = true;
+	gOP2C3Y.firstPixel = ~0U;
+	gOP2C3Y.attempted = 0;
+
+	if (gOP2C3D.landed != A306_D2_FENCES) {
+		IOLog("OP2 GPU8916 C3Y: 2c landed %u/%u groups - not drawing\n",
+		    gOP2C3D.landed, A306_D2_FENCES);
+		return false;
+	}
+
+	if (fLadVirt == NULL) {
+		fLadVirt = IOMallocContiguous(A306_D4_ALLOC, PAGE_SIZE,
+		    &fLadPhys);
+		if (fLadVirt == NULL) {
+			IOLog("OP2 GPU8916 C3Y: ladder alloc failed (%u bytes)\n",
+			    (unsigned)A306_D4_ALLOC);
+			return false;
+		}
+	}
+
+	uint32_t *lad = (uint32_t *)fLadVirt;
+	for (uint32_t i = 0; i < A306_D4_ALLOC / 4U; i++) {
+		lad[i] = A306_TGT_PATTERN;
+	}
+	op2_flush_dcache((vm_offset_t)fLadVirt, A306_D4_ALLOC);
+
+	uint32_t *ring = (uint32_t *)fRingVirt;
+	uint32_t *st32 = (uint32_t *)fStatusVirt;
+	uint32_t statusPhys = (uint32_t)fStatusPhys;
+	uint32_t tgtBase = (uint32_t)fLadPhys;
+
+	/* Fences for this step live at 48..63, so clear well past them. */
+	for (uint32_t i = 0; i < 96; i++) {
+		st32[i] = A306_FILL;
+	}
+	op2_flush_dcache((vm_offset_t)fStatusVirt, PAGE_SIZE);
+
+	IOLog("OP2 GPU8916 C3Y: ladder: %u steps, targets 0x%08x + %u KiB "
+	    "each, predicted pixel dw %u\n",
+	    A306_D4_STEPS, tgtBase, (unsigned)(A306_D4_TGT_STRIDE / 1024U),
+	    (unsigned)A306_D4_CENTRE_DW);
+
+	for (uint32_t step = 0; step < A306_D4_STEPS; step++) {
+		uint32_t tgtPhys = tgtBase + step * A306_D4_TGT_STRIDE;
+		uint32_t preDw = A306_D4_FENCE_DW0 + step * 2U;
+		uint32_t postDw = preDw + 1U;
+		uint32_t preVal = A306_D4_BASE + 1U + step * 2U;
+		uint32_t postVal = preVal + 1U;
+		uint32_t hits, redAt, firstOff, firstVal;
+		uint32_t landed, w;
+
+		/*
+		 * Rewind before every step: the CP keeps its own read pointer,
+		 * and b308 proved that writing CP_RB_RPTR does nothing.
+		 */
+		op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+		IODelay(100);
+		op2_barrier();
+		(void)op2_gpu_rewind(fGPU);
+
+		w = op2_c3_sysmem_stream(ring, statusPhys, step, tgtPhys,
+		    preDw, postDw, preVal, postVal);
+
+		landed = op2_c3_sysmem_run(fGPU, st32, ring, w, preDw, postDw,
+		    preVal, postVal);
+		gOP2C3Y.attempted = step + 1U;
+		gOP2C3Y.landed[step] = (landed == 1U) ? 2U :
+		    ((landed == 0U) ? 1U : 0U);
+
+		op2_flush_dcache((vm_offset_t)(lad + step * A306_D4_WINDOW_DW),
+		    A306_D4_TGT_STRIDE);
+		op2_c3_sysmem_scan(lad + step * A306_D4_WINDOW_DW,
+		    A306_D4_WINDOW_DW, &hits, &redAt, &firstOff, &firstVal);
+		gOP2C3Y.hits[step] = hits;
+		gOP2C3Y.redAt[step] = redAt;
+
+		IOLog("OP2 GPU8916 C3Y: step %u/%u %s: fences %u/2 changed %u "
+		    "red %d rptr=%u\n",
+		    step, A306_D4_STEPS, kOP2D4What[step],
+		    gOP2C3Y.landed[step], hits,
+		    (redAt == ~0U) ? -1 : (int)redAt,
+		    op2_rd(fGPU, AXXX_CP_RB_RPTR));
+
+		if (hits != 0U) {
+			IOLog("OP2 GPU8916 C3Y: step %u first dw %u=0x%08x "
+			    "(predicted %u)\n", step, firstOff, firstVal,
+			    (unsigned)A306_D4_CENTRE_DW);
+		}
+
+		/*
+		 * A pixel stops the ladder. A step that never reported is the
+		 * one that broke the pipe, and every step below it has already
+		 * been read back and logged -- which is the whole reason each
+		 * one is measured before the next is built.
+		 */
+		if (redAt != ~0U) {
+			gOP2C3Y.firstPixel = step;
+			IOLog("OP2 GPU8916 C3Y: FIRST PIXEL at step %u -- %s\n",
+			    step, kOP2D4What[step]);
+			break;
+		}
+		if (landed != 1U) {
+			IOLog("OP2 GPU8916 C3Y: step %u stopped the CP "
+			    "(fences %u/2) - nothing after it was "
+			    "attempted\n", step, gOP2C3Y.landed[step]);
+			break;
+		}
+	}
+
+	if (gOP2C3Y.firstPixel == ~0U) {
+		IOLog("OP2 GPU8916 C3Y: no step produced a pixel. The ladder "
+		    "rules out the six register groups it added; what is left "
+		    "is the shader (2b's upload), the target's format, or the "
+		    "draw packet itself.\n");
+		return false;
+	}
+
+	/*
+	 * The confirmation. Same code, same state, different address, and the
+	 * prediction written down before the measurement: row 31, column 31.
+	 *
+	 * The step used is max(winner, 1) so the viewport is always at the
+	 * pixel centre -- for step 0 that is the one variable added, and for
+	 * every other step it is already there. It is deliberately not step 6:
+	 * the point of the confirmation is reproducibility, and adding an
+	 * untested register to it would make a failure ambiguous again.
+	 */
+	{
+		uint32_t step = (gOP2C3Y.firstPixel == 0U) ? 1U :
+		    gOP2C3Y.firstPixel;
+		uint32_t tgtPhys = tgtBase + A306_D4_STEPS *
+		    A306_D4_TGT_STRIDE;
+		uint32_t preDw = A306_D4_FENCE_DW0 + A306_D4_STEPS * 2U;
+		uint32_t postDw = preDw + 1U;
+		uint32_t preVal = A306_D4_BASE + 1U + A306_D4_STEPS * 2U;
+		uint32_t postVal = preVal + 1U;
+		uint32_t hits, redAt, firstOff, firstVal;
+		uint32_t landed, w;
+
+		op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+		IODelay(100);
+		op2_barrier();
+		(void)op2_gpu_rewind(fGPU);
+
+		w = op2_c3_sysmem_stream(ring, statusPhys, step, tgtPhys,
+		    preDw, postDw, preVal, postVal);
+		landed = op2_c3_sysmem_run(fGPU, st32, ring, w, preDw, postDw,
+		    preVal, postVal);
+		gOP2C3Y.confirmLanded = (landed == 1U) ? 2U :
+		    ((landed == 0U) ? 1U : 0U);
+
+		op2_flush_dcache((vm_offset_t)(lad + A306_D4_STEPS *
+		    A306_D4_WINDOW_DW), A306_D4_TGT_STRIDE);
+		op2_c3_sysmem_scan(lad + A306_D4_STEPS * A306_D4_WINDOW_DW,
+		    A306_D4_WINDOW_DW, &hits, &redAt, &firstOff, &firstVal);
+		gOP2C3Y.confirmHits = hits;
+		gOP2C3Y.confirmRedAt = redAt;
+
+		IOLog("OP2 GPU8916 C3Y: confirm (step %u at 0x%08x): fences "
+		    "%u/2 changed %u first %u=0x%08x red %d, predicted %u\n",
+		    step, tgtPhys, gOP2C3Y.confirmLanded, hits, firstOff,
+		    firstVal, (redAt == ~0U) ? -1 : (int)redAt,
+		    (unsigned)A306_D4_CENTRE_DW);
+
+		if (redAt == A306_D4_CENTRE_DW) {
+			IOLog("OP2 GPU8916 C3Y: CONFIRMED -- a second target "
+			    "at a different address, the pixel at the "
+			    "predicted dword. BUF_BASE is a raw address and "
+			    "the viewport is at the pixel centre.\n");
+			return true;
+		}
+		if (redAt != ~0U) {
+			IOLog("OP2 GPU8916 C3Y: rendered, but at dw %u not "
+			    "%u -- the state is right and the mapping is "
+			    "not\n", redAt, (unsigned)A306_D4_CENTRE_DW);
+			return true;
+		}
+		IOLog("OP2 GPU8916 C3Y: the step that worked did not repeat "
+		    "at a second address - the first hit was a coincidence or "
+		    "the target address matters in a way BUF_BASE does not "
+		    "explain\n");
+	}
+
+	return true;
+}
+
 /*
  * RBBM_STATUS names *which* block is busy, which is the cheapest way to see
  * how far into the 3D pipe a packet got. Bit 0 is "always on", i.e. idle;
@@ -3630,6 +4179,15 @@ OP2GPU8916::start(IOService *provider)
 			 */
 			if (fFlags & OP2_GPU_FLAG_POINT) {
 				drawPoint();
+			}
+			/*
+			 * 2e is the same question asked as a ladder: seven draws,
+			 * one register group apart, each read back before the
+			 * next one runs. Its step 0 is 2d's stream verbatim, so
+			 * it is not run on top of 2d.
+			 */
+			if (fFlags & OP2_GPU_FLAG_SYSMEM) {
+				drawSysmem();
 			}
 		}
 	} else {

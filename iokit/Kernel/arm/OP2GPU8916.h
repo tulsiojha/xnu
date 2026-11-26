@@ -105,6 +105,16 @@ private:
 	 */
 	void *fTgtVirt;
 	uint64_t fTgtPhys;
+
+	/*
+	 * C3/2e's ladder: seven 64 KiB targets in one allocation, so a single
+	 * boot can run seven draws that differ by one register group each and
+	 * name the group that mattered. Its own allocation rather than
+	 * fTgtVirt's, because 2d may have taken that one at 64 KiB already.
+	 */
+	void *fLadVirt;
+	uint64_t fLadPhys;
+	bool drawSysmem(void);
 };
 
 #endif /* _OP2_GPU8916_H_ */
