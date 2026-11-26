@@ -2003,19 +2003,58 @@ OP2GPU8916::stateProbe(void)
 	 *
 	 * b311 (b308's layout shifted by 16, head = 4 fences + 2 type-0 writes,
 	 * total 131 dwords): 0/8 and RPTR 48 again. So the head's *content* is
-	 * not the variable. What separates b308 from b309-b311 is length: 115
-	 * dwords against 131, and 131 crosses eight 64-byte lines. Before a
-	 * draw, whose stream is several times longer than any of these, that
-	 * has to be settled -- so b312 restores b308 exactly and appends 16
-	 * dwords of the same harmless packets to the *end*. Same head, same
-	 * content, only the length differs from the configuration that worked.
+	 * not the variable either.
+	 *
+	 * b312 (b308's head, 16 harmless dwords appended to the END, total 131)
+	 * executed and landed the same 5/8 with RPTR=131. Length is not the
+	 * variable either.
+	 *
+	 * What is left is the one thing all five boots agree on: the packet the
+	 * CP *executes first* after a rewind. It starts at dword 16, and
+	 *
+	 *   b308, b312   dword 16 = type-0 register write  -> executed
+	 *   b309         dword 16 = CP_NOP pad             -> wedge, RPTR 48
+	 *   b310, b311   dword 16 = CP_MEM_WRITE fence     -> wedge, RPTR 48
+	 *
+	 * A type-0 write goes straight to the ME; a type-3 packet has to go
+	 * through the PFP's queue, which is not usable yet. So the stream below
+	 * opens with a 16-dword sacrificial line (the line the rewind loses)
+	 * followed by a type-0 primer, and every real fence sits after that.
+	 * The primer writes CP_SCRATCH_REG0 -- GPU-internal, no VBIF, no DRAM.
 	 */
 	w = 0;
+	{
+		uint32_t i;
+		const uint32_t zero = 0;
+
+		/* the lost line: fences + config groups, none of it load-bearing */
+		for (i = 0; i < 3; i++) {
+			w = op2_c3_fence(ring, w, statusPhys,
+			    A306_S2_SCRATCH_DW, 0U);
+		}
+		{
+			const uint32_t v[4] = {
+				A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+			};
+			w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
+		}
+		{
+			const uint32_t v[2] = {
+				(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
+				    ((A306_INSTRLEN & 0xffU) << 24),
+				(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+				    ((A306_INSTRLEN & 0xffU) << 24),
+			};
+			w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, v, 2);
+		}
+		/* the primer: first packet the CP executes, type 0, no memory */
+		w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW, &zero, 1);
+	}
 
 	gOP2C3S.ringStart = w;
 
 	IOLog("OP2 GPU8916 C3S: rewind: RPTR %u -> %u (RB_CNTL=0x%08x), "
-	    "stream starts at %u\n",
+	    "primer at %u\n",
 	    gOP2C3S.rptrBeforeRewind, gOP2C3S.rptrAfterRewind,
 	    op2_rd(fGPU, AXXX_CP_RB_CNTL), w);
 
@@ -2140,27 +2179,6 @@ OP2GPU8916::stateProbe(void)
 	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
 	    CP_STATE_TYPE_CONSTANTS, 0, 8, kFsConst, 16);
 	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[7], A306_S2_FS_CONST);
-
-	/*
-	 * b312's only change from b308: 16 more dwords of the same harmless
-	 * packets at the end. Total 131, which is what b309-b311 submitted;
-	 * the head is b308's, which is the configuration that executed. If this
-	 * wedges, length is the variable and every stream design has to respect
-	 * it; if it lands 5/8, length was never the issue and the head is.
-	 */
-	{
-		uint32_t i;
-		const uint32_t zero = 0;
-
-		for (i = 0; i < 4; i++) {
-			w = op2_c3_fence(ring, w, statusPhys,
-			    A306_S2_SCRATCH_DW, 0U);
-		}
-		for (i = 0; i < 2; i++) {
-			w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW,
-			    &zero, 1);
-		}
-	}
 
 	gOP2C3S.ringEnd = w;
 
