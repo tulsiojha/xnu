@@ -3066,7 +3066,14 @@ OP2GPU8916::drawPoint(void)
 
 #define A306_D4_BASE            0xc3d40000U
 #define A306_D4_STEPS           7U
-#define A306_D4_FENCE_DW0       48U     /* 2 per step: 48..61, confirm 62/63 */
+/*
+ * Three fences per step (48..68), the confirmation's three at 69..71, and the
+ * canary's single fence at 72 -- all inside the 96 dwords the status page
+ * pre-fills with A306_FILL, so "the fence is missing" and "the fence wrote its
+ * old value" cannot be confused.
+ */
+#define A306_D4_FENCE_DW0       48U
+#define A306_D4_CANARY_DW       72U
 #define A306_D4_TGT_STRIDE      65536U  /* one 64 KiB window per step        */
 #define A306_D4_TGTS            (A306_D4_STEPS + 1U)
 #define A306_D4_ALLOC           (A306_D4_TGTS * A306_D4_TGT_STRIDE)
@@ -3480,7 +3487,7 @@ OP2GPU8916::drawSysmem(void)
 	 * mistaken for a step's.
 	 */
 	{
-		const uint32_t canaryDw = 72U;
+		const uint32_t canaryDw = A306_D4_CANARY_DW;
 		const uint32_t canaryVal = A306_D4_BASE + 100U;
 		uint32_t w, idle, start, rpBefore, rpAfter;
 
