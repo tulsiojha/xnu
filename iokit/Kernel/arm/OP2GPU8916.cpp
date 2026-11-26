@@ -3216,7 +3216,46 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 }
 
 #define A306_D4_BASE            0xc3d40000U
-#define A306_D4_STEPS           3U
+/*
+ * b339: ONE rung, because the third submission in a boot always fails.
+ *
+ * b337 step 2 (NumIndices 0) and b338 step 2 (NumIndices 1, a different point
+ * size) both came back 2/4 with me=0 and rptr == wptr -- the CP consumed the
+ * whole stream and the fences behind it never landed. Two different contents,
+ * the same failure, and the only thing they shared is being the third
+ * submission. So this is a property of the ladder, not of the draw, and it is
+ * the same constraint b328 found ("one trustworthy rung per boot").
+ *
+ * That also explains why the page draw has never been a real measurement: it
+ * is always the fourth submission, and by then the CP takes nothing.
+ *
+ * So: one rung, then the page draw as submission two. Both are known-good
+ * positions.
+ */
+#define A306_D4_STEPS           1U
+/*
+ * b340: skip the ladder entirely, so the page draw is the FIRST submission.
+ *
+ * b339 made the page draw submission two and it came back 2/4 with the CP
+ * having consumed the whole stream (rptr 175->252) -- the same shape as the
+ * third-submission failures in b337/b338. So "third submission" was never the
+ * rule; the failures do not line up by position at all:
+ *
+ *   b337  sub1 (no draw) 4/4   sub2 (draw) 4/4   sub3 2/4
+ *   b338  sub1 (no draw) 4/4   sub2 (draw) 4/4   sub3 2/4
+ *   b339  sub1 (draw)    4/4   sub2 (page draw)  2/4
+ *
+ * Rather than model that, remove the ordering question. One boot, one
+ * submission, and it is the one that matters: a draw into the status page,
+ * which is the only region this driver has proved the GPU writes (every fence
+ * is a write there, landing exactly where asked).
+ *
+ *   red at dw 0 of the target  the RB writes; the 64 KiB windows were an
+ *                              addressing or scan problem, not a pipe problem
+ *   nothing                    no fragment reaches the RB even in memory it
+ *                              demonstrably can reach
+ */
+#define A306_D4_RUN_LADDER      0
 /*
  * b336: NumIndices is passed explicitly rather than derived from `step`,
  * because the page draw reuses step A306_D4_STEPS-1 and needs a real vertex.
@@ -3401,9 +3440,7 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_DI_ONE_POINT_ALT       (1U | (2U << 6) | (1U << 14))
 
 static const char *const kOP2D4What[A306_D4_STEPS] = {
-	"b336: NO DRAW, structural control",
-	"b336: NumIndices 1, the real draw",
-	"b336: NumIndices 0, b335's repeat",
+	"b340: unused (ladder disabled -- page draw is submission 1)",
 };
 
 struct op2_c3_sysmem {
@@ -3697,27 +3734,29 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t out = 0U;
 		const uint32_t mrt[4] = { 0U, 0U, 0U, 0U };
 		/*
-		 * GRAS_SU_POINT_MINMAX and GRAS_SU_POINT_SIZE, at fd3's own
-		 * values (fd3_emit.c:928, its restore block):
+		 * GRAS_SU_POINT_MINMAX and GRAS_SU_POINT_SIZE.
 		 *
-		 *     GRAS_SU_POINT_MINMAX = 0xffc00010
-		 *     GRAS_SU_POINT_SIZE   = 0x00000008
+		 * MINMAX: MIN in the low half, MAX in the high half, both
+		 * ufixed radix 4 (a3xx.xml). fd3's per-vertex value is
+		 * MIN(1.0)=0x10 | MAX(4092)=0xffc0 (fd3_rasterizer.c:31-50),
+		 * so 0xffc00010 is right and stays.
 		 *
-		 * This file had { 0x00100010, 0x00000010 }. MINMAX carries the
-		 * MINIMUM in the low half and the MAXIMUM in the high half, and
-		 * fd3's maximum is 0xffc0 -- enormous. Ours was 0x0010, the same
-		 * tiny number as the minimum, so a point was clamped to a
-		 * sub-pixel size. A point clamped below one pixel covers nothing
-		 * and is not an error: the draw retires, the pipe is idle, no
-		 * fault is raised, and the target is untouched. That is the
-		 * exact signature of every boot since 2c, and it is why four
-		 * ladders of register groups found nothing.
+		 * SIZE is the one that was wrong, and it was wrong because it
+		 * was copied from the wrong place. 0x00000008 is what
+		 * fd3_emit_restore() writes (fd3_emit.c:928) -- the *init*
+		 * value, before any rasterizer state exists. The per-draw
+		 * value is A3XX_GRAS_SU_POINT_SIZE(cso->point_size)
+		 * (fd3_rasterizer.c:51) with point_size defaulting to 1.0.
+		 * GRAS_SU_POINT_SIZE is `fixed radix=4`, so 1.0 px is 0x10 and
+		 * 0x08 is half a pixel.
 		 *
-		 * 0x10 in the low half is the minimum (1/16 = 1.0 in 4.4 fixed),
-		 * which is why the original author's 16 read as "16 pixels" and
-		 * looked harmless. The number that mattered was the high half.
+		 * b338 makes it a rung rather than a silent fix, because both
+		 * draws now retire: step 1 gets fd3's 1.0 px and step 2 keeps
+		 * the old 0.5 px, so one boot separates "the point was too
+		 * small to cover a pixel" from everything else.
 		 */
-		const uint32_t pt[2] = { 0xffc00010U, 0x00000008U };
+		const uint32_t ptSize = (step == 2U) ? 0x00000008U : 0x00000010U;
+		const uint32_t pt[2] = { 0xffc00010U, ptSize };
 
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &out, 1);
 		w = op2_c3_type0(ring, w, 0x22f0U, mrt, 4);
@@ -3833,28 +3872,31 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	ring[w++] = 0U;
 
 	/*
-	 * b331 -- exactly ONE CACHE_FLUSH_TS per submission. b330 proved the
-	 * event is single-shot: a second one does not write, and two *adjacent*
-	 * ones deadlock the CP (fences 2/3, me=0x20000000, in both boots). The
-	 * control sits before the draw so it is measured with nothing else in
-	 * flight, and the fences behind the barrier are what say whether the CP
-	 * got past the draw at all.
-	 */
-	w = op2_c3_event_ts(ring, w, CP_EVENT_CACHE_FLUSH_TS,
-	    statusPhys + A306_D4_TS_CTRL_DW * 4U);
-
-	/*
-	 * b336 -- step 0 is a structural control: the identical stream with the
-	 * three-dword draw packet left out. Nothing else differs, so it answers
-	 * one question only -- can this submission (one 4-dword timestamp, two
-	 * stage events, a barrier and four fences) reach F3 on its own?
+	 * b337 -- NO timestamp events at all, one event packet per submission.
 	 *
-	 * b330 proved CP_EVENT_WRITE is not freely repeatable: a second
-	 * CACHE_FLUSH_TS does not write, and two *adjacent* ones deadlock the
-	 * CP. The stream now carries four event packets. If step 0 does not
-	 * reach 4/4 with no draw in it at all, then the deadlock is in the
-	 * packet structure and every reading since b334 is a reading of that,
-	 * not of the pipe.
+	 * b336 put a CP_MEM_WRITE immediately after the CACHE_FLUSH_TS control
+	 * and ran it with the draw packet removed. The result was unambiguous
+	 * and it was about the probe, not the pipe:
+	 *
+	 *   step 0/3 b336: NO DRAW, structural control: ... fences 2/4
+	 *   step 0 ts ctrl=0x00000000 vs=0xdeadbeef ps=0xdeadbeef
+	 *
+	 * With no draw in the stream the control still fired and F2 still did
+	 * not land, so the CP stopped between the two -- i.e. a CP_MEM_WRITE
+	 * immediately behind a CACHE_FLUSH_TS wedges the CP. That is b330's
+	 * family of hazard again (two adjacent event packets deadlock it), and
+	 * it means b336 measured its own fence placement.
+	 *
+	 * So the timestamps go. The stage-done events were never authoritative
+	 * (no a3xx driver emits them) and the control's only job was to prove
+	 * the event mechanism works -- which F0/F1 already prove for the
+	 * mechanism that is left. What remains is one event packet per
+	 * submission (the barrier) and four fences, and the fences are the
+	 * whole argument:
+	 *
+	 *   F2 missing             the CP never got past CP_DRAW_INDX
+	 *   F2 landed, F3 missing  it walked past the draw and died at the barrier
+	 *   4/4                    the draw retired
 	 */
 	if (numIdx == A306_D4_NO_DRAW) {
 		/* no CP_DRAW_INDX -- see above */
@@ -3868,12 +3910,6 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 
 	/* F2 -- the CP accepted the draw and moved on. See the note above. */
 	w = op2_c3_fence(ring, w, statusPhys, f2Dw, f2Val);
-
-	/* The pipe's testimony: did the vertex and fragment stages drain? */
-	w = op2_c3_event_ts(ring, w, CP_EVENT_VS_DONE_TS,
-	    statusPhys + A306_D4_TS_VS_DW * 4U);
-	w = op2_c3_event_ts(ring, w, CP_EVENT_PS_DONE_TS,
-	    statusPhys + A306_D4_TS_PS_DW * 4U);
 
 	/*
 	 * The barrier, and then the fence. Without the barrier F2 is a CP-side
@@ -4147,23 +4183,15 @@ OP2GPU8916::drawSysmem(void)
 	    A306_D4_VFD_CTL0, A306_D4_VFD_CTL1, A306_D4_VFD_FETCH,
 	    statusPhys, A306_D4_VFD_DECODE, A306_D4_VFD_THRESH);
 	/*
-	 * b336: the timestamps are corroboration now, not the primary
-	 * evidence. F2 sits between the draw and the barrier and F3 behind it,
-	 * so "did the CP get past CP_DRAW_INDX" is answered by a CP_MEM_WRITE
-	 * -- the one mechanism in this stream that lands on every boot. The
-	 * events still say whether the stages drained, but nothing rests on
-	 * them: no a3xx driver emits VS_DONE_TS or PS_DONE_TS (fd3_gmem.c
-	 * uses only CACHE_FLUSH, HLSQ_FLUSH and ZPASS_DONE), so a silent VS
-	 * was never proof of anything on its own.
+	 * b337: no timestamps. b336 put a CP_MEM_WRITE behind a CACHE_FLUSH_TS
+	 * and it wedged the CP with no draw in the stream at all, so the probe
+	 * was measuring its own packet order. One event packet per submission
+	 * (the barrier) and four fences is what is left, and it is enough.
 	 */
-	IOLog("OP2 GPU8916 C3Y: probe: F2 fences the draw, F3 fences the "
-	    "barrier; ONE 4-dword CP_EVENT_WRITE|TIMESTAMP control->dw %u "
-	    "before the draw (single-shot; a duplicate deadlocks the CP), "
-	    "then VS_DONE_TS(2)->dw %u and PS_DONE_TS(3)->dw %u\n",
-	    (unsigned)A306_D4_TS_CTRL_DW, (unsigned)A306_D4_TS_VS_DW,
-	    (unsigned)A306_D4_TS_PS_DW);
+	IOLog("OP2 GPU8916 C3Y: probe: fences only -- F0 primer, F1 state, "
+	    "F2 draw, F3 barrier; one CACHE_FLUSH, no timestamp events\n");
 
-	for (uint32_t step = 0; step < A306_D4_STEPS; step++) {
+	for (uint32_t step = 0; step < (A306_D4_RUN_LADDER ? A306_D4_STEPS : 0U); step++) {
 		uint32_t tgtPhys = tgtBase + step * A306_D4_TGT_STRIDE;
 		uint32_t fenceDw0 = A306_D4_FENCE_DW0 + step * 4U;
 		uint32_t fenceVal0 = A306_D4_BASE + 1U + step * 4U;
@@ -4195,13 +4223,13 @@ OP2GPU8916::drawSysmem(void)
 		}
 
 		/*
-		 * b336: step 0 asks for no draw at all, step 1 asks for the one
-		 * vertex the shader is meant to transform, step 2 repeats b335's
-		 * zero-vertex draw so the two boots stay comparable.
+		 * b339: the single rung is the real draw. The no-draw
+		 * structural control has done its job three times over (4/4 in
+		 * b337 and b338, both boots) and cannot be afforded here --
+		 * it would push the page draw to submission three, which is
+		 * the position that always fails.
 		 */
-		w = op2_c3_sysmem_stream(ring + start, statusPhys, step,
-		    (step == 0U) ? A306_D4_NO_DRAW :
-		    ((step == 2U) ? 0U : 1U),
+		w = op2_c3_sysmem_stream(ring + start, statusPhys, step, 1U,
 		    tgtPhys, fenceDw0, fenceVal0);
 
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
@@ -4231,44 +4259,25 @@ OP2GPU8916::drawSysmem(void)
 		    op2_rd(fGPU, AXXX_CP_ME_CNTL));
 
 		/*
-		 * b336: the fence ladder is now the primary evidence and the
-		 * timestamps are corroboration, not the other way round. F0/F1
-		 * bracket the state, F2 brackets the draw, F3 brackets the
-		 * barrier. Each rung that lands is a fact about how far the CP
-		 * got, expressed in a mechanism this driver has already proved
-		 * works on every boot.
+		 * b337: fences only. There is no timestamp in the stream any
+		 * more, so nothing here reads one, and no conclusion depends on
+		 * an event whose implementation the reference never establishes.
 		 */
 		op2_flush_dcache((vm_offset_t)st32, 512);
-		{
-			const uint32_t tsCtl = st32[A306_D4_TS_CTRL_DW];
-			const uint32_t tsVs = st32[A306_D4_TS_VS_DW];
-			const uint32_t tsPs = st32[A306_D4_TS_PS_DW];
-			const bool ctrlOk = (tsCtl != A306_FILL);
-
-			IOLog("OP2 GPU8916 C3Y: step %u ts ctrl=0x%08x "
-			    "vs=0x%08x ps=0x%08x (fences %u/4)\n",
-			    step, tsCtl, tsVs, tsPs, landed);
-			if (!ctrlOk) {
-				IOLog("OP2 GPU8916 C3Y: step %u: the control "
-				    "did not fire -- this step measures "
-				    "nothing\n", step);
-			} else if (landed == 4U) {
-				if (tsVs != A306_FILL) {
-					IOLog("OP2 GPU8916 C3Y: step %u: the "
-					    "VS DRAINED -- the vertex stage "
-					    "ran. The gap is downstream: "
-					    "rasterisation, VPC or the RB\n",
-					    step);
-				} else {
-					IOLog("OP2 GPU8916 C3Y: step %u: the "
-					    "whole stream retired 4/4 and the "
-					    "VS never drained\n", step);
-				}
-			} else if (landed >= 2U) {
-				IOLog("OP2 GPU8916 C3Y: step %u: the "
-				    "post-draw dwords are unreachable\n",
-				    step);
-			}
+		if (landed == 4U) {
+			IOLog("OP2 GPU8916 C3Y: step %u: 4/4 -- the draw "
+			    "retired\n", step);
+		} else if (landed == 3U) {
+			IOLog("OP2 GPU8916 C3Y: step %u: F2 landed and F3 did "
+			    "not - the CP walked past the draw and died at the "
+			    "barrier, so the pipe is holding work that never "
+			    "completes (me=0x%08x)\n", step,
+			    op2_rd(fGPU, AXXX_CP_ME_CNTL));
+		} else if (landed == 2U) {
+			IOLog("OP2 GPU8916 C3Y: step %u: F2 did not land - the "
+			    "CP stopped before the fence behind "
+			    "CP_DRAW_INDX (me=0x%08x)\n", step,
+			    op2_rd(fGPU, AXXX_CP_ME_CNTL));
 		}
 
 		if (hits != 0U) {
@@ -4417,8 +4426,15 @@ OP2GPU8916::drawSysmem(void)
 			goto pageDone;
 		}
 
+		/*
+		 * step 1, not STEPS-1: the point size is selected by `step`
+		 * (see the b338 note), and the page draw is the measurement
+		 * that matters -- it renders into a region the GPU is known to
+		 * write -- so it must run with fd3's 1.0 px and not step 2's
+		 * deliberate 0.5 px.
+		 */
 		w = op2_c3_sysmem_stream(ring + start, statusPhys,
-		    A306_D4_STEPS - 1U, 1U, tgtPhys, fenceDw0, fenceVal0);
+		    1U, 1U, tgtPhys, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
