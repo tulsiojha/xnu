@@ -3005,19 +3005,30 @@ OP2GPU8916::drawPoint(void)
  * longer a search for the encoding; it is a check on a prediction, and the
  * prediction is "row 31, column 31, dw 2015".
  *
- * The ladder, cumulative, cheapest first. Every step is one hypothesis:
+ * The ladder, cumulative, cheapest first. Every step is one hypothesis, and
+ * the ordering is b319's, not the original one. b319 ran steps 0-3 without the
+ * flush and retired every fence with `changed 0`; whether those draws had
+ * actually finished was unknowable from that fence, which is why F2 now sits
+ * behind a CACHE_FLUSH. So the most likely single cause goes first, and a
+ * hypothesis that is never reached cannot be tested.
  *
- *   0  2d's state as it was meant to run -- the control; if this works, 2d
- *                                              was already right and the rest
- *                                              is confirmation
- *   1  + viewport at the pixel centre       -- the corner-rounding trap
- *   2  + RB_FRAME_BUFFER_DIMENSION 64x64    -- the RB's tile walk
- *   3  + SCREEN_SCISSOR + BIN_WIDTH         -- the other scissor, and the pitch
- *   4  + PC_PRIM_VTX_CNTL.STRIDE_IN_VPC = 0 -- 2c's primtype in the wrong field
- *   5  + VPC_ATTR/VPC_PACK + FS IMAGE_OUTPUT-- does VPC have threads per vertex
- *   6  + CP_EVENT_WRITE(HLSQ_FLUSH)         -- fd3 emits it unconditionally; it
- *                                              is last because it is the only
- *                                              step that can wedge the pipe
+ *   0  the whole 2d state, plus SP_FS_OUTPUT_REG = 0 -- the fragment output
+ *      mapped to MRT0 instead of to 63, which is what fd3 writes and what
+ *      every draw since 2c did not
+ *   1  + SP_FS_IMAGE_OUTPUT (the FS colour format)  -- split out from VPC
+ *      because b320/b321 wrote the pair together and the pair hung the draw
+ *   2  + VPC_ATTR/VPC_PACK                          -- VPC's thread assignment
+ *
+ * Everything the earlier ladders added -- the viewport at the pixel centre,
+ * RB_FRAME_BUFFER_DIMENSION, the screen scissor and BIN_WIDTH, and HLSQ_FLUSH
+ * -- is now part of step 0, because b319/b320/b321 each measured those and none
+ * of them changed the outcome. Keeping them out of the baseline would spend
+ * rungs re-testing settled things.
+ *
+ * PC_PRIM_VTX_CNTL (0x21ec) is not in the ladder any more, and that is a
+ * result: b319 left it at 2c's 9 and the draws retired, then wrote 0 to it and
+ * the pipe hung (fences 2/3, ME_CNTL bit 29 BUSY). It is load-bearing for a
+ * draw and 9 is the value that works.
  *
  * A step that lands a pixel stops the ladder, and then one more draw repeats
  * *that* step's state into a fresh target at a different address, predicting
@@ -3026,13 +3037,18 @@ OP2GPU8916::drawPoint(void)
  *
  * Reading the log, in order:
  *
- *   C3Y: step N/7 <what it adds>: idle=.. at=A rptr a->b wptr=W w=.. fences
+ *   C3Y: canary (primer + 1 fence at A): ... fence=LANDED|MISSING
+ *   C3Y: step N/3 <what it adds>: idle=.. at=A rptr a->b wptr=W w=.. fences
  *        F/3 changed K red DW
  *   C3Y: step N: fault=.. int0=.. ahb=.. rbbm=.. me=..
  *   C3Y: FIRST PIXEL at step N -- <what it adds>
  *   C3Y: confirm (step N at 0x........): ... fences F/3 ... predicted 2015
  *   C3Y: CONFIRMED -- the pipe renders to system memory at the address we
  *        wrote, into the pixel the viewport says
+ *
+ * The barrier before F2 is what makes F2 mean "the draw retired" instead of
+ * "the CP accepted the draw" -- see CP_EVENT_CACHE_FLUSH. Without it, `changed
+ * K` is read off a target whose draw may still be in flight.
  *
  * `at=A` is where in the ring this step's stream was appended and `wptr=W` is
  * where the CP was told to stop, so A + w == W is checkable by eye. `rptr
@@ -3063,9 +3079,36 @@ OP2GPU8916::drawPoint(void)
 
 /* VGT event 7 = HLSQ_FLUSH (adreno_pm4.xml, A3XX-A4XX). */
 #define CP_EVENT_HLSQ_FLUSH             7U
+/*
+ * VGT event 6 = CACHE_FLUSH, and it is the fix for a measurement bug that cost
+ * b319 and b320 their conclusion.
+ *
+ * A fence here is CP_MEM_WRITE, which is a *CP-side* write: the CP is free to
+ * execute it the moment it has accepted CP_DRAW_INDX, without the 3D pipe
+ * having retired the draw. So "fences 3/3" in b319/b320 meant only that the CP
+ * had queued the draw -- and `changed 0` was read off a target whose draw might
+ * still be in flight. Both boots then tried to tell the two apart with
+ * RBBM_STATUS and got it wrong: the probe waited on bit 18 (RB), which is
+ * never set on this part -- the bits that do appear are 19 (PC_DCALL) and 20
+ * (PC_VSD), and a healthy 2b state already carries 14/30/31. RBBM_STATUS
+ * cannot answer the question.
+ *
+ * CACHE_FLUSH can. It is a pipeline barrier: the CP stalls until prior
+ * rendering has drained and the caches are flushed, so a CP_MEM_WRITE placed
+ * *after* it reports the pipe, not just the CP. If the draw hangs, the barrier
+ * never completes and the fence never lands -- which is exactly the signal the
+ * fence was supposed to give.
+ *
+ * It is event 6 with a one-dword payload, the same shape as the HLSQ_FLUSH
+ * packet already proven above, so it carries no packet-format risk. The
+ * timestamped variants (CACHE_FLUSH_TS = 4, RB_DONE_TS = 22) need an address
+ * payload whose exact length the XML does not settle -- CP_EVENT_WRITE's
+ * domain declares four dwords, the last of them undocumented.
+ */
+#define CP_EVENT_CACHE_FLUSH            6U
 
 #define A306_D4_BASE            0xc3d40000U
-#define A306_D4_STEPS           7U
+#define A306_D4_STEPS           3U
 /*
  * Three fences per step (48..68), the confirmation's three at 69..71, and the
  * canary's single fence at 72 -- all inside the 96 dwords the status page
@@ -3090,13 +3133,9 @@ OP2GPU8916::drawPoint(void)
 #define A306_D4_CENTRE_DW       (31U * (A306_TGT_PITCH / 4U) + 31U)
 
 static const char *const kOP2D4What[A306_D4_STEPS] = {
-	"2d's state, primer-first head",
-	"+ viewport at the pixel centre",
-	"+ RB_FRAME_BUFFER_DIMENSION",
-	"+ SCREEN_SCISSOR + BIN_WIDTH",
-	"+ PC_PRIM_VTX_CNTL.STRIDE_IN_VPC=0",
-	"+ VPC_ATTR/VPC_PACK + FS IMAGE_OUTPUT",
-	"+ HLSQ_FLUSH before the draw",
+	"full 2d state, SP_FS_OUTPUT_REG=0",
+	"+ SP_FS_IMAGE_OUTPUT (FS colour format)",
+	"+ VPC_ATTR/VPC_PACK",
 };
 
 struct op2_c3_sysmem {
@@ -3137,6 +3176,7 @@ op2_gpu_idle(volatile uint32_t *gpu, uint32_t ms)
 	}
 	return 0U;
 }
+
 
 /*
  * Appending to the ring, which is the only thing this ring has ever actually
@@ -3306,20 +3346,36 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_type0(ring, w, 0x20c0U, v, 8);
 	}
 
-	/* Step 4 -- the field 2c put a primtype in. No varyings, so stride 0. */
-	if (step >= 4U) {
-		const uint32_t v = 0U;
+	/*
+	 * Step 1 -- the format the FS's colour is in. Separate from VPC below
+	 * because b320/b321 wrote them as one group and the group hung the
+	 * draw; two writes that can each stop the pipe must be two rungs.
+	 *
+	 * 8 is RB_R8G8B8A8_UNORM, and SP_FS_IMAGE_OUTPUT_REG.MRTFORMAT takes
+	 * the same a3xx_color_fmt enum as RB_MRT_BUF_INFO.COLOR_FORMAT --
+	 * fd3_fs_output_format() (fd3_format.c) returns fd3_pipe2color() for
+	 * everything except the float and L8 special cases.
+	 */
+	if (step >= 1U) {
+		const uint32_t img = 8U;
 
-		w = op2_c3_type0(ring, w, 0x21ecU, &v, 1);
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_IMAGE_OUTPUT_REG, &img, 1);
 	}
 
-	/* Step 5 -- VPC's thread assignment, and the format the FS writes. */
-	if (step >= 5U) {
+	/*
+	 * Step 2 -- VPC's thread assignment. fd3 emits this immediately before
+	 * the draw (fd3_program.c:413), so it is state the draw reads, not
+	 * state that can be set once at init.
+	 *
+	 * PC_PRIM_VTX_CNTL (0x21ec) is deliberately absent. b319 left it at
+	 * 2c's 9 and the draws retired; writing 0 to it hung the pipe (fences
+	 * 2/3, ME_CNTL bit 29 BUSY). It is load-bearing and 9 is the value
+	 * that works.
+	 */
+	if (step >= 2U) {
 		const uint32_t vpc[2] = { A306_D4_VPC_ATTR, 0U };
-		const uint32_t img = 8U;   /* RB_R8G8B8A8_UNORM */
 
 		w = op2_c3_type0(ring, w, A3XX_VPC_ATTR_DW, vpc, 2);
-		w = op2_c3_type0(ring, w, A3XX_SP_FS_IMAGE_OUTPUT_REG, &img, 1);
 	}
 
 	/*
@@ -3328,7 +3384,20 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * point of size 0 is no pixels at all.
 	 */
 	{
-		const uint32_t out = (63U << 8);
+		/*
+		 * SP_FS_OUTPUT_REG was 63 << 8, which is where this file's
+		 * longest-running silent bug lived. fd3 writes
+		 * `MRT(MAX2(1, nr) - 1)` -- **0** for one render target -- plus
+		 * DEPTH_ENABLE only when the shader writes depth
+		 * (fd3_program.c:328). 63 is not a render target count: it puts
+		 * 63 into whatever field lives at bit 8, and every draw since 2c
+		 * has retired with no colour in the target, which is exactly
+		 * what a fragment output mapped to nowhere looks like.
+		 *
+		 * It survived this long because a fence cannot see it. 2c
+		 * "closed" on fences, and fences report the CP.
+		 */
+		const uint32_t out = 0U;
 		const uint32_t mrt[4] = { 0U, 0U, 0U, 0U };
 		const uint32_t pt[2] = { 0x00100010U, 0x00000010U };
 
@@ -3340,11 +3409,27 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	/* F1 -- the state retired. If this is missing, F0 named the innocent. */
 	w = op2_c3_fence(ring, w, statusPhys, f1Dw, f1Val);
 
-	/* Step 6 -- the flush fd3 emits before every draw. Last: it can wedge. */
-	if (step >= 6U) {
-		ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 1);
-		ring[w++] = CP_EVENT_HLSQ_FLUSH;
-	}
+	/*
+	 * The HLSQ flush, immediately before every draw -- which is what fd3
+	 * does and what step 6 of b319 was for, until it became step 0.
+	 *
+	 * It is now first because b319 made it the leading suspect. Steps 0-3
+	 * there all retired their draw fences 3/3 with the stream fully
+	 * consumed, and all four left RBBM_STATUS with the RB still busy and
+	 * nothing in the target. A fence after CP_DRAW_INDX proves the CP
+	 * *accepted* the draw, not that the pipe finished it, so what those
+	 * four steps actually show is four draws queued into a pipe that never
+	 * drained. Without this flush the SP never sees the shader 2b loaded,
+	 * which is exactly a pipe that waits forever.
+	 *
+	 * It was ordered last while it was untested, on the theory that it is
+	 * the only packet that can wedge. b319 showed the wedge came from
+	 * somewhere else, and a hypothesis that is never reached cannot be
+	 * tested -- so the most likely one goes first, and the b319 steps are
+	 * its control.
+	 */
+	ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 1);
+	ring[w++] = CP_EVENT_HLSQ_FLUSH;
 
 	/* The draw: one point, auto-indexed, three payload dwords. */
 	ring[w++] = cp_type3_packet(CP_DRAW_INDX_OP, 3);
@@ -3352,7 +3437,15 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	ring[w++] = A306_DI_ONE_POINT;     /* VGT_DRAW_INITIATOR  */
 	ring[w++] = 1U;                    /* NumIndices          */
 
-	/* F2 -- the draw retired. Missing here means CP_DRAW_INDX stopped it. */
+	/*
+	 * The barrier, and then the fence. Without the barrier F2 is a CP-side
+	 * write that says "the draw was accepted"; with it, F2 says "the draw
+	 * retired" -- see CP_EVENT_CACHE_FLUSH above.
+	 */
+	ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 1);
+	ring[w++] = CP_EVENT_CACHE_FLUSH;
+
+	/* F2 -- the draw retired. Missing here means the pipe never drained. */
 	w = op2_c3_fence(ring, w, statusPhys, f2Dw, f2Val);
 
 	return w;
@@ -3670,9 +3763,19 @@ OP2GPU8916::drawSysmem(void)
 				    "and F1 did not - this step's own state "
 				    "group stopped the pipe\n", step);
 			} else {
-				IOLog("OP2 GPU8916 C3Y: step %u: state landed "
-				    "and the draw's fence did not - "
-				    "CP_DRAW_INDX stopped the pipe\n", step);
+				/*
+				 * F1 landed, so every register write in the
+				 * stream executed; F2 sits behind a
+				 * CACHE_FLUSH barrier, so its absence is the
+				 * draw failing to *retire* -- not the CP
+				 * refusing the packet. That distinction is
+				 * the whole reason the barrier is there.
+				 */
+				IOLog("OP2 GPU8916 C3Y: step %u: the state "
+				    "landed and the draw's barrier fence did "
+				    "not - the pipe accepted CP_DRAW_INDX and "
+				    "never retired it (me=0x%08x)\n", step,
+				    op2_rd(fGPU, AXXX_CP_ME_CNTL));
 			}
 			IOLog("OP2 GPU8916 C3Y: nothing after step %u was "
 			    "attempted\n", step);
@@ -3682,7 +3785,7 @@ OP2GPU8916::drawSysmem(void)
 
 	if (gOP2C3Y.firstPixel == ~0U) {
 		IOLog("OP2 GPU8916 C3Y: no step produced a pixel. The ladder "
-		    "rules out the six register groups it added; what is left "
+		    "rules out the five register groups it added; what is left "
 		    "is the shader (2b's upload), the target's format, or the "
 		    "draw packet itself.\n");
 		return false;
@@ -3694,8 +3797,8 @@ OP2GPU8916::drawSysmem(void)
 	 *
 	 * The step used is max(winner, 1) so the viewport is always at the
 	 * pixel centre -- for step 0 that is the one variable added, and for
-	 * every other step it is already there. It is deliberately not step 6:
-	 * the point of the confirmation is reproducibility, and adding an
+	 * every other step it is already there. It is deliberately not the last
+	 * step: the point of the confirmation is reproducibility, and adding an
 	 * untested register to it would make a failure ambiguous again.
 	 */
 	{
