@@ -190,6 +190,7 @@ static struct {
 #define OP2_GPU_FLAG_RING   (1U << 6)   /* +64: C2 ringbuffer + first submit */
 #define OP2_GPU_FLAG_IB     (1U << 7)   /* +128: C3 indirect buffer + flush  */
 #define OP2_GPU_FLAG_PIPE   (1U << 8)   /* +256: 3D block reachability sweep */
+#define OP2_GPU_FLAG_STATE  (1U << 9)   /* +512: C3/2b HLSQ state upload      */
 
 /* ---- Adreno 306, kgsl_3d0_reg_memory (0x01c00000 + 0x10000) -------------- */
 /* vivo.dtb qcom,iommu@1f00000 qcom,iommu-secure-id; same value the reference
@@ -1414,7 +1415,22 @@ OP2GPU8916::ringStart(void)
 	 * The status page is zeroed so the magic cannot be confused with a
 	 * stale read of uninitialised memory.
 	 */
-	memset(fRingVirt, 0xaa, A306_RB_BYTES);
+	/*
+	 * Fill with CP_NOP packets, not 0xaa.
+	 *
+	 * 0xaa was KGSL's convention for "a stray fetch is recognisable", and it
+	 * is recognisable -- as a TYPE-2 packet. 0xaaaaaaaa has bits 31:30 = 10
+	 * (type 2 = "skip N dwords") and a count field of 0x2aaa, i.e. 10,922
+	 * dwords. A CP that reads filler therefore does not fault: it silently
+	 * skips most of the ring, which is a very good way to have the ME look
+	 * busy forever while nothing executes. Filler that is a legal no-op
+	 * packet cannot do that.
+	 */
+	uint32_t *ring = (uint32_t *)fRingVirt;
+	for (uint32_t i = 0; i < A306_RB_DWORDS; i += 2) {
+		ring[i] = cp_type3_packet(CP_NOP_OP, 1);
+		ring[i + 1] = 0;
+	}
 	/*
 	 * NOT zero: pre-fill with a pattern. A zero-filled status page cannot
 	 * distinguish "the GPU wrote nothing" from "the GPU wrote 0", and a
@@ -1438,7 +1454,6 @@ OP2GPU8916::ringStart(void)
 	 * correct packet into the 64-bit form and the writes silently stopped
 	 * landing. See the packet-2 comment below for the whole history.
 	 */
-	volatile uint32_t *ring = (volatile uint32_t *)fRingVirt;
 
 	/*
 	 * Packet 1: a TYPE-0 register write to CP_SCRATCH_REG0.
@@ -1601,6 +1616,525 @@ OP2GPU8916::ringStart(void)
 	}
 
 	return gOP2C2.magicSeen && gOP2C2.scratchOk;
+}
+
+/* =========================================================================
+ * C3 step 2b -- the HLSQ state upload path
+ *
+ * Two mechanisms are needed before any draw can be described, and neither has
+ * ever run on this device:
+ *
+ *   1. CP_LOAD_STATE, the packet that writes a program or a constant block
+ *      into HLSQ's internal store. Nothing about it is visible from the CPU
+ *      afterwards -- there is no readback of the instruction store -- so the
+ *      only honest instruments are "the CP returned from it" (a fence that
+ *      lands after it) and "HLSQ did not raise a fault".
+ *
+ *   2. CP type-0 writes into the PIPE window. SP_VS_CTRL_REG0 and friends live
+ *      at dwords 0x2200-0x22ff, which is the aperture that reset the SoC when
+ *      the CPU touched it (b296/b297). They can only be written through the
+ *      CP, which is also what freedreno does -- but "freedreno does it" is not
+ *      evidence that it works here, so this step proves it separately.
+ *
+ * The programs below are hand-encoded IR3, and every encoding in them is
+ * checked against Mesa's own test vectors (src/freedreno/ir3/tests/disasm.c),
+ * not derived from prose:
+ *
+ *   "end"                  -> 03000000_00000000   (exact test vector)
+ *   "mov.f32f32 r0.x, c8.x"-> 20244000_00000020   (exact test vector)
+ *
+ * which pins the two instructions used here:
+ *
+ *   mov.f32f32 r0.N, c0.N  -> [N, 0x20244000 | N]
+ *   end                    -> [0x00000000, 0x03000000]
+ *
+ * dword0 carries the source field, dword1 the destination and control bits;
+ * an instruction is 8 bytes and one CP_LOAD_STATE NUM_UNIT is 2 dwords, so
+ * NUM_UNIT is simply the instruction count (5 here).
+ *
+ * A point is drawn rather than a triangle on purpose: with DI_PT = POINTS and
+ * one vertex there is no vertex buffer, no index buffer and no attribute
+ * setup between here and a pixel -- the vertex shader reads its clip position
+ * from a constant and the fragment shader reads its colour from a constant.
+ * That keeps the first draw's failure surface to the state path itself.
+ * ========================================================================= */
+#define CP_LOAD_STATE_OP            0x30U
+#define CP_STATE_SRC_DIRECT         0U
+#define CP_STATE_TYPE_SHADER        0U
+#define CP_STATE_TYPE_CONSTANTS     1U
+#define CP_STATE_BLOCK_VS           4U   /* SB_VERT_SHADER */
+#define CP_STATE_BLOCK_FS           6U   /* SB_FRAG_SHADER */
+
+#define A306_S2_BASE                0xc3b20000U
+#define A306_S2_ALIVE               (A306_S2_BASE + 1U)  /* before the pipe */
+#define A306_S2_HLSQ_CTL            (A306_S2_BASE + 2U)
+#define A306_S2_HLSQ_VSFS           (A306_S2_BASE + 3U)
+#define A306_S2_SP_CFG              (A306_S2_BASE + 4U)
+#define A306_S2_VS_SHADER           (A306_S2_BASE + 5U)
+#define A306_S2_VS_CONST            (A306_S2_BASE + 6U)
+#define A306_S2_FS_SHADER           (A306_S2_BASE + 7U)
+#define A306_S2_FS_CONST            (A306_S2_BASE + 8U)
+#define A306_S2_FENCES              8U
+/*
+ * Fence dword offsets in the status page. Kept clear of dwords 0-15: b305 put
+ * fences at 0 and 4 and both read back as the fill while the six at 5-10 landed,
+ * which in-order execution says cannot happen unless those two words were
+ * overwritten by something else. Moving every fence to the page's second cache
+ * line removes that variable, and the raw dump in the log shows what is in the
+ * first line instead.
+ */
+static const uint32_t kFenceDw[A306_S2_FENCES] =
+    { 16, 17, 18, 19, 20, 21, 22, 23 };
+
+/*
+ * The SP/HLSQ program registers. Every one of these is in the PIPE window
+ * (dwords 0x2200-0x22ff), which is the aperture that reset the SoC when the
+ * CPU touched it in b296/b297 -- so they are written as CP type-0 packets and
+ * never by MMIO. That is also what freedreno does, and it is not optional:
+ * CP_LOAD_STATE's destination address comes from these registers, so the
+ * upload cannot happen until they are programmed.
+ */
+#define A3XX_HLSQ_CONTROL_0_REG     (0x2200U)
+#define A3XX_HLSQ_CONTROL_1_REG     (0x2201U)
+#define A3XX_HLSQ_CONTROL_2_REG     (0x2202U)
+#define A3XX_HLSQ_CONTROL_3_REG     (0x2203U)
+#define A3XX_HLSQ_VS_CONTROL_REG    (0x2204U)
+#define A3XX_HLSQ_FS_CONTROL_REG    (0x2205U)
+#define A3XX_SP_SP_CTRL_REG         (0x22c0U)
+#define A3XX_SP_VS_CTRL_REG0        (0x22c4U)
+#define A3XX_SP_VS_CTRL_REG1        (0x22c5U)
+#define A3XX_SP_VS_PARAM_REG        (0x22c6U)
+#define A3XX_SP_VS_OBJ_OFFSET_REG   (0x22d4U)
+#define A3XX_SP_VS_LENGTH_REG       (0x22dfU)
+#define A3XX_SP_FS_CTRL_REG0        (0x22e0U)
+#define A3XX_SP_FS_CTRL_REG1        (0x22e1U)
+#define A3XX_SP_FS_OBJ_OFFSET_REG   (0x22e2U)
+#define A3XX_SP_FS_OUTPUT_REG       (0x22ecU)
+#define A3XX_SP_FS_LENGTH_REG       (0x22ffU)
+
+/*
+ * Field values, from a3xx.xml (dword offsets, bitfields resolved through their
+ * bitset types). Named so the values below can be read rather than decoded:
+ *
+ *   threadsize  TWO_QUADS = 0, FOUR_QUADS = 1
+ *   threadmode  MULTI = 0      instrbuffermode  BUFFER = 0, CACHE = 1
+ *   regid 63    the "no register" sentinel ir3 uses (regid(63, 0))
+ */
+#define A306_HLSQ0  ((1U << 4) | (1U << 6) | (1U << 9) | (1U << 29))
+#define A306_HLSQ1  ((1U << 8) | (63U << 16) | (63U << 24))
+#define A306_HLSQ2  ((63U << 2) | (31U << 26))
+#define A306_HLSQ3  (63U | (63U << 8) | (63U << 16) | (63U << 24))
+#define A306_INSTRLEN   5U      /* instructions in kIr3CopyConst          */
+#define A306_CONSTLEN   4U      /* vec4 constants uploaded per stage      */
+
+/*
+ * A type-0 packet writes consecutive registers: bits 31:30 = 0, bits 29:16 =
+ * (dwords after the header) - 1, bits 15:0 = register offset in DWORDS.
+ */
+static uint32_t
+op2_c3_type0(uint32_t *ring, uint32_t w, uint32_t regDw,
+    const uint32_t *vals, uint32_t n)
+{
+	ring[w++] = (0U << 30) | ((n - 1U) << 16) | (regDw & 0xffffU);
+	for (uint32_t i = 0; i < n; i++) {
+		ring[w++] = vals[i];
+	}
+	return w;
+}
+
+/*
+ * mov r0.{x,y,z,w} <- c0.{x,y,z,w}; end. Five instructions, ten dwords.
+ * r0 is HPOS in a vertex shader and COLOR0 in a fragment shader, so the same
+ * program is legal in both blocks -- which is itself a small check: if the
+ * upload only worked for one block, the two fences would disagree.
+ */
+static const uint32_t kIr3CopyConst[10] = {
+	0x00000000U, 0x20244000U,   /* mov.f32f32 r0.x, c0.x */
+	0x00000001U, 0x20244001U,   /* mov.f32f32 r0.y, c0.y */
+	0x00000002U, 0x20244002U,   /* mov.f32f32 r0.z, c0.z */
+	0x00000003U, 0x20244003U,   /* mov.f32f32 r0.w, c0.w */
+	0x00000000U, 0x03000000U,   /* end                   */
+};
+
+/*
+ * c0 for the vertex shader: (0, 0, 0, 1) is the centre of clip space, so a
+ * single point lands in the middle of the render target. The fragment colour
+ * is (1, 0, 0, 1) -- pure red -- because a red pixel in a readback cannot be
+ * confused with an untouched buffer the way white or black can.
+ */
+static const uint32_t kVsConst[16] = {
+	0x00000000U, 0x00000000U, 0x00000000U, 0x3f800000U,
+	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+};
+static const uint32_t kFsConst[16] = {
+	0x3f800000U, 0x00000000U, 0x00000000U, 0x3f800000U,
+	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+};
+
+struct op2_c3_state {
+	bool     ran;
+	uint32_t ringStart;     /* dword index where this submission began */
+	uint32_t ringEnd;
+	uint32_t fences[A306_S2_FENCES];
+	uint32_t landed;        /* how many of them arrived */
+	uint32_t rptr;
+	uint32_t wptr;
+	uint32_t rbStatus;
+	uint32_t hwFault;
+	uint32_t intStatus;
+	uint32_t ahbError;
+	uint32_t meCntlBefore;  /* ME state on entry to this submission */
+	uint32_t meCntlAfter;
+	uint32_t meStatusBefore;
+	uint32_t meStatusAfter;
+} gOP2C3S;
+
+/*
+ * A fence is a CP_MEM_WRITE to a distinct word of the pre-filled status page.
+ * Distinct words matter: one shared word would let a later fence overwrite the
+ * evidence of an earlier one, so a single landing value could hide three
+ * dropped packets.
+ *
+ * `off` is a DWORD index; CP_MEM_WRITE takes a byte address. b299 passed the
+ * dword index straight through, so eight fences wrote into bytes 4..11 (the
+ * middle of dword 1) while the reader looked at dwords 4..11 -- every fence
+ * landed and all eight read back as the fill. An address unit is exactly the
+ * kind of thing that is silent in both directions, so it is spelled out here.
+ */
+static uint32_t
+op2_c3_fence(uint32_t *ring, uint32_t w, uint32_t statusPhys, uint32_t off,
+    uint32_t value)
+{
+	ring[w++] = cp_type3_packet(CP_MEM_WRITE_OP, 2);
+	ring[w++] = statusPhys + (off * 4U);
+	ring[w++] = value;
+	return w;
+}
+
+/*
+ * CP_LOAD_STATE: header, two control dwords, then the payload inline.
+ *
+ *   dword0  DST_OFF[15:0] STATE_SRC[18:16] STATE_BLOCK[21:19] NUM_UNIT[31:22]
+ *   dword1  STATE_TYPE[1:0] EXT_SRC_ADDR[31:2]
+ *
+ * NUM_UNIT counts 2-dword units (fd3 passes instrlen for a shader and
+ * sizedwords/2 for constants, and a shader instruction is 8 bytes), so for
+ * the shader below it is 5 and for the 16-dword constant block it is 8.
+ */
+static uint32_t
+op2_c3_load_state(uint32_t *ring, uint32_t w, uint32_t block, uint32_t type,
+    uint32_t dstOff, uint32_t numUnit, const uint32_t *data, uint32_t dwords)
+{
+	ring[w++] = cp_type3_packet(CP_LOAD_STATE_OP, 2 + dwords);
+	ring[w++] = (dstOff & 0xffffU) | (CP_STATE_SRC_DIRECT << 16) |
+	    ((block & 7U) << 19) | ((numUnit & 0x3ffU) << 22);
+	ring[w++] = (type & 3U);
+	for (uint32_t i = 0; i < dwords; i++) {
+		ring[w++] = data[i];
+	}
+	return w;
+}
+
+bool
+OP2GPU8916::stateProbe(void)
+{
+	gOP2C3S.ran = true;
+
+	/*
+	 * Precondition, checked not assumed: this appends to the ring the C2
+	 * step set up, so if that submission did not land there is nothing to
+	 * append to and a failure here would be blamed on the state path.
+	 */
+	if (!gOP2C2.magicSeen || !gOP2C2.scratchOk) {
+		IOLog("OP2 GPU8916 C3S: C2 did not complete (exec=%u mem=%u) - "
+		    "not uploading state\n",
+		    gOP2C2.scratchOk ? 1 : 0, gOP2C2.magicSeen ? 1 : 0);
+		return false;
+	}
+
+	uint32_t *ring = (uint32_t *)fRingVirt;
+	uint32_t *st32 = (uint32_t *)fStatusVirt;
+	uint32_t statusPhys = (uint32_t)fStatusPhys;
+	uint32_t w = gOP2C2.wptr;      /* continue where C2 stopped */
+
+	/* Words 4..11 hold this step's eight fences; clear them to the fill. */
+	for (uint32_t i = 0; i < 32; i++) {
+		st32[i] = A306_FILL;
+	}
+	op2_flush_dcache((vm_offset_t)fStatusVirt, PAGE_SIZE);
+
+	/*
+	 * Re-arm the ring rather than append to it.
+	 *
+	 * b301-b304 all appended a second submission to the armed ring and none
+	 * of it executed: RPTR reached WPTR, ME_CNTL read BUSY, and not one
+	 * fence landed -- including a control fence at dword 0, the address
+	 * C2's fence uses successfully in the same boot. Ruled out along the
+	 * way: addressing (control fence), caching (dc civac), the C4 sweep
+	 * (b303), 0xaa filler decoded as a type-2 skip (b304), and the missing
+	 * halt->publish->run transition (b304).
+	 *
+	 * What is left is that this CP will only run the submission that
+	 * follows an arming. So do exactly what ringStart does, which is known
+	 * to work: halt, reset both pointers, fill the ring from index 0, then
+	 * publish and unhalt. A multi-submit driver will need the real answer
+	 * (CP_ME_INIT is the standing suspect -- we have never sent op 0x48),
+	 * but a draw needs one command stream, and this gets that.
+	 */
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+	IODelay(100);
+	op2_barrier();
+	op2_wr(fGPU, AXXX_CP_RB_RPTR, 0);
+	op2_wr(fGPU, AXXX_CP_RB_WPTR, 0);
+	w = 0;
+
+	gOP2C3S.ringStart = w;
+
+	/*
+	 * Open issue, deliberately not papered over: on a re-armed ring the first
+	 * ~11 dwords of the stream do not execute. b305 and b306 both land fences
+	 * 2..7 and lose 0 and 1; b306 moved those two to dwords 16/17, so it is
+	 * not the status page's first cache line, and in-order execution says they
+	 * were never executed rather than overwritten. Fence0 is 3 dwords, the
+	 * HLSQ_CONTROL group 5, fence1 3 -- 11.
+	 *
+	 * b307 tried a 16-dword CP_NOP pad to absorb the skip and made it worse
+	 * (0/8, PFP stopped at dword 48, ME busy), so the pad is NOT the fix and
+	 * has been removed. The standing suspect is CP_ME_INIT, which we have
+	 * never sent (op 0x48; reference OP2GPU.cpp:575 sends a 17-dword packet
+	 * during bootstrap). Until that is resolved, treat the first two fences
+	 * as unavailable and start relying on fence 2 onward.
+	 */
+
+	/*
+	 * b298 taught the order the hard way: the four CP_LOAD_STATE packets
+	 * went first, the CP consumed the whole submission, and NOT ONE fence
+	 * landed -- while the C2 fence in the same boot did. AHB_ERR moved off
+	 * its pre-existing 0x9c to 0x36110004. The upload's destination comes
+	 * from SP_VS_LENGTH / SP_VS_OBJ_OFFSET, which at reset are zero, so
+	 * HLSQ was told to store a program in a zero-length buffer. freedreno's
+	 * order is the opposite of what I wrote: emit_shader() is at
+	 * fd3_program.c:420, after every one of these registers is set.
+	 *
+	 * So the configuration goes first, in three groups, and only then the
+	 * uploads. Eight fences, each on its own word, so one boot names the
+	 * group that stopped the CP rather than leaving it to guesswork.
+	 */
+	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[0], A306_S2_ALIVE);
+
+	{
+		const uint32_t v[4] = {
+			A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+		};
+		w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
+	}
+	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[1], A306_S2_HLSQ_CTL);
+
+	{
+		const uint32_t v[2] = {
+			(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
+			    ((A306_INSTRLEN & 0xffU) << 24),          /* VS */
+			(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+			    ((A306_INSTRLEN & 0xffU) << 24),          /* FS */
+		};
+		w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, v, 2);
+	}
+	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[2], A306_S2_HLSQ_VSFS);
+
+	{
+		const uint32_t sp = (1U << 20);                   /* SLEEPMODE 1 */
+		w = op2_c3_type0(ring, w, A3XX_SP_SP_CTRL_REG, &sp, 1);
+	}
+	{
+		/*
+		 * LENGTH is the instruction count; INSTRBUFFERMODE = BUFFER
+		 * means the shader executes out of the state memory we are
+		 * about to fill, rather than from a separate cache. Footprints
+		 * are 1 register because these shaders touch r0 only.
+		 */
+		const uint32_t v[3] = {
+			(0U << 0) | (0U << 1) | (1U << 4) | (1U << 10) |
+			    (0U << 20) | (1U << 21) |
+			    ((A306_INSTRLEN & 0xffU) << 24),          /* VS_CTRL0 */
+			(A306_CONSTLEN & 0x3ffU) |
+			    ((A306_CONSTLEN - 1U) << 10),             /* VS_CTRL1 */
+			0U,                                       /* VS_PARAM */
+		};
+		w = op2_c3_type0(ring, w, A3XX_SP_VS_CTRL_REG0, v, 3);
+	}
+	{
+		const uint32_t v[2] = {
+			0U,                                       /* OBJ_OFFSET  */
+			0U,                                       /* OBJ_START   */
+		};
+		w = op2_c3_type0(ring, w, A3XX_SP_VS_OBJ_OFFSET_REG, v, 2);
+	}
+	{
+		const uint32_t v = A306_INSTRLEN;
+		w = op2_c3_type0(ring, w, A3XX_SP_VS_LENGTH_REG, &v, 1);
+	}
+	{
+		const uint32_t v[3] = {
+			(0U << 0) | (0U << 1) | (1U << 4) | (1U << 10) |
+			    (1U << 18) | (1U << 20) | (1U << 21) |
+			    ((A306_INSTRLEN & 0xffU) << 24),          /* FS_CTRL0 */
+			(A306_CONSTLEN & 0x3ffU) |
+			    ((A306_CONSTLEN - 1U) << 10) |
+			    (63U << 24),                              /* FS_CTRL1 */
+			/*
+			 * FS constants start at 128: the fragment stage's
+			 * constant object is the second half of the shared
+			 * space. SHADEROBJOFFSET is 128 - length in BUFFER
+			 * mode, which is where fd3's fsoff comes from.
+			 */
+			(128U << 16) | ((128U - A306_INSTRLEN) << 25),
+		};
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_CTRL_REG0, v, 3);
+	}
+	{
+		const uint32_t v = (63U << 8);                    /* no depth */
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &v, 1);
+	}
+	{
+		const uint32_t v = A306_INSTRLEN;
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_LENGTH_REG, &v, 1);
+	}
+	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[3], A306_S2_SP_CFG);
+
+	/*
+	 * Now the uploads, in the order freedreno uses: vertex program, then
+	 * fragment program, each followed by its constant block.
+	 */
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS,
+	    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, kIr3CopyConst, 10);
+	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[4], A306_S2_VS_SHADER);
+
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS,
+	    CP_STATE_TYPE_CONSTANTS, 0, 8, kVsConst, 16);
+	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[5], A306_S2_VS_CONST);
+
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+	    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, kIr3CopyConst, 10);
+	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[6], A306_S2_FS_SHADER);
+
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+	    CP_STATE_TYPE_CONSTANTS, 0, 8, kFsConst, 16);
+	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[7], A306_S2_FS_CONST);
+
+	gOP2C3S.ringEnd = w;
+
+	op2_flush_dcache((vm_offset_t)fRingVirt, A306_RB_BYTES);
+	op2_barrier();
+
+	IOLog("OP2 GPU8916 C3S: submitting %u dwords at ring[%u] "
+	    "(SP/HLSQ config via type-0, then 4x CP_LOAD_STATE)\n",
+	    w - gOP2C3S.ringStart, gOP2C3S.ringStart);
+
+	/*
+	 * Re-unhalt before publishing.
+	 *
+	 * C2 ends by writing CP_ME_CNTL = 0 to start the ME, and its packets
+	 * then run. b299/b300/b301 appended a second submission to the same
+	 * ring and nothing in it executed -- while C2's fence, in the same
+	 * boot and the same page, did. The cheapest explanation is that the ME
+	 * is no longer running by the time the second submission is published,
+	 * and the cheapest test is to read CP_ME_CNTL here and unhalt again.
+	 * The control fence at dword 0 then separates "not executing" from
+	 * "writing to the wrong place": if dword 0 lands too, the ME was fine
+	 * and the address was the problem.
+	 */
+	gOP2C3S.meCntlBefore = op2_rd(fGPU, AXXX_CP_ME_CNTL);
+	gOP2C3S.meStatusBefore = op2_rd(fGPU, AXXX_CP_ME_STATUS);
+
+	/*
+	 * Halt, publish, then run.
+	 *
+	 * C2 works because it publishes WPTR *and then* unhalts, so the ME
+	 * starts with the ring already advanced. Simply bumping WPTR on a
+	 * running ME did nothing in b301: RPTR reached 120 (the PFP), and no
+	 * packet executed. So the second submission gets the same shape as the
+	 * first -- halt, write WPTR, unhalt -- rather than a bare WPTR write.
+	 *
+	 * The halt bit is 28 (CP_ME_CNTL.HALT, adreno_common.xml:176); bit 29
+	 * is BUSY, which is why the readback below is not a failure signal.
+	 */
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+	IODelay(100);
+	op2_barrier();
+
+	op2_wr(fGPU, AXXX_CP_RB_WPTR, w);
+	IODelay(100);
+	op2_barrier();
+
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, 0);
+	IODelay(100);
+	op2_barrier();
+	gOP2C3S.wptr = op2_rd(fGPU, AXXX_CP_RB_WPTR);
+
+	/*
+	 * Wait on the last fence, then read every word. In-order execution
+	 * means the last landing implies the rest, but reading all eight is
+	 * what turns that into a measurement -- and if execution stopped
+	 * early, the pattern of hits names the group.
+	 */
+	for (uint32_t i = 0; i < 400; i++) {
+		op2_flush_dcache((vm_offset_t)fStatusVirt, 64);
+		if (st32[kFenceDw[A306_S2_FENCES - 1]] == A306_S2_FS_CONST) {
+			break;
+		}
+		IODelay(1000);
+	}
+
+	gOP2C3S.landed = 0;
+	for (uint32_t i = 0; i < A306_S2_FENCES; i++) {
+		gOP2C3S.fences[i] = st32[kFenceDw[i]];
+		if (gOP2C3S.fences[i] == A306_S2_BASE + 1U + i) {
+			gOP2C3S.landed++;
+		}
+	}
+
+	gOP2C3S.rptr = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+	gOP2C3S.meCntlAfter = op2_rd(fGPU, AXXX_CP_ME_CNTL);
+	gOP2C3S.meStatusAfter = op2_rd(fGPU, AXXX_CP_ME_STATUS);
+	gOP2C3S.rbStatus = op2_rd(fGPU, A3XX_RBBM_STATUS);
+	gOP2C3S.hwFault = op2_rd(fGPU, A3XX_CP_HW_FAULT);
+	gOP2C3S.intStatus = op2_rd(fGPU, A3XX_RBBM_INT_0_STATUS);
+	gOP2C3S.ahbError = op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS);
+
+	IOLog("OP2 GPU8916 C3S: fences %u/%u alive=0x%08x hlsqctl=0x%08x "
+	    "vsfs=0x%08x spcfg=0x%08x\n",
+	    gOP2C3S.landed, A306_S2_FENCES, gOP2C3S.fences[0],
+	    gOP2C3S.fences[1], gOP2C3S.fences[2], gOP2C3S.fences[3]);
+	/*
+	 * The page's first cache line, raw. b305 had two fences there read back
+	 * as the fill while later ones landed, so whatever occupies these words
+	 * is worth seeing rather than inferring.
+	 */
+	IOLog("OP2 GPU8916 C3S: status[0..7]=%08x %08x %08x %08x %08x %08x "
+	    "%08x %08x\n",
+	    st32[0], st32[1], st32[2], st32[3], st32[4], st32[5], st32[6],
+	    st32[7]);
+	IOLog("OP2 GPU8916 C3S: fences vssh=0x%08x vsc=0x%08x fssh=0x%08x "
+	    "fsc=0x%08x\n",
+	    gOP2C3S.fences[4], gOP2C3S.fences[5], gOP2C3S.fences[6],
+	    gOP2C3S.fences[7]);
+	IOLog("OP2 GPU8916 C3S: ME_CNTL 0x%08x -> 0x%08x ME_STATUS 0x%08x -> "
+	    "0x%08x RPTR=%u WPTR=%u RBBM=0x%08x HW_FAULT=0x%08x INT0=0x%08x "
+	    "AHB_ERR=0x%08x\n",
+	    gOP2C3S.meCntlBefore, gOP2C3S.meCntlAfter, gOP2C3S.meStatusBefore,
+	    gOP2C3S.meStatusAfter, gOP2C3S.rptr, gOP2C3S.wptr,
+	    gOP2C3S.rbStatus, gOP2C3S.hwFault, gOP2C3S.intStatus,
+	    gOP2C3S.ahbError);
+
+	if (gOP2C3S.landed == A306_S2_FENCES) {
+		IOLog("OP2 GPU8916 C3S: the whole chain retired - CP type-0 "
+		    "reaches the pipe window AND HLSQ accepts CP_LOAD_STATE\n");
+	} else {
+		IOLog("OP2 GPU8916 C3S: stopped after %u fences - the first "
+		    "missing one names the group\n", gOP2C3S.landed);
+	}
+
+	return gOP2C3S.landed == A306_S2_FENCES;
 }
 
 /*
@@ -2141,6 +2675,18 @@ op2_gpu8916_report_thread(__unused void *param, __unused wait_result_t wr)
 			    (uint32_t)__builtin_popcount(gOP2C4.alive),
 			    gOP2C4.total, gOP2C4.alive, gOP2C4.rbbmAfter);
 		}
+		if (gOP2C3S.ran) {
+			IOLog("OP2 GPU8916 C3S: ring[%u..%u] fences %u/%u "
+			    "alive=0x%08x hlsqctl=0x%08x vsfs=0x%08x "
+			    "spcfg=0x%08x vssh=0x%08x vsc=0x%08x fssh=0x%08x "
+			    "fsc=0x%08x rptr=%u rbbm=0x%08x fault=0x%08x\n",
+			    gOP2C3S.ringStart, gOP2C3S.ringEnd, gOP2C3S.landed,
+			    A306_S2_FENCES, gOP2C3S.fences[0], gOP2C3S.fences[1],
+			    gOP2C3S.fences[2], gOP2C3S.fences[3],
+			    gOP2C3S.fences[4], gOP2C3S.fences[5],
+			    gOP2C3S.fences[6], gOP2C3S.fences[7],
+			    gOP2C3S.rptr, gOP2C3S.rbStatus, gOP2C3S.hwFault);
+		}
 	}
 }
 
@@ -2271,6 +2817,13 @@ OP2GPU8916::start(IOService *provider)
 			 */
 			if (fFlags & OP2_GPU_FLAG_PIPE) {
 				pipeProbe();
+			}
+			/*
+			 * Appends to the C2 ring, so it runs after ringStart()
+			 * and refuses if that submission did not land.
+			 */
+			if (fFlags & OP2_GPU_FLAG_STATE) {
+				stateProbe();
 			}
 		}
 	} else {
