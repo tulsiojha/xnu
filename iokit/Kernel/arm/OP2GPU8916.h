@@ -91,6 +91,14 @@ private:
 	uint64_t fIbPhys;
 	void *fC3Virt;
 	uint64_t fC3Phys;
+	/*
+	 * b343: the vertex/fragment program in real memory. fd3 executes
+	 * shaders out of state memory (SP_*_OBJ_START_REG, INSTRBUFFERMODE
+	 * BUFFER), not out of the CP_LOAD_STATE upload, so the SP needs a
+	 * physical address it can fetch instructions from.
+	 */
+	void *fShaderVirt;
+	uint64_t fShaderPhys;
 	bool drawProbe(void);
 	bool pipeProbe(void);
 	bool stateProbe(void);

@@ -1759,6 +1759,70 @@ OP2GPU8916::ringStart(void)
  * That keeps the first draw's failure surface to the state path itself.
  * ========================================================================= */
 #define CP_LOAD_STATE_OP            0x30U
+#define CP_INVALIDATE_STATE_OP      0x3bU
+
+/*
+ * b345 -- fd3_emit_restore()'s non-zero values.
+ *
+ * The working conclusion for the last dozen boots has been "the state is
+ * field-for-field identical to fd3". Reading fd3_emit_restore() end to end
+ * for the first time shows that is true only of the register groups this
+ * driver thought to compare. fd3 writes nine things that appear nowhere in
+ * this file. Four are zero, or equal to the reset value, and are excluded on
+ * inspection:
+ *
+ *   GRAS_SC_CONTROL      0x2072  RENDER_MODE(RB_RENDERING_PASS=0) |
+ *                                MSAA_SAMPLES(MSAA_ONE=0) | RASTER_MODE(0)  = 0
+ *   GRAS_CL_GB_CLIP_ADJ  0x2044  HORZ(0) | VERT(0)                            = 0
+ *   HLSQ_CONST_VS/FS_PRESV_RANGE
+ *                        0x2206  STARTENTRY(0) | ENDENTRY(0)                  = 0
+ *   PC_VERTEX_REUSE_BLOCK_CNTL / PC_RESTART_INDEX / PC_VSTREAM_CONTROL
+ *                                already emitted by 2c
+ *
+ * Five are not, and this driver has never written any of them:
+ *
+ *   0x0c81 GRAS_TSE_DEBUG_ECO = 1     TSE is the triangle setup engine, the
+ *                                     value is a workaround, and the a3xx
+ *                                     XML documents none of it
+ *   0x0ee0 UNKNOWN_0EE0       = 3
+ *   0x0e43 UNKNOWN_0E43       = 1
+ *   0x0f03 UNKNOWN_0F03       = 1
+ *   0x0c3d UNKNOWN_0C3D       = 1
+ *
+ * plus two more from the same function:
+ *
+ *   0x22d6 SP_VS_PVT_MEM  dword 0 = 0x08000001   (we wrote 0)
+ *   0x22e4 SP_FS_PVT_MEM  dword 0 = 0x08000001   (we wrote 0)
+ *   CP_INVALIDATE_STATE (0x3b) payload 0x7fff    (never emitted)
+ *
+ * fd3 emits the invalidate after a WFI and before any state, so it goes
+ * first here. The WFI itself is not copied: it is a drain, not a
+ * configuration, and this stream already has one before the draw.
+ *
+ * fd3_emit_restore() is fd3_emit.c:900-1010.
+ */
+#define A306_D4_RESTORE_SET     1
+#define A3XX_GRAS_TSE_DEBUG_ECO (0x0c81U)
+#define A3XX_UNKNOWN_0EE0       (0x0ee0U)
+#define A3XX_UNKNOWN_0E43       (0x0e43U)
+#define A3XX_UNKNOWN_0F03       (0x0f03U)
+#define A3XX_UNKNOWN_0C3D       (0x0c3dU)
+#define A306_PVT_MEM_CTRL       (0x08000001U)
+
+/*
+ * b344 asked whether HLSQ/SP state survives a submission boundary, by
+ * binding the program inside the drawing submission. Boot 1 returned
+ * `fences 2/4` with the fence behind CP_DRAW_INDX missing, which is a
+ * different question than b343 could ask but is confounded: between F1 and
+ * F2 sit the bind, the HLSQ flush, the wait and the draw, and a stall at any
+ * of them loses F2 identically.
+ *
+ * It is gated off rather than deleted so b345 keeps b343's well-measured
+ * submission as its control -- b343 retired 4/4 on both boots -- and moves
+ * exactly one variable: the restore set. The persistence question is still
+ * open and comes back once something rasterizes at all.
+ */
+#define A306_D4_BIND_IN_DRAW    0
 #define CP_STATE_SRC_DIRECT         0U
 #define CP_STATE_TYPE_SHADER        0U
 #define CP_STATE_TYPE_CONSTANTS     1U
@@ -1924,6 +1988,10 @@ struct op2_c3_state {
 	uint32_t rptrBeforeRewind;
 	uint32_t rptrAfterRewind;
 } gOP2C3S;
+
+/* The shader page's physical address, set by 2b, used by every draw. */
+static uint32_t gOP2ShaderPhys;
+
 
 /*
  * A fence is a CP_MEM_WRITE to a distinct word of the pre-filled status page.
@@ -2154,15 +2222,51 @@ OP2GPU8916::stateProbe(void)
 		const uint32_t sp = (1U << 20);                   /* SLEEPMODE 1 */
 		w = op2_c3_type0(ring, w, A3XX_SP_SP_CTRL_REG, &sp, 1);
 	}
+	/*
+	 * b343 -- the program in real memory.
+	 *
+	 * fd3 executes shaders out of state memory, not out of the
+	 * CP_LOAD_STATE upload: it points SP_VS_OBJ_START_REG at the shader's
+	 * BO (fd3_program.c:274, OUT_RELOC(ring, vp->bo, 0, 0, 0)) and leaves
+	 * INSTRBUFFERMODE at its default of BUFFER (fd3_program.c:98,
+	 * `vpbuffer = BUFFER`).
+	 *
+	 * This file had the BUFFER *offsets* -- SHADEROBJOFFSET 0 for the VS
+	 * and 128-5 for the FS, which is exactly fd3's fsoff -- but wrote the
+	 * CACHE mode bit and left both OBJ_START registers at 0. So the SP
+	 * was told to execute a program at physical address 0. Nothing faults,
+	 * the draw retires, and no vertex is ever produced: the shape of every
+	 * boot in this project.
+	 *
+	 * The five instructions go in a page the GPU can reach, because
+	 * kIr3CopyConst is kernel text and its physical address is not
+	 * something this driver can name. They are copied at BOTH offsets the
+	 * SP can be told to use -- 0 (the VS's) and (128-5)*8 = 984 (the FS's)
+	 * -- which is free because both stages run the same program.
+	 */
+	if (fShaderVirt == NULL) {
+		fShaderVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
+		    &fShaderPhys);
+		if (fShaderVirt == NULL) {
+			IOLog("OP2 GPU8916 C3S: no shader page\n");
+			return false;
+		}
+	}
+	memcpy(fShaderVirt, kIr3CopyConst, A306_INSTRLEN * 8U);
+	memcpy((void *)((uintptr_t)fShaderVirt +
+	    (128U - A306_INSTRLEN) * 8U), kIr3CopyConst, A306_INSTRLEN * 8U);
+	op2_flush_dcache((vm_offset_t)fShaderVirt, PAGE_SIZE);
+	gOP2ShaderPhys = (uint32_t)fShaderPhys;
 	{
 		/*
 		 * LENGTH is the instruction count; INSTRBUFFERMODE = BUFFER
-		 * means the shader executes out of the state memory we are
-		 * about to fill, rather than from a separate cache. Footprints
-		 * are 1 register because these shaders touch r0 only.
+		 * (bit 1) means the shader executes out of the state memory at
+		 * OBJ_START, which is what fd3 does and what the offsets below
+		 * were always laid out for. Footprints are 1 register because
+		 * these shaders touch r0 only.
 		 */
 		const uint32_t v[3] = {
-			(0U << 0) | (0U << 1) | (1U << 4) | (1U << 10) |
+			(0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
 			    (0U << 20) | (1U << 21) |
 			    ((A306_INSTRLEN & 0xffU) << 24),          /* VS_CTRL0 */
 			(A306_CONSTLEN & 0x3ffU) |
@@ -2190,9 +2294,14 @@ OP2GPU8916::stateProbe(void)
 		w = op2_c3_type0(ring, w, A3XX_SP_VS_CTRL_REG0, v, 3);
 	}
 	{
+		/*
+		 * b343: OBJ_START is the address the SP fetches from. It was 0
+		 * -- physical address 0 -- for both stages. See the b343 note
+		 * above SP_VS_CTRL_REG0.
+		 */
 		const uint32_t v[2] = {
 			0U,                                       /* OBJ_OFFSET  */
-			0U,                                       /* OBJ_START   */
+			(uint32_t)fShaderPhys,                    /* OBJ_START   */
 		};
 		w = op2_c3_type0(ring, w, A3XX_SP_VS_OBJ_OFFSET_REG, v, 2);
 	}
@@ -2202,7 +2311,7 @@ OP2GPU8916::stateProbe(void)
 	}
 	{
 		const uint32_t v[3] = {
-			(0U << 0) | (0U << 1) | (1U << 4) | (1U << 10) |
+			(0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
 			    (1U << 18) | (1U << 20) | (1U << 21) |
 			    ((A306_INSTRLEN & 0xffU) << 24),          /* FS_CTRL0 */
 			(A306_CONSTLEN & 0x3ffU) |
@@ -2217,6 +2326,17 @@ OP2GPU8916::stateProbe(void)
 			(128U << 16) | ((128U - A306_INSTRLEN) << 25),
 		};
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_CTRL_REG0, v, 3);
+	}
+	{
+		/*
+		 * b343: SP_FS_OBJ_START_REG. Never written before, so it was
+		 * 0 -- the same fault as the VS side. The shader page holds the
+		 * program at both offsets (0 and 984), so the SP finds it
+		 * whether it uses OBJ_START alone or OBJ_START +
+		 * SHADEROBJOFFSET.
+		 */
+		const uint32_t v = (uint32_t)fShaderPhys;
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG + 1U, &v, 1);
 	}
 	{
 		const uint32_t v = (63U << 8);                    /* no depth */
@@ -2405,6 +2525,27 @@ static const uint32_t kDrawFenceDw[A306_D2_FENCES] = { 32, 33, 34, 35 };
 
 #define A306_D2_FENCE_ALL       0x0000ffffU   /* "every group ran" */
 
+/*
+ * RB_MSAA_CONTROL (0x20c2) -- the field this driver never wrote, and the last
+ * silent-discard candidate in the render backend.
+ *
+ * a3xx.xml: DISABLE pos 10, SAMPLES 12:15, SAMPLE_MASK **16:31**. This file
+ * wrote 0 here since 2c, under the comment "one sample" -- and 0 in
+ * SAMPLE_MASK masks out every sample. A fragment with no covered sample is
+ * discarded by the RB without a fault, the draw retires, and the target is
+ * untouched: the exact signature of every boot in this project.
+ *
+ * fd3 never writes 0 here. Both places it touches the register send
+ * DISABLE | SAMPLES(MSAA_ONE) | SAMPLE_MASK(0xffff):
+ *
+ *   fd3_emit.c:871   fd3_emit_restore()   (once per batch)
+ *   fd3_gmem.c:220   the gmem path
+ *
+ * 0xffff0400 is that value: bit 10 (MSAA disabled), samples 0 (one sample),
+ * mask 0xffff (every sample covered).
+ */
+#define A306_RB_MSAA_ONCE       ((1U << 10) | (0xffffU << 16))
+
 struct op2_c3_draw {
 	bool     ran;
 	uint32_t landed;
@@ -2514,7 +2655,11 @@ OP2GPU8916::drawState(void)
 		 * from the first draw. ALPHA_TEST_FUNC stays NEVER (0).
 		 */
 		const uint32_t rc = 0U;
-		const uint32_t msaa = 0U;                 /* one sample        */
+		/*
+		 * b342: was 0, which is SAMPLE_MASK 0 -- every sample
+		 * masked out. See A306_RB_MSAA_ONCE.
+		 */
+		const uint32_t msaa = A306_RB_MSAA_ONCE;
 		const uint32_t mrtc = 0x0f000000U;        /* COMPONENT_ENABLE  */
 		const uint32_t blend = 0U;
 		const uint32_t depth = 0U;                /* test off          */
@@ -3273,7 +3418,21 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  *   nothing                    no fragment reaches the RB even in memory it
  *                              demonstrably can reach
  */
-#define A306_D4_RUN_LADDER      0
+/*
+ * b342: the ladder is back on, one rung, because the 64 KiB window is the
+ * only target whose scan is not blind.
+ *
+ * The page draw's window is 1024 bytes -- four rows at a 256-byte pitch --
+ * while the point sits on row 62 (byte 15872). b340/b341 read "changed 0"
+ * there as "no fragment reaches the RB", and that reading is safe only
+ * because the ladder's 64 KiB windows cover row 62 and also said changed 0.
+ * With the viewport flipped (A306_D4_CENTRE_DW) both land on dw 0, but the
+ * ladder still scans 16K dwords instead of 768, so it is the measurement and
+ * the page draw is the confirmation.
+ *
+ * Submission 1 = the ladder's 64 KiB window, submission 2 = the page draw.
+ */
+#define A306_D4_RUN_LADDER      1
 /*
  * b336: NumIndices is passed explicitly rather than derived from `step`,
  * because the page draw reuses step A306_D4_STEPS-1 and needs a real vertex.
@@ -3298,12 +3457,18 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_D4_VPC_ATTR        ((1U << 12) | (1U << 28))  /* THRDASSIGN, LMSIZE */
 #define A306_D4_BIN_WIDTH       (((A306_TGT_W >> 5) & 0xffU) << 4)
 /*
- * Row 31, column 31: the point is at the centre of pixel (31,31), pitch 64
- * dwords. Only used to judge a hit; the scan itself does not depend on it.
- */
-/*
- * Where the pixel lands: pixel (0,0), because kVsConst puts the vertex at NDC
- * -31/32 rather than at the origin. dw 0 of the target, not dw 2015.
+ * Where the pixel lands. kVsConst puts the vertex at NDC (-31/32, -31/32),
+ * and the viewport is translate 31.5, scale +/-32, so
+ *
+ *   x_win = -0.96875 * 32 + 31.5 =  0.5  -> column 0
+ *   y_win = -0.96875 * -32 + 31.5 = 62.5 -> row 62   (YSCALE -32)
+ *   y_win = -0.96875 *  32 + 31.5 =  0.5 -> row 0    (YSCALE +32)
+ *
+ * b342 flips YSCALE to +32 for that reason: row 62 of a 256-byte pitch is
+ * byte 15872, and the page draw's window is 1024 bytes, so the old
+ * prediction ("dw 0") was arithmetically impossible and the page draw could
+ * not have seen a pixel at all. With the flip the prediction is true and the
+ * point lands on the first dword of the target.
  */
 #define A306_D4_CENTRE_DW       (0U)
 /*
@@ -3458,7 +3623,7 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_DI_ONE_POINT_ALT       (1U | (2U << 6) | (1U << 14))
 
 static const char *const kOP2D4What[A306_D4_STEPS] = {
-	"b341: PSIZEREGID 0xFC -- page draw is the only submission",
+	"b345: fd3 restore set, 1 vertex",
 };
 
 struct op2_c3_sysmem {
@@ -3599,6 +3764,78 @@ op2_gpu_ring_append(volatile uint32_t *gpu, uint32_t need, uint32_t *rptr)
  * type-3 fence first, which is exactly the shape b309/b310/b311 wedged on.
  */
 static uint32_t
+op2_c3_shader_bind(uint32_t *ring, uint32_t w, uint32_t shaderPhys)
+{
+	const uint32_t vs[3] = {
+		(0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
+		    (0U << 20) | (1U << 21) |
+		    ((A306_INSTRLEN & 0xffU) << 24),          /* VS_CTRL0 */
+		(A306_CONSTLEN & 0x3ffU) |
+		    ((A306_CONSTLEN - 1U) << 10),             /* VS_CTRL1 */
+		(0U << 0) | (0xFCU << 8),                         /* VS_PARAM */
+	};
+	const uint32_t vso[2] = { 0U, shaderPhys };   /* OBJ_OFFSET, OBJ_START */
+	const uint32_t fsc[3] = {
+		(0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
+		    (1U << 18) | (1U << 20) | (1U << 21) |
+		    ((A306_INSTRLEN & 0xffU) << 24),          /* FS_CTRL0 */
+		(A306_CONSTLEN & 0x3ffU) |
+		    ((A306_CONSTLEN - 1U) << 10) | (63U << 24),   /* FS_CTRL1 */
+		(128U << 16) | ((128U - A306_INSTRLEN) << 25),    /* OBJ_OFFSET */
+	};
+	const uint32_t len = A306_INSTRLEN;
+	const uint32_t hlsq[2] = {
+		(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
+		    ((A306_INSTRLEN & 0xffU) << 24),          /* VS: const 0     */
+		(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+		    ((A306_INSTRLEN & 0xffU) << 24),          /* FS: const 128   */
+	};
+
+	w = op2_c3_type0(ring, w, A3XX_SP_VS_CTRL_REG0, vs, 3);
+	w = op2_c3_type0(ring, w, A3XX_SP_VS_OBJ_OFFSET_REG, vso, 2);
+	w = op2_c3_type0(ring, w, A3XX_SP_VS_LENGTH_REG, &len, 1);
+	w = op2_c3_type0(ring, w, A3XX_SP_FS_CTRL_REG0, fsc, 3);
+	w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG + 1U, &shaderPhys, 1);
+	w = op2_c3_type0(ring, w, A3XX_SP_FS_LENGTH_REG, &len, 1);
+	w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, hlsq, 2);
+
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS, CP_STATE_TYPE_SHADER,
+	    0, A306_INSTRLEN, kIr3CopyConst, 10);
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS, CP_STATE_TYPE_CONSTANTS,
+	    0, 8, kVsConst, 16);
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS, CP_STATE_TYPE_SHADER,
+	    0, A306_INSTRLEN, kIr3CopyConst, 10);
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS, CP_STATE_TYPE_CONSTANTS,
+	    0, 8, kFsConst, 16);
+
+	return w;
+}
+
+/*
+ * b344 -- the program, in the SAME submission as the draw.
+ *
+ * Every draw this project has ever issued ran in a submission that did not
+ * contain the shader: stage 2b uploaded the program and the constants in one
+ * submission, 2c and 2e/D4 then drew in others. That was never a decision,
+ * it is how the stages were built -- 2b exists to answer "does HLSQ accept
+ * CP_LOAD_STATE", and the draw path inherited its leftovers.
+ *
+ * fd3 never works that way. Program, constants, state and draw are emitted
+ * into one ring in one batch (fd3_program_emit then fd3_draw), so the SP is
+ * never asked to run a program from a previous submission.
+ *
+ * b344 does not assume the difference matters; it removes it. The bind above
+ * is emitted immediately before the HLSQ flush and the draw, so the SP has
+ * its program, its object address and its constants in the submission that
+ * asks it to run.
+ *
+ *   a pixel appears   state does not survive a submission boundary here, and
+ *                     the whole 2b/2c/2e split was the bug
+ *   still nothing     the program is in the right place at the right time
+ *                     and the fault is inside the pipe (PC dispatch or the
+ *                     VPC route of the position)
+ */
+static uint32_t
 op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
     uint32_t numIdx, uint32_t tgtPhys, uint32_t fenceDw0, uint32_t fenceVal0)
 {
@@ -3654,9 +3891,21 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * changed nothing, so it is no longer a rung.
 	 */
 	{
+		/*
+		 * b342: YSCALE is +32, not -32. This is a measurement fix, not
+		 * a hypothesis -- see A306_D4_CENTRE_DW. The vertex sits at
+		 * NDC y = -31/32, so with the GL-style negative scale the
+		 * point lands on row 62 (byte 15872), which is 15 KiB past the
+		 * page draw's 1024-byte window: that draw could not have seen
+		 * a pixel even if the RB were working perfectly. With +32 it
+		 * lands on row 0, the first dword of the target.
+		 *
+		 * The ladder's 64 KiB windows contain row 62 either way, so
+		 * this changes nothing about their reading.
+		 */
 		const uint32_t vp[6] = {
-			A306_D4_HALF, 0x42000000U,   /* XOFFSET 31.5, XSCALE 32 */
-			A306_D4_HALF, 0xc2000000U,   /* YOFFSET 31.5, YSCALE -32 */
+			A306_D4_HALF, 0x42000000U,   /* XOFFSET 31.5, XSCALE  32 */
+			A306_D4_HALF, 0x42000000U,   /* YOFFSET 31.5, YSCALE  32 */
 			0x3f000000U, 0x3f000000U,    /* ZOFFSET/ZSCALE 0.5 */
 		};
 
@@ -3691,7 +3940,7 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t v[8] = {
 			A306_RB_MODE_BYPASS,          /* 0x20c0 MODE_CONTROL */
 			rbrc,                         /* 0x20c1 RENDER_CNTL   */
-			0U,                           /* 0x20c2 MSAA_CONTROL  */
+			A306_RB_MSAA_ONCE,            /* 0x20c2 MSAA_CONTROL  */
 			0U,                           /* 0x20c3 ALPHA_REF     */
 			A306_MRT0_CONTROL,            /* 0x20c4 MRT0.CONTROL  */
 			A306_MRT0_BUF_INFO,           /* 0x20c5 MRT0.BUF_INFO */
@@ -3842,6 +4091,44 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		}
 	}
 
+
+	/*
+	 * b345 -- fd3's restore set, in front of every state group.
+	 *
+	 * Five non-zero values this driver has never written, plus the state
+	 * invalidate and the private-memory control word. See the defines
+	 * above for the list and for the four fd3 restore items that are zero
+	 * and were excluded on inspection.
+	 *
+	 * Read it as:
+	 *
+	 *   a pixel appears   the rasterizer was never enabled. GRAS_TSE_-
+	 *                     DEBUG_ECO or one of the 0x0e/0x0f unknowns is
+	 *                     an enable, not a workaround, and every "the draw
+	 *                     retires and nothing happens" since 2c was taken
+	 *                     with the pipe half-initialised.
+	 *   changed 0         the restore set is excluded as a class, and the
+	 *                     fault is inside the groups already compared --
+	 *                     which is a much smaller place than it was.
+	 */
+	if (A306_D4_RESTORE_SET) {
+		const uint32_t one = 1U, three = 3U;
+		const uint32_t pvt[3] = { A306_PVT_MEM_CTRL, 0U, 0U };
+
+		ring[w++] = cp_type3_packet(CP_INVALIDATE_STATE_OP, 1);
+		ring[w++] = 0x00007fffU;
+		w = op2_c3_type0(ring, w, A3XX_GRAS_TSE_DEBUG_ECO, &one, 1);
+		w = op2_c3_type0(ring, w, A3XX_UNKNOWN_0EE0, &three, 1);
+		w = op2_c3_type0(ring, w, A3XX_UNKNOWN_0E43, &one, 1);
+		w = op2_c3_type0(ring, w, A3XX_UNKNOWN_0F03, &one, 1);
+		w = op2_c3_type0(ring, w, A3XX_UNKNOWN_0C3D, &one, 1);
+		w = op2_c3_type0(ring, w, 0x22d6U, pvt, 3);   /* SP_VS_PVT_MEM */
+		w = op2_c3_type0(ring, w, 0x22e4U, pvt, 3);   /* SP_FS_PVT_MEM */
+	}
+
+	if (A306_D4_BIND_IN_DRAW) {
+		w = op2_c3_shader_bind(ring, w, gOP2ShaderPhys);
+	}
 
 	/* F1 -- the state retired. If this is missing, F0 named the innocent. */
 	w = op2_c3_fence(ring, w, statusPhys, f1Dw, f1Val);
