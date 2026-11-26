@@ -3035,16 +3035,24 @@ OP2GPU8916::drawPoint(void)
  *      because b320/b321 wrote the pair together and the pair hung the draw
  *   2  + VPC_ATTR/VPC_PACK                          -- VPC's thread assignment
  *
+ * b325 changed what a rung *is*. Its three rungs measured the register groups
+ * the earlier ladders had been accumulating, and all three returned `changed 0`
+ * with 3/3 fences, so those groups are now the base rather than rungs. The two
+ * variables b326 varies are the ones the source says are wrong: the initiator's
+ * PRIM_TYPE (9 vs 1) and PC_PRIM_VTX_CNTL (9, which the XML reads as
+ * STRIDE_IN_VPC 9, vs fd3's value).
+ *
  * Everything the earlier ladders added -- the viewport at the pixel centre,
  * RB_FRAME_BUFFER_DIMENSION, the screen scissor and BIN_WIDTH, and HLSQ_FLUSH
  * -- is now part of step 0, because b319/b320/b321 each measured those and none
  * of them changed the outcome. Keeping them out of the baseline would spend
  * rungs re-testing settled things.
  *
- * PC_PRIM_VTX_CNTL (0x21ec) is not in the ladder any more, and that is a
- * result: b319 left it at 2c's 9 and the draws retired, then wrote 0 to it and
- * the pipe hung (fences 2/3, ME_CNTL bit 29 BUSY). It is load-bearing for a
- * draw and 9 is the value that works.
+ * PC_PRIM_VTX_CNTL (0x21ec) is step 2. b319 recorded that writing 0 to it hung
+ * the pipe (fences 2/3, ME_CNTL bit 29 BUSY), which is why it was left alone --
+ * but 0 and fd3's value are not the same thing: 0 is STRIDE_IN_VPC 0 with
+ * PROVOKING_VTX_LAST clear, and fd3 sets that bit. Step 2 is the first time this
+ * register is written with a value the source actually produces.
  *
  * A step that lands a pixel stops the ladder, and then one more draw repeats
  * *that* step's state into a fresh target at a different address, predicting
@@ -3161,10 +3169,111 @@ OP2GPU8916::drawPoint(void)
 #define A306_D4_PAGE_SCAN_DW    ((PAGE_SIZE - A306_D4_PAGE_BYTES) / 4U)
 #define A306_D4_PAGE_FENCE_DW   73U
 
+/*
+ * The VFD group, which 2c left at zero and which fd3 never leaves at zero.
+ *
+ * 2c writes dword 0x2240 as 0 and then 0x2242..0x2245 as four zeros. Read
+ * against a3xx.xml, that is:
+ *
+ *   0x2240 VFD_CONTROL_0        = 0   TOTALATTRTOVS 0, PACKETSIZE 0,
+ *                                     STRMDECINSTRCNT 0, STRMFETCHINSTRCNT 0
+ *   0x2241 VFD_CONTROL_1        never written (reset 0)
+ *   0x2242 VFD_INDEX_MIN        = 0
+ *   0x2243 VFD_INDEX_MAX        = 0
+ *   0x2244 VFD_INSTANCEID_OFFSET= 0
+ *   0x2245 VFD_INDEX_OFFSET     = 0
+ *   0x2246 VFD_FETCH(0)         never written
+ *   0x2266 VFD_DECODE(0)        never written
+ *   0x227e VFD_VS_THREADING_THRESHOLD  never written
+ *
+ * fd3_emit_vertex_bufs() (fd3_emit.c:376) emits every one of those on the way
+ * to a draw, and when the shader takes no attributes at all it emits a
+ * const-fill fetch anyway, under this comment:
+ *
+ *     hw doesn't like to be configured for zero vbo's, it seems:
+ *     if (last < 0) {
+ *        just recycle the shader bo, we just need to point to *something* valid
+ *        struct fd_bo *dummy_vbo = vp->bo;
+ *
+ * with FETCHSIZE 0, TOTALATTRTOVS 1, PACKETSIZE 2 and one decode instruction
+ * (CONSTFILL | WRITEMASK 1 | VFMT_8_UNORM | SHIFTCNT 1 | LASTCOMPVALID).
+ * So "zero vbo's" is the one configuration the hardware is documented not to
+ * like, and it is exactly the configuration this driver has been drawing with
+ * since 2c. A VFD with zero fetch and zero decode instructions has nothing to
+ * hand the vertex shader; the draw still retires, because a draw that produces
+ * no primitive is not an error.
+ *
+ * Values composed from a3xx.xml bitfields (python, not by hand):
+ *
+ *   CONTROL_0  TOTALATTRTOVS 0:17=1  PACKETSIZE 18:21=2
+ *              STRMDECINSTRCNT 22:26=1  STRMFETCHINSTRCNT 27:31=1
+ *   CONTROL_1  MAXSTORAGE 0:3=1  REGID4VTX/REGID4INST 0 (r0)
+ *   FETCH(0)   FETCHSIZE 0:6=0  BUFSTRIDE 7:15=0  STEPRATE 24:31=1
+ *   DECODE(0)  WRITEMASK 0:3=1  CONSTFILL 4  FORMAT 6:11=0x2c (VFMT_8_UNORM)
+ *              REGID 12:19=0  SHIFTCNT 24:28=1  LASTCOMPVALID 29
+ *   THRESHOLD  REGID_THRESHOLD 0:3=15  REGID_VTXCNT 8:15=0
+ *
+ * SWAP (22:23) is 0 rather than fd3's XYZW: with FETCHSIZE 0 and CONSTFILL the
+ * decode reads no bytes, and kIr3CopyConst's first instruction overwrites
+ * r0.xyzw from c0 before anything reads it, so the field cannot affect this
+ * draw. It is left at 0 rather than copied because the a3xx_color_swap enum
+ * is not in a3xx.xml and its value would otherwise be a guess.
+ *
+ * The fetch address must be *something valid* even at FETCHSIZE 0, so it is
+ * the status page -- the one address this driver has proved the GPU can reach.
+ */
+#define A3XX_VFD_CONTROL_0          (0x2240U)
+#define A3XX_VFD_INDEX_MIN          (0x2242U)
+#define A3XX_VFD_FETCH_0            (0x2246U)
+#define A3XX_VFD_DECODE_0           (0x2266U)
+#define A3XX_VFD_VS_THREADING       (0x227eU)
+
+#define A306_D4_VFD_CTL0            0x08480001U
+#define A306_D4_VFD_CTL1            0x00000001U
+#define A306_D4_VFD_FETCH           0x01000000U
+#define A306_D4_VFD_DECODE          0x21000b11U
+#define A306_D4_VFD_THRESH          0x0000000fU
+
+/*
+ * PC_PRIM_VTX_CNTL (0x21ec) is not a primtype register, and 2c's 9 is not a
+ * primtype. a3xx.xml gives it:
+ *
+ *   STRIDE_IN_VPC       0:4    POLYMODE_FRONT_PTYPE 5:7
+ *   POLYMODE_BACK_PTYPE 8:10   POLYMODE_ENABLE      12
+ *   PRIMITIVE_RESTART   20     PROVOKING_VTX_LAST   25     PSIZE 26
+ *
+ * so 9 is STRIDE_IN_VPC = 9, and nothing else: the VPC is told every vertex
+ * carries nine vec4 slots to the fragment stage. fd3's value for a shader with
+ * no varyings is `align(fp->total_in, 4) / 4` = **0**, plus
+ * PROVOKING_VTX_LAST (bit 25), which 9 never sets because 9 is bit 3.
+ *
+ * 2c's comment says "PRIMTYPE uses the same enum as the PM4 VGT_DRAW_INITIATOR,
+ * so 9 is POINTLIST" -- there is no PRIMTYPE field here at all.
+ */
+#define A306_D4_PRIMVTX_FD3         (1U << 25)
+
+/*
+ * The initiator's PRIM_TYPE, as 2d has always sent it: 9.
+ *
+ * fd3's own draw path sends DI_PT_POINTLIST from its primtypes[] table, and
+ * sends 9 only in one place (fd3_draw.c:85): `primtype = DI_PT_POINTLIST_PSIZE`
+ * when the vertex shader writes gl_PointSize. If 9 *is* POINTLIST_PSIZE, then
+ * this draw has been asking the pipe to take its point size from a vertex
+ * register: SP_VS_PARAM_REG is 0, so PSIZEREGID is r0, and kIr3CopyConst fills
+ * r0 from c0 -- x = -0.96875. A negative point size clamps to the minimum, which
+ * is sub-pixel, and a sub-pixel point covers nothing. That is the same failure
+ * signature as GRAS_SU_POINT_MINMAX's 0x0010, from a different register.
+ *
+ * 1 is POINTLIST in every freedreno primtype table this file has been able to
+ * read (fd3_screen.c maps PIPE_PRIM_POINTS to it); the numeric enum itself has
+ * not been read, so step 1 tests it rather than assuming it.
+ */
+#define A306_DI_ONE_POINT_ALT       (1U | (2U << 6) | (1U << 14))
+
 static const char *const kOP2D4What[A306_D4_STEPS] = {
-	"full 2d state, SP_FS_OUTPUT_REG=0",
-	"+ SP_FS_IMAGE_OUTPUT (FS colour format)",
-	"+ VPC_ATTR/VPC_PACK",
+	"initiator PRIM_TYPE 9 (control), VFD group in base",
+	"initiator PRIM_TYPE 1 - if 9 was POINTLIST_PSIZE, this is it",
+	"+ PC_PRIM_VTX_CNTL fd3 value (STRIDE_IN_VPC 0, PROVOKING last)",
 };
 
 struct op2_c3_sysmem {
@@ -3332,12 +3441,11 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	w = op2_c3_fence(ring, w, statusPhys, fenceDw0, fenceVal0);
 
 	/*
-	 * Step 1 -- the viewport, at the pixel centre. 64x64, y flipped the way
-	 * GL wants it, z mapped 0..1. Emitted again by every later step because
-	 * the values are identical, so it costs nothing to keep the stream
-	 * self-describing.
+	 * The viewport, at the pixel centre. 64x64, y flipped the way GL wants
+	 * it, z mapped 0..1. Base state since b325: b320/b321 measured it and it
+	 * changed nothing, so it is no longer a rung.
 	 */
-	if (step >= 1U) {
+	{
 		const uint32_t vp[6] = {
 			A306_D4_HALF, 0x42000000U,   /* XOFFSET 31.5, XSCALE 32 */
 			A306_D4_HALF, 0xc2000000U,   /* YOFFSET 31.5, YSCALE -32 */
@@ -3347,15 +3455,19 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_type0(ring, w, 0x2048U, vp, 6);
 	}
 
-	/* Step 2 -- how big the target is, which the RB cannot guess. */
-	if (step >= 2U) {
+	/* How big the target is, which the RB cannot guess. Base since b325. */
+	{
 		const uint32_t v = A306_D4_FBDIM;
 
 		w = op2_c3_type0(ring, w, A3XX_RB_FRAME_BUFFER_DIMENSION, &v, 1);
 	}
 
-	/* Step 3 -- the screen scissor (2c wrote the window one) and the pitch. */
-	if (step >= 3U) {
+	/*
+	 * The screen scissor and the pitch. This is the one group the 3-step
+	 * ladder never actually ran -- its gate was `step >= 3` and there are
+	 * only three steps -- so b326 is its first execution.
+	 */
+	{
 		const uint32_t v[2] = { 0U, 0x003f003fU };
 
 		w = op2_c3_type0(ring, w, A3XX_GRAS_SC_SCREEN_SCISSOR_TL, v, 2);
@@ -3367,7 +3479,7 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * write before this packet would be overwritten by it.
 	 */
 	{
-		const uint32_t rbrc = (step >= 3U) ? A306_D4_BIN_WIDTH : 0U;
+		const uint32_t rbrc = A306_D4_BIN_WIDTH;
 		const uint32_t v[8] = {
 			A306_RB_MODE_BYPASS,          /* 0x20c0 MODE_CONTROL */
 			rbrc,                         /* 0x20c1 RENDER_CNTL   */
@@ -3383,32 +3495,28 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	}
 
 	/*
-	 * Step 1 -- the format the FS's colour is in. Separate from VPC below
-	 * because b320/b321 wrote them as one group and the group hung the
-	 * draw; two writes that can each stop the pipe must be two rungs.
+	 * The format the FS's colour is in. Separate from VPC below because
+	 * b320/b321 wrote them as one group and the group hung the draw; two
+	 * writes that can each stop the pipe must be two rungs.
 	 *
 	 * 8 is RB_R8G8B8A8_UNORM, and SP_FS_IMAGE_OUTPUT_REG.MRTFORMAT takes
 	 * the same a3xx_color_fmt enum as RB_MRT_BUF_INFO.COLOR_FORMAT --
 	 * fd3_fs_output_format() (fd3_format.c) returns fd3_pipe2color() for
 	 * everything except the float and L8 special cases.
 	 */
-	if (step >= 1U) {
+	{
 		const uint32_t img = 8U;
 
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_IMAGE_OUTPUT_REG, &img, 1);
 	}
 
 	/*
-	 * Step 2 -- VPC's thread assignment. fd3 emits this immediately before
-	 * the draw (fd3_program.c:413), so it is state the draw reads, not
-	 * state that can be set once at init.
-	 *
-	 * PC_PRIM_VTX_CNTL (0x21ec) is deliberately absent. b319 left it at
-	 * 2c's 9 and the draws retired; writing 0 to it hung the pipe (fences
-	 * 2/3, ME_CNTL bit 29 BUSY). It is load-bearing and 9 is the value
-	 * that works.
+	 * VPC's thread assignment. fd3 emits this immediately before the draw
+	 * (fd3_program.c:413), so it is state the draw reads, not state that
+	 * can be set once at init. PC_PRIM_VTX_CNTL is written separately, as
+	 * step 2 -- see A306_D4_PRIMVTX_FD3.
 	 */
-	if (step >= 2U) {
+	{
 		const uint32_t vpc[2] = { A306_D4_VPC_ATTR, 0U };
 
 		w = op2_c3_type0(ring, w, A3XX_VPC_ATTR_DW, vpc, 2);
@@ -3463,6 +3571,45 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_type0(ring, w, 0x2068U, pt, 2);
 	}
 
+	/*
+	 * The VFD group (see A306_D4_VFD_* for the evidence). fd3 emits it in
+	 * fd3_emit_vertex_bufs(), after the whole of emit_state and before the
+	 * draw, and it is the one group 2c explicitly zeroed: CONTROL_0 = 0
+	 * means zero fetch instructions and zero decode instructions, i.e. a
+	 * vertex-fetch block with nothing to hand the vertex shader.
+	 *
+	 * It sits before F1 on purpose. If this group wedges the CP, F1 does
+	 * not land and the log says the *state* stopped the pipe; a group that
+	 * silently produced nothing would instead show as 3/3 with an
+	 * untouched target, which is the signature this ladder has already
+	 * spent four boots misreading.
+	 */
+	{
+		const uint32_t ctl[2] = { A306_D4_VFD_CTL0, A306_D4_VFD_CTL1 };
+		/* MIN 0, MAX ~0 (fd3's "bounds unknown"), INSTANCEID, INDEX_OFF */
+		const uint32_t idx[4] = { 0U, 0xffffffffU, 0U, 0U };
+		const uint32_t fet[2] = { A306_D4_VFD_FETCH, statusPhys };
+		const uint32_t dec = A306_D4_VFD_DECODE;
+		const uint32_t thr = A306_D4_VFD_THRESH;
+
+		w = op2_c3_type0(ring, w, A3XX_VFD_CONTROL_0, ctl, 2);
+		w = op2_c3_type0(ring, w, A3XX_VFD_INDEX_MIN, idx, 4);
+		w = op2_c3_type0(ring, w, A3XX_VFD_FETCH_0, fet, 2);
+		w = op2_c3_type0(ring, w, A3XX_VFD_DECODE_0, &dec, 1);
+		w = op2_c3_type0(ring, w, A3XX_VFD_VS_THREADING, &thr, 1);
+	}
+
+	/*
+	 * Step 2 -- PC_PRIM_VTX_CNTL at fd3's value instead of 2c's 9. See
+	 * A306_D4_PRIMVTX_FD3: 9 is STRIDE_IN_VPC 9 with PROVOKING_VTX_LAST
+	 * clear, and there is no primtype field in this register to be 9.
+	 */
+	if (step >= 2U) {
+		const uint32_t pv = A306_D4_PRIMVTX_FD3;
+
+		w = op2_c3_type0(ring, w, 0x21ecU, &pv, 1);
+	}
+
 	/* F1 -- the state retired. If this is missing, F0 named the innocent. */
 	w = op2_c3_fence(ring, w, statusPhys, f1Dw, f1Val);
 
@@ -3491,7 +3638,7 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	/* The draw: one point, auto-indexed, three payload dwords. */
 	ring[w++] = cp_type3_packet(CP_DRAW_INDX_OP, 3);
 	ring[w++] = 0U;                    /* viz query info      */
-	ring[w++] = A306_DI_ONE_POINT;     /* VGT_DRAW_INITIATOR  */
+	ring[w++] = (step >= 1U) ? A306_DI_ONE_POINT_ALT : A306_DI_ONE_POINT;
 	ring[w++] = 1U;                    /* NumIndices          */
 
 	/*
@@ -3748,6 +3895,16 @@ OP2GPU8916::drawSysmem(void)
 	    "each, predicted pixel dw %u\n",
 	    A306_D4_STEPS, tgtBase, (unsigned)(A306_D4_TGT_STRIDE / 1024U),
 	    (unsigned)A306_D4_CENTRE_DW);
+	/*
+	 * Say what the base now contains, in the log, so a boot cannot be read
+	 * as "the ladder ran" without also saying "with a VFD configured".
+	 * b324 is the reason: its page draw was read as a verdict on the
+	 * backend while the vertex-fetch block was still set to zero.
+	 */
+	IOLog("OP2 GPU8916 C3Y: VFD group in every step: ctl 0x%08x/0x%08x "
+	    "fetch 0x%08x@0x%08x decode 0x%08x thresh 0x%08x\n",
+	    A306_D4_VFD_CTL0, A306_D4_VFD_CTL1, A306_D4_VFD_FETCH,
+	    statusPhys, A306_D4_VFD_DECODE, A306_D4_VFD_THRESH);
 
 	for (uint32_t step = 0; step < A306_D4_STEPS; step++) {
 		uint32_t tgtPhys = tgtBase + step * A306_D4_TGT_STRIDE;
