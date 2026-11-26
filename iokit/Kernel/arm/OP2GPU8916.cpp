@@ -1875,9 +1875,25 @@ static const uint32_t kIr3CopyConst[10] = {
  * is (1, 0, 0, 1) -- pure red -- because a red pixel in a readback cannot be
  * confused with an untouched buffer the way white or black can.
  */
+/*
+ * c0 for the vertex shader: the centre of pixel (0,0), not the centre of clip
+ * space, and that is deliberate.
+ *
+ * With XOFFSET 31.5 and XSCALE 32 (fd3's translate - 0.5), NDC x maps to
+ * 32x + 31.5, so NDC -31/32 = -0.96875 lands on 0.5 -- the centre of pixel 0.
+ * A point at clip origin would land on pixel 31, which is 8060 bytes into the
+ * target; a point at the origin lands on byte 0 of it. That is what makes the
+ * last experiment in drawSysmem() possible: point the target at the status page
+ * and the pixel lands on its first dword, in the one region of memory this
+ * driver has *proved* the GPU can write (every fence is a write there).
+ *
+ * The fragment colour is (1, 0, 0, 1) -- pure red -- because a red pixel in a
+ * readback cannot be confused with an untouched buffer the way white or black
+ * can.
+ */
 static const uint32_t kVsConst[16] = {
-	0x00000000U, 0x00000000U, 0x00000000U, 0x3f800000U,
-	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+	0xbf780000U, 0xbf780000U, 0x00000000U, 0x3f800000U,
+	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
 };
 static const uint32_t kFsConst[16] = {
 	0x3f800000U, 0x00000000U, 0x00000000U, 0x3f800000U,
@@ -3130,7 +3146,20 @@ OP2GPU8916::drawPoint(void)
  * Row 31, column 31: the point is at the centre of pixel (31,31), pitch 64
  * dwords. Only used to judge a hit; the scan itself does not depend on it.
  */
-#define A306_D4_CENTRE_DW       (31U * (A306_TGT_PITCH / 4U) + 31U)
+/*
+ * Where the pixel lands: pixel (0,0), because kVsConst puts the vertex at NDC
+ * -31/32 rather than at the origin. dw 0 of the target, not dw 2015.
+ */
+#define A306_D4_CENTRE_DW       (0U)
+/*
+ * The page draw: target base 1 KiB into the 4 KiB status page, so the pixel at
+ * dw 0 of the target is dw 256 of the page, and the fences it uses (73..75)
+ * stay clear of both the target and the ladder's words.
+ */
+#define A306_D4_PAGE_BYTES      1024U
+#define A306_D4_PAGE_DW         (A306_D4_PAGE_BYTES / 4U)
+#define A306_D4_PAGE_SCAN_DW    ((PAGE_SIZE - A306_D4_PAGE_BYTES) / 4U)
+#define A306_D4_PAGE_FENCE_DW   73U
 
 static const char *const kOP2D4What[A306_D4_STEPS] = {
 	"full 2d state, SP_FS_OUTPUT_REG=0",
@@ -3148,6 +3177,13 @@ struct op2_c3_sysmem {
 	uint32_t confirmLanded;
 	uint32_t confirmHits;
 	uint32_t confirmRedAt;
+	/*
+	 * The status-page draw is not a ladder step: it asks a different
+	 * question (where does the RB write) and its result must not be
+	 * published as a step index, because the confirmation draw keys off
+	 * one and would repeat a state that was never measured.
+	 */
+	bool     pagePixel;
 } gOP2C3Y;
 
 /*
@@ -3399,7 +3435,28 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 */
 		const uint32_t out = 0U;
 		const uint32_t mrt[4] = { 0U, 0U, 0U, 0U };
-		const uint32_t pt[2] = { 0x00100010U, 0x00000010U };
+		/*
+		 * GRAS_SU_POINT_MINMAX and GRAS_SU_POINT_SIZE, at fd3's own
+		 * values (fd3_emit.c:928, its restore block):
+		 *
+		 *     GRAS_SU_POINT_MINMAX = 0xffc00010
+		 *     GRAS_SU_POINT_SIZE   = 0x00000008
+		 *
+		 * This file had { 0x00100010, 0x00000010 }. MINMAX carries the
+		 * MINIMUM in the low half and the MAXIMUM in the high half, and
+		 * fd3's maximum is 0xffc0 -- enormous. Ours was 0x0010, the same
+		 * tiny number as the minimum, so a point was clamped to a
+		 * sub-pixel size. A point clamped below one pixel covers nothing
+		 * and is not an error: the draw retires, the pipe is idle, no
+		 * fault is raised, and the target is untouched. That is the
+		 * exact signature of every boot since 2c, and it is why four
+		 * ladders of register groups found nothing.
+		 *
+		 * 0x10 in the low half is the minimum (1/16 = 1.0 in 4.4 fixed),
+		 * which is why the original author's 16 read as "16 pixels" and
+		 * looked harmless. The number that mattered was the high half.
+		 */
+		const uint32_t pt[2] = { 0xffc00010U, 0x00000008U };
 
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &out, 1);
 		w = op2_c3_type0(ring, w, 0x22f0U, mrt, 4);
@@ -3523,6 +3580,41 @@ op2_c3_sysmem_scan(const uint32_t *buf, uint32_t dwords, uint32_t *hits,
 	}
 }
 
+/*
+ * The same scan against A306_FILL, for the status page.
+ *
+ * The page is filled with A306_FILL and the render targets with
+ * A306_TGT_PATTERN, and b323's first page draw used the target's sentinel on
+ * the page: every dword differed from 0xa5a5a5a5, so the scan reported
+ * `changed 768 first 256=0xdeadbeef` -- the entire window as a hit, which is
+ * the page being *untouched*. A sentinel that does not match what the region
+ * was filled with turns "nothing happened" into "everything happened", and the
+ * two look equally convincing in a log line.
+ */
+static void
+op2_c3_page_scan(const uint32_t *buf, uint32_t dwords, uint32_t *hits,
+    uint32_t *redAt, uint32_t *firstOff, uint32_t *firstVal)
+{
+	*hits = 0;
+	*redAt = ~0U;
+	*firstOff = ~0U;
+	*firstVal = 0U;
+
+	for (uint32_t i = 0; i < dwords; i++) {
+		if (buf[i] == A306_FILL) {
+			continue;
+		}
+		if (*hits == 0U) {
+			*firstOff = i;
+			*firstVal = buf[i];
+		}
+		if (buf[i] == A306_TGT_RED && *redAt == ~0U) {
+			*redAt = i;
+		}
+		(*hits)++;
+	}
+}
+
 bool
 OP2GPU8916::drawSysmem(void)
 {
@@ -3557,8 +3649,16 @@ OP2GPU8916::drawSysmem(void)
 	uint32_t statusPhys = (uint32_t)fStatusPhys;
 	uint32_t tgtBase = (uint32_t)fLadPhys;
 
-	/* Three fences per step live at 48..68, the confirmation's at 69..71. */
-	for (uint32_t i = 0; i < 96; i++) {
+	/*
+	 * Three fences per step live at 48..68, the confirmation's at 69..71,
+	 * the canary's at 72 and the page draw's at 73..75.
+	 *
+	 * The WHOLE page is filled now, not just the first 96 dwords, because
+	 * the page draw at the end of this function renders into it: the pixel
+	 * lands on dword 256 (byte 1024), and a dword that was never filled
+	 * cannot be distinguished from one the GPU wrote.
+	 */
+	for (uint32_t i = 0; i < PAGE_SIZE / 4U; i++) {
 		st32[i] = A306_FILL;
 	}
 	op2_flush_dcache((vm_offset_t)fStatusVirt, PAGE_SIZE);
@@ -3783,6 +3883,110 @@ OP2GPU8916::drawSysmem(void)
 		}
 	}
 
+	/*
+	 * THE PAGE DRAW -- the address question, asked where we can hear the
+	 * answer.
+	 *
+	 * Every rung above retires with `changed 0` in a 64 KiB pattern-filled
+	 * target, and there are exactly two ways that can be true: the RB
+	 * writes somewhere we are not looking, or no fragment ever reaches the
+	 * RB. A bigger scan does not separate them -- if BUF_BASE is read as
+	 * the XML's `(addr>>5)<<4` rather than as a raw address, the write
+	 * lands at half the address, which is nowhere near the allocation and
+	 * is not something any scan of ours can reach.
+	 *
+	 * So render into the status page instead. It is 4 KiB, it is
+	 * pattern-filled, and it is the one region this driver has *proved*
+	 * the GPU writes (every fence is a write there, landing exactly where
+	 * asked). The vertex sits at NDC -31/32 so the point lands on pixel
+	 * (0,0) of a 64x64 target, i.e. dword 0 of the base -- so with the
+	 * base at statusPhys + 1024 the pixel belongs at dword 256.
+	 *
+	 *   red at 256        BUF_BASE is a raw address and the RB writes; the
+	 *                     bug is in the allocation or the scan, not the pipe
+	 *   any other change  the RB writes at BUF_BASE but not where the
+	 *                     viewport says -- a mapping bug, and the dword says
+	 *                     which mapping
+	 *   nothing at all    the RB did not write here either. Combined with
+	 *                     four silent 64 KiB targets, that is strong
+	 *                     evidence for "no fragment reached the RB", which
+	 *                     moves the question from the render backend to the
+	 *                     vertex path -- and the next experiment is the
+	 *                     shader's inputs, not another register.
+	 */
+	{
+		const uint32_t pageDw = A306_D4_PAGE_DW;
+		const uint32_t tgtPhys = (uint32_t)fStatusPhys +
+		    A306_D4_PAGE_BYTES;
+		const uint32_t fenceDw0 = A306_D4_PAGE_FENCE_DW;
+		const uint32_t fenceVal0 = A306_D4_BASE + 200U;
+		uint32_t hits, redAt, firstOff, firstVal;
+		uint32_t landed, w, idle, start, rpBefore, rpAfter;
+
+		op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+		IODelay(100);
+		op2_barrier();
+		idle = op2_gpu_idle(fGPU, 100);
+		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
+		if (start == ~0U) {
+			IOLog("OP2 GPU8916 C3Y: page draw: no room in the "
+			    "ring\n");
+			goto pageDone;
+		}
+
+		w = op2_c3_sysmem_stream(ring + start, statusPhys,
+		    A306_D4_STEPS - 1U, tgtPhys, fenceDw0, fenceVal0);
+		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
+		    fenceDw0, fenceVal0);
+		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+
+		op2_flush_dcache((vm_offset_t)fStatusVirt, PAGE_SIZE);
+		op2_c3_page_scan(st32 + pageDw, A306_D4_PAGE_SCAN_DW,
+		    &hits, &redAt, &firstOff, &firstVal);
+
+		IOLog("OP2 GPU8916 C3Y: page draw into 0x%08x (status page): "
+		    "idle=%u at=%u rptr %u->%u fences %u/3 changed %u "
+		    "first %u=0x%08x red %d, predicted dw %u\n",
+		    tgtPhys, idle, start, rpBefore, rpAfter, landed, hits,
+		    (firstOff == ~0U) ? ~0U : firstOff + pageDw, firstVal,
+		    (redAt == ~0U) ? -1 : (int)(redAt + pageDw),
+		    (unsigned)A306_D4_CENTRE_DW);
+
+		if (redAt == A306_D4_CENTRE_DW) {
+			IOLog("OP2 GPU8916 C3Y: PAGE CONFIRMED -- the RB "
+			    "writes at BUF_BASE, raw, into a region the GPU "
+			    "is known to reach. The pixel is where the "
+			    "viewport says. The bug was never the pipe.\n");
+			gOP2C3Y.pagePixel = true;
+		} else if (hits != 0U) {
+			IOLog("OP2 GPU8916 C3Y: the page draw changed the "
+			    "status page at dw %u, not %u -- the RB writes "
+			    "at BUF_BASE but the mapping is not what the "
+			    "viewport implies\n",
+			    (firstOff == ~0U) ? ~0U : firstOff + pageDw,
+			    (unsigned)A306_D4_CENTRE_DW);
+			gOP2C3Y.pagePixel = true;
+		} else {
+			IOLog("OP2 GPU8916 C3Y: the page draw changed "
+			    "nothing either. Four 64 KiB targets and now the "
+			    "status page are all untouched, so the RB is not "
+			    "writing anywhere we can see: the fragment never "
+			    "reaches it. That moves the question to the "
+			    "vertex path and the shader's inputs, not to "
+			    "another register.\n");
+		}
+pageDone:
+		;
+	}
+
+	if (gOP2C3Y.firstPixel == ~0U && gOP2C3Y.pagePixel) {
+		/*
+		 * The ladder found nothing but the page did, so there is no
+		 * step index to repeat -- returning here keeps the
+		 * confirmation from drawing with a made-up one.
+		 */
+		return true;
+	}
 	if (gOP2C3Y.firstPixel == ~0U) {
 		IOLog("OP2 GPU8916 C3Y: no step produced a pixel. The ladder "
 		    "rules out the five register groups it added; what is left "
