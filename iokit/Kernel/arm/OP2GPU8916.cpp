@@ -326,6 +326,13 @@ static struct {
  * "halted" means EITHER bit is set.
  */
 #define CP_ME_CNTL_HALT             ((1U << 27) | (1U << 28))
+/*
+ * Bit 29 is BUSY, and b316 made it load-bearing: it is the one bit that says
+ * whether the CP has finished with the ring before we rewrite it. "Halted" and
+ * "idle" are different states -- the halt bit stops the ME, but the PFP can
+ * still be fetching, and a rewind written while it is is lost.
+ */
+#define CP_ME_CNTL_BUSY             (1U << 29)
 
 /*
  * Stage C2: a ringbuffer and one packet that proves the CP fetched AND
@@ -343,6 +350,18 @@ static struct {
 #define A306_RB_BYTES               (32U * 1024U)
 #define A306_RB_DWORDS              (A306_RB_BYTES / 4)
 #define A306_RB_BUFSZ               (12U)   /* log2(32768 / 8) */
+/*
+ * The ring the CP believes in, which is not the ring we allocated.
+ *
+ * CP_RB_CNTL.RB_BUFSZ is 12 and the field means log2(size in dwords), so the
+ * CP addresses 2^12 = 4096 dwords = 16 KiB of the 32 KiB fRingVirt. b318's
+ * `CNTL=0x0800000c` is where that is written down: 0x0c is the size, and the
+ * top of the allocation is simply not reachable. Appending past 4096 wraps
+ * inside the CP while the CPU still thinks it is writing forward, which is the
+ * same class of bug as the WPTR rewind. Hence a separate constant, and the
+ * bound check uses this one.
+ */
+#define A306_RB_CP_DWORDS           (1U << A306_RB_BUFSZ)
 #define CP_RB_CNTL_NO_UPDATE        (1U << 27)
 
 /* PM4 type-3 headers. Same encoding as OP2GPU.h, spelled out here so this
@@ -2988,7 +3007,7 @@ OP2GPU8916::drawPoint(void)
  *
  * The ladder, cumulative, cheapest first. Every step is one hypothesis:
  *
- *   0  b315 verbatim                        -- the control; if this works, 2d
+ *   0  2d's state as it was meant to run -- the control; if this works, 2d
  *                                              was already right and the rest
  *                                              is confirmation
  *   1  + viewport at the pixel centre       -- the corner-rounding trap
@@ -3007,11 +3026,25 @@ OP2GPU8916::drawPoint(void)
  *
  * Reading the log, in order:
  *
- *   C3Y: step N/7 <what it adds>: fences a/2 changed K red DW
+ *   C3Y: step N/7 <what it adds>: idle=.. at=A rptr a->b wptr=W w=.. fences
+ *        F/3 changed K red DW
+ *   C3Y: step N: fault=.. int0=.. ahb=.. rbbm=.. me=..
  *   C3Y: FIRST PIXEL at step N -- <what it adds>
- *   C3Y: confirm: fences a/2 changed K red DW (predicted 2015)
+ *   C3Y: confirm (step N at 0x........): ... fences F/3 ... predicted 2015
  *   C3Y: CONFIRMED -- the pipe renders to system memory at the address we
  *        wrote, into the pixel the viewport says
+ *
+ * `at=A` is where in the ring this step's stream was appended and `wptr=W` is
+ * where the CP was told to stop, so A + w == W is checkable by eye. `rptr
+ * a->b` is the one pair the fences cannot supply: b == W means the CP fetched
+ * the entire stream, so a missing fence is the fence write's fault; b short of
+ * W means it never got there, and the fault line says whether the CP noticed.
+ *
+ * `fences F/3` is the diagnostic that b316's first rung lacked. Three fences
+ * per step -- after the primer, after the state, after the draw -- turn "it
+ * stopped somewhere" into a named block: 0 the submission never started (read
+ * the rptr pair and the fault line), 1 the state group killed the pipe, 2
+ * CP_DRAW_INDX did, 3 the draw retired.
  * ========================================================================= */
 
 /*
@@ -3050,7 +3083,7 @@ OP2GPU8916::drawPoint(void)
 #define A306_D4_CENTRE_DW       (31U * (A306_TGT_PITCH / 4U) + 31U)
 
 static const char *const kOP2D4What[A306_D4_STEPS] = {
-	"b315 verbatim",
+	"2d's state, primer-first head",
 	"+ viewport at the pixel centre",
 	"+ RB_FRAME_BUFFER_DIMENSION",
 	"+ SCREEN_SCISSOR + BIN_WIDTH",
@@ -3072,49 +3105,148 @@ struct op2_c3_sysmem {
 } gOP2C3Y;
 
 /*
- * One step's stream: the b313 head template, then the step's register groups,
- * then the draw. Shared by the ladder and by the confirmation draw so that
- * "the same state at a different address" is literally the same code.
+ * Wait for the CP to be idle, not merely halted.
+ *
+ * b316's first rung landed zero fences -- not even the one before the draw --
+ * and left RPTR at 128 while the stream ended at 48. In-order execution makes
+ * that unambiguous: the submission never ran, so the question is about the
+ * re-arm, not about the 3D pipe. The halt bit stops the ME but not the PFP,
+ * and the rewind is a write to the CP's own pointer: writing it while the
+ * fetcher is still in flight loses it. Every earlier submission had a fence
+ * poll loop and an IOLog between the previous stream and the rewind, which is
+ * tens of milliseconds of accidental settling time; the ladder's first rung
+ * follows 2c immediately and has none.
+ *
+ * So wait on the bit that means it, bounded, and report it.
+ */
+static uint32_t
+op2_gpu_idle(volatile uint32_t *gpu, uint32_t ms)
+{
+	for (uint32_t i = 0; i < ms; i++) {
+		if ((op2_rd(gpu, AXXX_CP_ME_CNTL) & CP_ME_CNTL_BUSY) == 0) {
+			return 1U;
+		}
+		IODelay(1000);
+	}
+	return 0U;
+}
+
+/*
+ * Appending to the ring, which is the only thing this ring has ever actually
+ * wanted -- and the reason b316/b317/b318 all failed.
+ *
+ * THE MISTAKE, in one line: on a ring that has already been used, writing
+ * CP_RB_WPTR = 0 does not rewind anything. The CP compares WPTR against RPTR,
+ * and 0 is *below* 112, so it reads the difference as a wrap of nearly the
+ * whole ring. It then walks ring[112..8191] and ring[0..112] before it stops
+ * -- executing 2c's own stream a second time on the way through. b316's
+ * "RPTR=128, zero fences", b317's "wptr=51, zero fences" and b318's
+ * "start=112, fences 0/3" are all that same walk: the stream under test was
+ * never at the head of the queue, so nothing it asked for happened.
+ *
+ * Why 2b/2c survived the identical write: they run on a fresh ring whose tail
+ * beyond the stream is zero-filled, and a zero dword is a harmless one-dword
+ * no-op (type 0, count 0). The wrap was always happening; it only became
+ * visible once something had to read the result.
+ *
+ * Two hard rules follow, and neither is negotiable:
+ *
+ *   1. WPTR never goes backwards. Append at WPTR, add the stream length,
+ *      write WPTR back. WPTR is our own last write and it reads back (b318
+ *      logged wptr=163 after writing 163), so it is the high-water mark --
+ *      no driver state needed, and correct across functions.
+ *
+ *   2. Never clear CP_RB_CNTL.NO_UPDATE on this ring. b318's rewind B did
+ *      exactly that, and NO_UPDATE is the bit that says "the read pointer
+ *      lives in this register, not in memory". Clearing it moves the
+ *      hardware's read-pointer writeback to CP_RB_RPTR_ADDR -- which the
+ *      driver has never programmed, so it is 0. That experiment asked the CP
+ *      to write its read pointer into physical address 0.
+ *
+ * Append at WPTR exactly, with no alignment rounding: the previous stream
+ * ended on a packet boundary, so WPTR *is* a packet boundary, and padding to
+ * a 16-dword line would leave stale dwords in the gap for the fetcher to
+ * execute -- which is b307's "started mid-packet" again.
+ */
+static uint32_t
+op2_gpu_ring_append(volatile uint32_t *gpu, uint32_t need, uint32_t *rptr)
+{
+	uint32_t wptr = op2_rd(gpu, AXXX_CP_RB_WPTR);
+	uint32_t rp = op2_rd(gpu, AXXX_CP_RB_RPTR);
+
+	/*
+	 * WPTR should be at or ahead of RPTR. If it is not, the ring is in a
+	 * state this driver did not intend -- report it rather than pick one
+	 * and hope, because appending behind RPTR is the wrap that caused all
+	 * three of the failed boots.
+	 */
+	if (wptr < rp) {
+		IOLog("OP2 GPU8916 C3Y: ring inconsistent: WPTR=%u < RPTR=%u "
+		    "- appending at RPTR\n", wptr, rp);
+		wptr = rp;
+	}
+	if (wptr + need > A306_RB_CP_DWORDS) {
+		IOLog("OP2 GPU8916 C3Y: ring full: WPTR=%u + %u > %u\n",
+		    wptr, need, A306_RB_CP_DWORDS);
+		*rptr = rp;
+		return ~0U;
+	}
+	*rptr = rp;
+	return wptr;
+}
+
+/*
+ * One step's stream: the b313 head, then the step's register groups, then the
+ * draw. Shared by the ladder and by the confirmation draw so that "the same
+ * state at a different address" is literally the same code.
  *
  * `step` is cumulative: everything a lower-numbered step added is still written
  * by this one. The register file persists between submissions, so a step that
  * omits its predecessor's writes would still inherit them -- but writing them
  * again keeps each step readable on its own, which is what makes the log
  * quotable.
+ *
+ * THREE fences per step, not two. b316 could only say "nothing landed", which
+ * left the submission mechanism and the state groups indistinguishable. One
+ * fence right after the primer, one after the state, one after the draw turns
+ * that into: 0/3 the submission never started, 1/3 the state group killed the
+ * pipe, 2/3 CP_DRAW_INDX did, 3/3 the draw retired.
+ *
+ * THE HEAD IS PRIMER-FIRST, AND THAT IS NOW THE WHOLE STORY. b313 learned
+ * "the first packet the CP executes after a rewind must be a type-0 register
+ * write" and bought it with a 16-dword dead line, because a rewind made the
+ * fetcher prefetch a line that was then consumed without executing. The ring
+ * is now appended, not rewound (see op2_gpu_ring_append), so there is no
+ * prefetch to pay for and no dead line: execution begins at this stream's
+ * first dword. A dead line here would be worse than useless -- it would put a
+ * type-3 fence first, which is exactly the shape b309/b310/b311 wedged on.
  */
 static uint32_t
 op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
-    uint32_t tgtPhys, uint32_t preDw, uint32_t postDw, uint32_t preVal,
-    uint32_t postVal)
+    uint32_t tgtPhys, uint32_t fenceDw0, uint32_t fenceVal0)
 {
 	uint32_t w = 0;
+	const uint32_t f1Dw = fenceDw0 + 1U, f1Val = fenceVal0 + 1U;
+	const uint32_t f2Dw = fenceDw0 + 2U, f2Val = fenceVal0 + 2U;
 
-	/* b313's head, verbatim: the dead line, then a type-0 primer. */
+	/*
+	 * The primer. A type-0 write to a scratch register: one dword of header,
+	 * one of payload, and it can do nothing to the pipe. Its job is to be
+	 * the first packet the ME executes so that whatever the fetcher does
+	 * with the very first line, the first *command* is known-good.
+	 */
 	{
-		uint32_t i;
 		const uint32_t zero = 0;
 
-		for (i = 0; i < 3; i++) {
-			w = op2_c3_fence(ring, w, statusPhys,
-			    A306_S2_SCRATCH_DW, 0U);
-		}
-		{
-			const uint32_t v[4] = {
-				A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
-			};
-			w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
-		}
-		{
-			const uint32_t v[2] = {
-				(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
-				    ((A306_INSTRLEN & 0xffU) << 24),
-				(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
-				    ((A306_INSTRLEN & 0xffU) << 24),
-			};
-			w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, v, 2);
-		}
 		w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW, &zero, 1);
 	}
+
+	/*
+	 * F0 -- the control fence. It sits after the primer and before any state
+	 * this step adds, so it answers one question and only one: did the
+	 * submission execute at all? Everything below it is a different bug.
+	 */
+	w = op2_c3_fence(ring, w, statusPhys, fenceDw0, fenceVal0);
 
 	/*
 	 * Step 1 -- the viewport, at the pixel centre. 64x64, y flipped the way
@@ -3198,7 +3330,8 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_type0(ring, w, 0x2068U, pt, 2);
 	}
 
-	w = op2_c3_fence(ring, w, statusPhys, preDw, preVal);
+	/* F1 -- the state retired. If this is missing, F0 named the innocent. */
+	w = op2_c3_fence(ring, w, statusPhys, f1Dw, f1Val);
 
 	/* Step 6 -- the flush fd3 emits before every draw. Last: it can wedge. */
 	if (step >= 6U) {
@@ -3212,21 +3345,24 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	ring[w++] = A306_DI_ONE_POINT;     /* VGT_DRAW_INITIATOR  */
 	ring[w++] = 1U;                    /* NumIndices          */
 
-	w = op2_c3_fence(ring, w, statusPhys, postDw, postVal);
+	/* F2 -- the draw retired. Missing here means CP_DRAW_INDX stopped it. */
+	w = op2_c3_fence(ring, w, statusPhys, f2Dw, f2Val);
 
 	return w;
 }
 
 /*
- * Publish one stream and wait for its last fence. Returns 1 if the draw's own
- * fence landed, 0 if only the one before it did (the draw stopped the pipe),
- * and ~0 if neither did (the state did).
+ * Publish one stream and wait for its last fence. Returns how many of the
+ * step's three fences landed (0..3), which is the whole diagnostic: 0 the
+ * submission never ran, 1 the state group stopped the pipe, 2 the draw did,
+ * 3 the draw retired.
  */
 static uint32_t
 op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
-    uint32_t w, uint32_t preDw, uint32_t postDw, uint32_t preVal,
-    uint32_t postVal)
+    uint32_t w, uint32_t fenceDw0, uint32_t fenceVal0)
 {
+	uint32_t landed = 0;
+
 	op2_flush_dcache((vm_offset_t)ring, A306_RB_BYTES);
 	op2_barrier();
 
@@ -3241,23 +3377,25 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 	op2_barrier();
 
 	/*
-	 * Wait on the draw's own fence and nothing else. Breaking out on the
-	 * pre-fence would read the target before the draw had run, which is the
-	 * one way to turn a slow pipe into a false "nothing rendered".
+	 * Wait on the last fence and nothing else. Breaking out early on an
+	 * earlier one would read the target before the draw had run, which is
+	 * the one way to turn a slow pipe into a false "nothing rendered".
 	 */
 	for (uint32_t i = 0; i < 300; i++) {
 		op2_flush_dcache((vm_offset_t)st32, 512);
-		if (st32[postDw] == postVal) {
+		if (st32[fenceDw0 + 2U] == fenceVal0 + 2U) {
 			break;
 		}
 		IODelay(1000);
 	}
 	op2_flush_dcache((vm_offset_t)st32, 512);
 
-	if (st32[postDw] == postVal) {
-		return 1U;
+	for (uint32_t i = 0; i < 3; i++) {
+		if (st32[fenceDw0 + i] == fenceVal0 + i) {
+			landed++;
+		}
 	}
-	return (st32[preDw] == preVal) ? 0U : ~0U;
+	return landed;
 }
 
 /* Count what the GPU changed in one window, and find the first red dword. */
@@ -3319,7 +3457,7 @@ OP2GPU8916::drawSysmem(void)
 	uint32_t statusPhys = (uint32_t)fStatusPhys;
 	uint32_t tgtBase = (uint32_t)fLadPhys;
 
-	/* Fences for this step live at 48..63, so clear well past them. */
+	/* Three fences per step live at 48..68, the confirmation's at 69..71. */
 	for (uint32_t i = 0; i < 96; i++) {
 		st32[i] = A306_FILL;
 	}
@@ -3332,30 +3470,43 @@ OP2GPU8916::drawSysmem(void)
 
 	for (uint32_t step = 0; step < A306_D4_STEPS; step++) {
 		uint32_t tgtPhys = tgtBase + step * A306_D4_TGT_STRIDE;
-		uint32_t preDw = A306_D4_FENCE_DW0 + step * 2U;
-		uint32_t postDw = preDw + 1U;
-		uint32_t preVal = A306_D4_BASE + 1U + step * 2U;
-		uint32_t postVal = preVal + 1U;
+		uint32_t fenceDw0 = A306_D4_FENCE_DW0 + step * 3U;
+		uint32_t fenceVal0 = A306_D4_BASE + 1U + step * 3U;
 		uint32_t hits, redAt, firstOff, firstVal;
-		uint32_t landed, w;
+		uint32_t landed, w, idle, start, rpBefore, rpAfter;
 
 		/*
-		 * Rewind before every step: the CP keeps its own read pointer,
-		 * and b308 proved that writing CP_RB_RPTR does nothing.
+		 * Halt, let the ME go quiet, then append at the write
+		 * pointer. The halt is not what makes a submission work --
+		 * 2c submits exactly this way -- it removes the one race
+		 * that would make a failure ambiguous: the previous step's
+		 * stream still draining while this one is being measured.
+		 *
+		 * rpBefore is read here and rpAfter after the fences, so the
+		 * pair answers a question the fences cannot: rptr == wptr
+		 * means the CP fetched the whole stream and the *fence write*
+		 * is what failed; rptr still short means it never fetched it.
 		 */
 		op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
 		IODelay(100);
 		op2_barrier();
-		(void)op2_gpu_rewind(fGPU);
+		idle = op2_gpu_idle(fGPU, 100);
 
-		w = op2_c3_sysmem_stream(ring, statusPhys, step, tgtPhys,
-		    preDw, postDw, preVal, postVal);
+		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
+		if (start == ~0U) {
+			IOLog("OP2 GPU8916 C3Y: step %u: no room in the ring "
+			    "- stopping\n", step);
+			break;
+		}
 
-		landed = op2_c3_sysmem_run(fGPU, st32, ring, w, preDw, postDw,
-		    preVal, postVal);
+		w = op2_c3_sysmem_stream(ring + start, statusPhys, step,
+		    tgtPhys, fenceDw0, fenceVal0);
+
+		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
+		    fenceDw0, fenceVal0);
+		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
 		gOP2C3Y.attempted = step + 1U;
-		gOP2C3Y.landed[step] = (landed == 1U) ? 2U :
-		    ((landed == 0U) ? 1U : 0U);
+		gOP2C3Y.landed[step] = landed;
 
 		op2_flush_dcache((vm_offset_t)(lad + step * A306_D4_WINDOW_DW),
 		    A306_D4_TGT_STRIDE);
@@ -3364,12 +3515,18 @@ OP2GPU8916::drawSysmem(void)
 		gOP2C3Y.hits[step] = hits;
 		gOP2C3Y.redAt[step] = redAt;
 
-		IOLog("OP2 GPU8916 C3Y: step %u/%u %s: fences %u/2 changed %u "
-		    "red %d rptr=%u\n",
-		    step, A306_D4_STEPS, kOP2D4What[step],
-		    gOP2C3Y.landed[step], hits,
-		    (redAt == ~0U) ? -1 : (int)redAt,
-		    op2_rd(fGPU, AXXX_CP_RB_RPTR));
+		IOLog("OP2 GPU8916 C3Y: step %u/%u %s: idle=%u at=%u rptr "
+		    "%u->%u wptr=%u w=%u fences %u/3 changed %u red %d\n",
+		    step, A306_D4_STEPS, kOP2D4What[step], idle, start,
+		    rpBefore, rpAfter, op2_rd(fGPU, AXXX_CP_RB_WPTR), w,
+		    landed, hits, (redAt == ~0U) ? -1 : (int)redAt);
+		IOLog("OP2 GPU8916 C3Y: step %u: fault=0x%08x int0=0x%08x "
+		    "ahb=0x%08x rbbm=0x%08x me=0x%08x\n",
+		    step, op2_rd(fGPU, A3XX_CP_HW_FAULT),
+		    op2_rd(fGPU, A3XX_RBBM_INT_0_STATUS),
+		    op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS),
+		    op2_rd(fGPU, A3XX_RBBM_STATUS),
+		    op2_rd(fGPU, AXXX_CP_ME_CNTL));
 
 		if (hits != 0U) {
 			IOLog("OP2 GPU8916 C3Y: step %u first dw %u=0x%08x "
@@ -3401,10 +3558,36 @@ OP2GPU8916::drawSysmem(void)
 			}
 			break;
 		}
-		if (landed != 1U) {
-			IOLog("OP2 GPU8916 C3Y: step %u stopped the CP "
-			    "(fences %u/2) - nothing after it was "
-			    "attempted\n", step, gOP2C3Y.landed[step]);
+		if (landed != 3U) {
+			if (landed == 0U) {
+				/*
+				 * Now a real fork, because the pointer pair
+				 * separates the two cases: a fully consumed
+				 * stream means the CP read every dword and the
+				 * fence write itself failed, which is a
+				 * different bug from a stream it never
+				 * touched.
+				 */
+				IOLog("OP2 GPU8916 C3Y: step %u: no fence at "
+				    "all - %s (rptr %u->%u wptr=%u, "
+				    "idle=%u)\n", step,
+				    (rpAfter == start + w) ?
+				    "the CP consumed the whole stream, so the "
+				    "fence write is what failed" :
+				    "the CP never consumed the stream",
+				    rpBefore, rpAfter,
+				    op2_rd(fGPU, AXXX_CP_RB_WPTR), idle);
+			} else if (landed == 1U) {
+				IOLog("OP2 GPU8916 C3Y: step %u: F0 landed "
+				    "and F1 did not - this step's own state "
+				    "group stopped the pipe\n", step);
+			} else {
+				IOLog("OP2 GPU8916 C3Y: step %u: state landed "
+				    "and the draw's fence did not - "
+				    "CP_DRAW_INDX stopped the pipe\n", step);
+			}
+			IOLog("OP2 GPU8916 C3Y: nothing after step %u was "
+			    "attempted\n", step);
 			break;
 		}
 	}
@@ -3432,24 +3615,27 @@ OP2GPU8916::drawSysmem(void)
 		    gOP2C3Y.firstPixel;
 		uint32_t tgtPhys = tgtBase + A306_D4_STEPS *
 		    A306_D4_TGT_STRIDE;
-		uint32_t preDw = A306_D4_FENCE_DW0 + A306_D4_STEPS * 2U;
-		uint32_t postDw = preDw + 1U;
-		uint32_t preVal = A306_D4_BASE + 1U + A306_D4_STEPS * 2U;
-		uint32_t postVal = preVal + 1U;
+		uint32_t fenceDw0 = A306_D4_FENCE_DW0 + A306_D4_STEPS * 3U;
+		uint32_t fenceVal0 = A306_D4_BASE + 1U + A306_D4_STEPS * 3U;
 		uint32_t hits, redAt, firstOff, firstVal;
-		uint32_t landed, w;
+		uint32_t landed, w, idle, start, rpBefore, rpAfter;
 
 		op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
 		IODelay(100);
 		op2_barrier();
-		(void)op2_gpu_rewind(fGPU);
+		idle = op2_gpu_idle(fGPU, 100);
+		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
+		if (start == ~0U) {
+			IOLog("OP2 GPU8916 C3Y: confirm: no room in the ring\n");
+			return true;
+		}
 
-		w = op2_c3_sysmem_stream(ring, statusPhys, step, tgtPhys,
-		    preDw, postDw, preVal, postVal);
-		landed = op2_c3_sysmem_run(fGPU, st32, ring, w, preDw, postDw,
-		    preVal, postVal);
-		gOP2C3Y.confirmLanded = (landed == 1U) ? 2U :
-		    ((landed == 0U) ? 1U : 0U);
+		w = op2_c3_sysmem_stream(ring + start, statusPhys, step,
+		    tgtPhys, fenceDw0, fenceVal0);
+		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
+		    fenceDw0, fenceVal0);
+		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+		gOP2C3Y.confirmLanded = landed;
 
 		op2_flush_dcache((vm_offset_t)(lad + A306_D4_STEPS *
 		    A306_D4_WINDOW_DW), A306_D4_TGT_STRIDE);
@@ -3458,10 +3644,12 @@ OP2GPU8916::drawSysmem(void)
 		gOP2C3Y.confirmHits = hits;
 		gOP2C3Y.confirmRedAt = redAt;
 
-		IOLog("OP2 GPU8916 C3Y: confirm (step %u at 0x%08x): fences "
-		    "%u/2 changed %u first %u=0x%08x red %d, predicted %u\n",
-		    step, tgtPhys, gOP2C3Y.confirmLanded, hits, firstOff,
-		    firstVal, (redAt == ~0U) ? -1 : (int)redAt,
+		IOLog("OP2 GPU8916 C3Y: confirm (step %u at 0x%08x): idle=%u "
+		    "at=%u rptr %u->%u fences %u/3 changed %u "
+		    "first %u=0x%08x red %d, predicted %u\n",
+		    step, tgtPhys, idle, start, rpBefore, rpAfter, landed,
+		    hits, firstOff, firstVal,
+		    (redAt == ~0U) ? -1 : (int)redAt,
 		    (unsigned)A306_D4_CENTRE_DW);
 
 		if (redAt == A306_D4_CENTRE_DW) {
