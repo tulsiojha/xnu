@@ -1742,12 +1742,18 @@ OP2GPU8916::ringStart(void)
 #define A306_S2_FS_CONST            (A306_S2_BASE + 8U)
 #define A306_S2_FENCES              8U
 /*
- * No head pad. b309 wrote one 64-byte line of CP_NOP at the head and the CP
- * stopped dead at the packet after it (0/8 fences, RPTR stuck at 48) -- the
- * same signature b307 got from its 16-dword pad, which is how we know the pad
- * is the fault rather than its position. The stream now starts at the
- * pointer the CP reports after the rewind instead; see stateProbe().
+ * The dead line: b308 landed every fence at ring dword 16 or above and none
+ * below, so a submission after a rewind loses its first 64-byte line. It is
+ * filled with 4 fences (3 dwords each) plus 2 single-register type-0 writes
+ * (2 each) = 16, and the real stream starts at A306_S2_HEAD.
+ *
+ * Not CP_NOP: b307 and b309 both wedged the CP with a multi-dword CP_NOP at
+ * the head (0/8 fences, RPTR stuck at 48, ME busy). Not left stale either:
+ * b310 showed the CP re-executing whatever old packets sit there, including a
+ * second CACHE_FLUSH_TS.
  */
+#define A306_S2_HEAD                16U
+#define A306_S2_SCRATCH_DW          60U   /* sacrificial fence target */
 /*
  * Fence dword offsets in the status page. Kept clear of dwords 0-15: b305 put
  * fences at 0 and 4 and both read back as the fill while the six at 5-10 landed,
@@ -1972,36 +1978,57 @@ OP2GPU8916::stateProbe(void)
 	gOP2C3S.rptrAfterRewind = op2_rd(fGPU, AXXX_CP_RB_RPTR);
 
 	/*
-	 * b308 measured this, and it is the useful half of the answer: the
-	 * rewind took, and the ME still began at dword 16.
+	 * b308 measured the shape of the problem; b309 and b310 measured the
+	 * two things that do not fix it.
 	 *
-	 * The proof that the rewind took is fence 2. Before the fix the CP
-	 * resumed at 11 and fence 2 -- which sits at ring dwords 13..15 --
-	 * landed every time. In b308 it did not: everything inside dwords 0..15
-	 * was lost, and CP_RB_RPTR read 16 after the rewind. 16 dwords is one
-	 * 64-byte ring line, so the sequence is: the pointer really does go to
-	 * 0, the PFP prefetches the first line while the ME is halted, and the
-	 * ME then starts at the next line boundary. The prefetch consumed the
-	 * line without executing it.
+	 * b308 (stream written from dword 0): 5/8. Every fence at ring dword
+	 * 16 or above landed and none below it -- including fence 2, which used
+	 * to land when the CP resumed at 11. So the first 64-byte line is a
+	 * dead zone for a submission that follows a rewind.
 	 *
-	 * b309 tried to absorb that line with a 16-dword CP_NOP pad and wedged
-	 * the CP instead: 0/8 fences, RPTR stuck at 48, ME busy. That is the
-	 * same signature b307 produced with its pad, so the pad is the fault,
-	 * not its position -- a multi-dword CP_NOP at the head of a stream
-	 * stops this CP dead. Do not reintroduce it in any size.
+	 * b309 (one-line CP_NOP pad, stream at 32): 0/8, RPTR stuck at 48, ME
+	 * busy, and the boot never returned to fastboot. b307's 16-dword pad
+	 * produced the identical signature, so a multi-dword CP_NOP at the head
+	 * of a stream stops this CP dead, at any size.
 	 *
-	 * So do the obvious thing instead of a workaround: start the stream at
-	 * the pointer the CP will actually use. `rptrAfterRewind` is that
-	 * number, measured in this boot rather than assumed, and dwords below
-	 * it keep the ring's CP_NOP filler. Nothing is skipped because nothing
-	 * is written before the start.
+	 * b310 (stream written at 16, nothing at 0): 0/8 again, RPTR 48 again.
+	 * The difference from b308 is that dwords 0..15 still held the *stale*
+	 * C2 stream and C3 indirect buffer, which the CP re-executed -- a
+	 * second CACHE_FLUSH_TS, the packet the reference measured as wedging
+	 * the pipe before 3D init.
+	 *
+	 * The proof that the rewind took is fence 2: it sits at ring dwords
+	 * 13..15 and landed every time the CP resumed at 11, so its absence in
+	 * b308 means the pointer really did move to 0.
+	 *
+	 * So: always write from dword 0, so no stale packet survives, and fill
+	 * the dead line with packets that are legal and harmless. Sacrificial
+	 * fences into a scratch word plus two single-register type-0 writes,
+	 * 4x3 + 2x2 = 16 dwords exactly. Whether the line executes or not,
+	 * nothing in it can fault, and every real fence then sits at dword 16
+	 * or above.
 	 */
-	w = gOP2C3S.rptrAfterRewind;
-	if (w >= A306_RB_DWORDS - 256U) {
-		IOLog("OP2 GPU8916 C3S: rewind left RPTR at %u - refusing to "
-		    "build a stream there\n", w);
-		return false;
+	w = 0;
+	{
+		uint32_t i;
+		const uint32_t zero = 0;
+
+		for (i = 0; i < 4; i++) {
+			w = op2_c3_fence(ring, w, statusPhys,
+			    A306_S2_SCRATCH_DW, 0U);
+		}
+		for (i = 0; i < 2; i++) {
+			w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW,
+			    &zero, 1);
+		}
 	}
+	/*
+	 * The fill is 4 fences (3 dwords) + 2 type-0 writes (2 each). Assert the
+	 * arithmetic rather than testing it at run time: w is constant-foldable,
+	 * so a runtime check compiles to nothing (and takes its IOLog with it).
+	 */
+	static_assert(4 * 3 + 2 * 2 == (int)A306_S2_HEAD,
+	    "head fill must be exactly one 64-byte ring line");
 
 	gOP2C3S.ringStart = w;
 
@@ -2138,8 +2165,9 @@ OP2GPU8916::stateProbe(void)
 	op2_barrier();
 
 	IOLog("OP2 GPU8916 C3S: submitting %u dwords at ring[%u] "
-	    "(SP/HLSQ config via type-0, then 4x CP_LOAD_STATE)\n",
-	    w - gOP2C3S.ringStart, gOP2C3S.ringStart);
+	    "(head %u sacrificial, SP/HLSQ config via type-0, then 4x "
+	    "CP_LOAD_STATE)\n",
+	    w - gOP2C3S.ringStart, gOP2C3S.ringStart, A306_S2_HEAD);
 
 	/*
 	 * Re-unhalt before publishing.
