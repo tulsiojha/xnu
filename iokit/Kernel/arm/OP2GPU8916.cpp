@@ -3061,7 +3061,7 @@ static const char *const kOP2D4What[A306_D4_STEPS] = {
 
 struct op2_c3_sysmem {
 	bool     ran;
-	uint32_t firstPixel;    /* step that first produced a pixel, ~0 none */
+	uint32_t firstPixel;    /* first step whose draw changed the target, ~0 */
 	uint32_t attempted;
 	uint32_t hits[A306_D4_STEPS];
 	uint32_t redAt[A306_D4_STEPS];
@@ -3378,15 +3378,27 @@ OP2GPU8916::drawSysmem(void)
 		}
 
 		/*
-		 * A pixel stops the ladder. A step that never reported is the
-		 * one that broke the pipe, and every step below it has already
-		 * been read back and logged -- which is the whole reason each
-		 * one is measured before the next is built.
+		 * Any change in a window the CPU filled with a pattern is
+		 * proof the pipe wrote there, so it stops the ladder -- but the
+		 * two cases are logged apart. A hit that is not the shader's
+		 * colour means something rendered, just not what 2b's fragment
+		 * program says, which is a different bug from "nothing at all".
+		 *
+		 * A step that never reported is the one that broke the pipe,
+		 * and every step below it has already been read back and
+		 * logged -- which is the whole reason each one is measured
+		 * before the next is built.
 		 */
-		if (redAt != ~0U) {
+		if (hits != 0U) {
 			gOP2C3Y.firstPixel = step;
-			IOLog("OP2 GPU8916 C3Y: FIRST PIXEL at step %u -- %s\n",
-			    step, kOP2D4What[step]);
+			if (redAt != ~0U) {
+				IOLog("OP2 GPU8916 C3Y: FIRST PIXEL at step "
+				    "%u -- %s\n", step, kOP2D4What[step]);
+			} else {
+				IOLog("OP2 GPU8916 C3Y: FIRST CHANGE at step "
+				    "%u -- %s, but not the shader's colour\n",
+				    step, kOP2D4What[step]);
+			}
 			break;
 		}
 		if (landed != 1U) {
