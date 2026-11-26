@@ -286,9 +286,17 @@ static struct {
 #define AXXX_CP_RB_BASE             (0x01c0U * 4)   /* 0x0700 */
 #define AXXX_CP_RB_CNTL             (0x01c1U * 4)   /* 0x0704 */
 #define AXXX_CP_RB_RPTR_ADDR        (0x01c3U * 4)   /* 0x070c */
-#define AXXX_CP_RB_RPTR             (0x01c4U * 4)   /* 0x0710 */
+#define AXXX_CP_RB_RPTR             (0x01c4U * 4)   /* 0x0710 read-only */
 #define AXXX_CP_RB_WPTR             (0x01c5U * 4)   /* 0x0714 */
 #define AXXX_CP_RB_WPTR_DELAY       (0x01c6U * 4)   /* 0x0718 */
+/*
+ * The WRITABLE read pointer. CP_RB_RPTR (0x1c4) is a status register that
+ * only the CP updates; 0x1c7 is the one the host writes, and only while
+ * CP_RB_CNTL.RPTR_WR_EN (bit 31) is set. Both are in adreno_common.xml,
+ * the same file CP_RB_CNTL itself comes from.
+ */
+#define AXXX_CP_RB_RPTR_WR          (0x01c7U * 4)   /* 0x071c */
+#define CP_RB_CNTL_RPTR_WR_EN       (1U << 31)
 #define AXXX_CP_QUEUE_THRESHOLDS    (0x01d5U * 4)   /* 0x0754 */
 #define AXXX_CP_ME_CNTL             (0x01f6U * 4)   /* 0x07d8 */
 #define AXXX_CP_ME_STATUS           (0x01f7U * 4)   /* 0x07dc */
@@ -540,7 +548,7 @@ static struct {
 	bool     submitted;
 	uint32_t statusWord;   /* what the status page actually holds     */
 	bool     magicSeen;    /* statusWord == A306_MAGIC                */
-	uint32_t rptrAfter, wptrAfter;
+	uint32_t rptrBefore, rptrAfter, wptrAfter;
 	uint32_t rbStatus, hwFault;
 	/*
 	 * CP_MEQ is the queue between the PFP and the ME. If a packet sits in
@@ -870,6 +878,54 @@ static void
 op2_barrier(void)
 {
 	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/*
+ * Rewind the ring's READ pointer. Caller must have halted the ME.
+ *
+ * This exists because CP_RB_RPTR (0x1c4) is a STATUS register -- the CP owns
+ * it -- so writing 0 to it, which ringStart() and stateProbe() both did, is a
+ * no-op. That single mistake explains every anomaly in C3/2b at once, with no
+ * leftover:
+ *
+ *   - "Re-arming" never rewound anything. The stream executed from wherever
+ *     the CP already was, so b305/b306 lost exactly the first 11 dwords
+ *     because the CP's RPTR was 11 when the submission was published (C3 step
+ *     1's stream ended there). Nothing was skipped; the head was simply
+ *     before the CP's position.
+ *   - b306 moved the two lost fences to different STATUS offsets (dwords
+ *     16/17 instead of 0/4) and they were still lost. The ring positions had
+ *     not moved, which is exactly what that result means -- and it was read as
+ *     evidence against the status page instead of evidence for this.
+ *   - b307's 16-dword pad shifted the stream, so the CP started *inside* the
+ *     pad, decoded garbage and stalled at dword 48. "Made it worse" was really
+ *     "started in the middle of a packet", and it is why a pad could never
+ *     have worked.
+ *   - b301-b304 appended to a ring whose CP was already at the end of what it
+ *     had prefetched; the appended dwords were never fetched, so RPTR reached
+ *     WPTR (the PFP's doing) while nothing executed.
+ *
+ * The protocol is the one radeon uses on the identically named registers
+ * (r600.c: `WREG32(CP_RB_CNTL, tmp | RB_RPTR_WR_ENA); WREG32(CP_RB_RPTR_WR,
+ * 0);` then restore CNTL), and the Adreno CP is the same design. The CNTL
+ * write is a read-modify-write so BUFSZ and NO_UPDATE survive.
+ *
+ * Returns the RPTR observed BEFORE the write, so the caller can log how far
+ * the stream used to be shifted. That number is the measurement which confirms
+ * the diagnosis in the same boot, instead of a claim in a comment.
+ */
+static uint32_t
+op2_gpu_rewind(volatile uint32_t *gpu)
+{
+	uint32_t before = op2_rd(gpu, AXXX_CP_RB_RPTR);
+	uint32_t cntl = op2_rd(gpu, AXXX_CP_RB_CNTL);
+
+	op2_wr(gpu, AXXX_CP_RB_CNTL, cntl | CP_RB_CNTL_RPTR_WR_EN);
+	op2_wr(gpu, AXXX_CP_RB_RPTR_WR, 0);
+	op2_wr(gpu, AXXX_CP_RB_CNTL, cntl & ~CP_RB_CNTL_RPTR_WR_EN);
+	op2_wr(gpu, AXXX_CP_RB_WPTR, 0);
+	op2_barrier();
+	return before;
 }
 
 /*
@@ -1504,8 +1560,18 @@ OP2GPU8916::ringStart(void)
 	op2_wr(fGPU, AXXX_CP_RB_CNTL,
 	    (A306_RB_BUFSZ & 0x3fU) | CP_RB_CNTL_NO_UPDATE);
 	op2_wr(fGPU, AXXX_CP_RB_BASE, (uint32_t)fRingPhys);
-	op2_wr(fGPU, AXXX_CP_RB_RPTR, 0);
-	op2_wr(fGPU, AXXX_CP_RB_WPTR, 0);
+	/*
+	 * CP_RB_RPTR is read-only; the writable pointer is CP_RB_RPTR_WR behind
+	 * CP_RB_CNTL.RPTR_WR_EN. Writing 0 to the status register here looked
+	 * right for eleven boots and did nothing -- see op2_gpu_rewind().
+	 */
+	{
+		uint32_t was = op2_gpu_rewind(fGPU);
+		gOP2C2.rptrBefore = was;
+		gOP2C2.rptrAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+		IOLog("OP2 GPU8916 C2: ring rewound: RPTR %u -> %u\n",
+		    was, gOP2C2.rptrAfter);
+	}
 
 	gOP2C2.rbBase = op2_rd(fGPU, AXXX_CP_RB_BASE);
 	gOP2C2.rbCntl = op2_rd(fGPU, AXXX_CP_RB_CNTL);
@@ -1787,6 +1853,13 @@ struct op2_c3_state {
 	uint32_t meCntlAfter;
 	uint32_t meStatusBefore;
 	uint32_t meStatusAfter;
+	/*
+	 * b308: CP_RB_RPTR before and after the rewind. `Before` is the number
+	 * of dwords the stream used to be shifted by -- the head skip, measured
+	 * rather than inferred -- and `After` proves the write took.
+	 */
+	uint32_t rptrBeforeRewind;
+	uint32_t rptrAfterRewind;
 } gOP2C3S;
 
 /*
@@ -1876,34 +1949,39 @@ OP2GPU8916::stateProbe(void)
 	 *
 	 * What is left is that this CP will only run the submission that
 	 * follows an arming. So do exactly what ringStart does, which is known
-	 * to work: halt, reset both pointers, fill the ring from index 0, then
-	 * publish and unhalt. A multi-submit driver will need the real answer
-	 * (CP_ME_INIT is the standing suspect -- we have never sent op 0x48),
-	 * but a draw needs one command stream, and this gets that.
+	 * to work: halt, rewind both pointers, fill the ring from index 0, then
+	 * publish and unhalt.
+	 *
+	 * b308: the rewind was the bug all along. CP_RB_RPTR is read-only, so
+	 * "reset both pointers" reset only WPTR and the CP resumed at its own
+	 * position. See op2_gpu_rewind() for the full evidence chain -- it
+	 * accounts for the head skip, for b306's "moving the fences did not
+	 * help", and for b307's pad making things worse.
 	 */
 	op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
 	IODelay(100);
 	op2_barrier();
-	op2_wr(fGPU, AXXX_CP_RB_RPTR, 0);
-	op2_wr(fGPU, AXXX_CP_RB_WPTR, 0);
+	gOP2C3S.rptrBeforeRewind = op2_gpu_rewind(fGPU);
+	gOP2C3S.rptrAfterRewind = op2_rd(fGPU, AXXX_CP_RB_RPTR);
 	w = 0;
 
 	gOP2C3S.ringStart = w;
 
+	IOLog("OP2 GPU8916 C3S: rewind: RPTR %u -> %u (RB_CNTL=0x%08x)%s\n",
+	    gOP2C3S.rptrBeforeRewind, gOP2C3S.rptrAfterRewind,
+	    op2_rd(fGPU, AXXX_CP_RB_CNTL),
+	    (gOP2C3S.rptrAfterRewind == 0) ? "" :
+	    " - REWIND DID NOT TAKE, the stream will start at that offset");
+
 	/*
-	 * Open issue, deliberately not papered over: on a re-armed ring the first
-	 * ~11 dwords of the stream do not execute. b305 and b306 both land fences
-	 * 2..7 and lose 0 and 1; b306 moved those two to dwords 16/17, so it is
-	 * not the status page's first cache line, and in-order execution says they
-	 * were never executed rather than overwritten. Fence0 is 3 dwords, the
-	 * HLSQ_CONTROL group 5, fence1 3 -- 11.
-	 *
-	 * b307 tried a 16-dword CP_NOP pad to absorb the skip and made it worse
-	 * (0/8, PFP stopped at dword 48, ME busy), so the pad is NOT the fix and
-	 * has been removed. The standing suspect is CP_ME_INIT, which we have
-	 * never sent (op 0x48; reference OP2GPU.cpp:575 sends a 17-dword packet
-	 * during bootstrap). Until that is resolved, treat the first two fences
-	 * as unavailable and start relying on fence 2 onward.
+	 * b305-b307 lost the first two fences of every re-armed stream and the
+	 * cause was the no-op rewind above: the stream executed from the CP's
+	 * position (11, where C3 step 1 stopped) instead of from dword 0. With
+	 * CP_RB_RPTR_WR the whole stream should run, so fence 0 landing is now
+	 * the *expected* result and the old "first two fences are unavailable"
+	 * workaround is gone. If fences 0 and 1 are lost again, `rptrBefore`
+	 * above says whether the rewind took, which separates the two cases
+	 * that were indistinguishable before.
 	 */
 
 	/*
@@ -2125,6 +2203,15 @@ OP2GPU8916::stateProbe(void)
 	    gOP2C3S.meStatusAfter, gOP2C3S.rptr, gOP2C3S.wptr,
 	    gOP2C3S.rbStatus, gOP2C3S.hwFault, gOP2C3S.intStatus,
 	    gOP2C3S.ahbError);
+	/*
+	 * b308's discriminator, in one line: if the rewind took (after == 0)
+	 * and fence 0 still did not land, the CP is dropping packets, not
+	 * starting late. If the rewind did not take, `before` is the offset the
+	 * stream used to be shifted by and everything from b305 on is explained.
+	 */
+	IOLog("OP2 GPU8916 C3S: rewind %u -> %u, fence0=%s\n",
+	    gOP2C3S.rptrBeforeRewind, gOP2C3S.rptrAfterRewind,
+	    (gOP2C3S.fences[0] == A306_S2_BASE + 1U) ? "landed" : "lost");
 
 	if (gOP2C3S.landed == A306_S2_FENCES) {
 		IOLog("OP2 GPU8916 C3S: the whole chain retired - CP type-0 "
