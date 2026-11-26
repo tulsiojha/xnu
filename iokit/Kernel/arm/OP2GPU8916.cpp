@@ -3131,6 +3131,97 @@ OP2GPU8916::drawPoint(void)
  */
 #define CP_EVENT_CACHE_FLUSH            6U
 
+/*
+ * b327: the pipe's own testimony, instead of a seventh register group.
+ *
+ * Every state group and both packet variants this project can source have now
+ * retired with `fences 3/3 changed 0` (b319-b326). A fence cannot answer the
+ * next question because it reports the CP; the draw's *effect* cannot answer it
+ * either, because there is no effect. So ask the pipe to say when its stages
+ * drain, and put a known-good control in the same stream so a dword that does
+ * not change cannot be confused with a packet the hardware ignored.
+ *
+ * The shape is `CP_EVENT_WRITE, 3` payload dwords. Its layout is event /
+ * address_lo / address_hi -- NOT event / address / value. That cost b327 a
+ * boot: the third dword carried a sentinel, which made the target a garbage
+ * 64-bit address, so all three events wrote nothing and raised no fault while
+ * the barrier fence behind them landed. See the correction below the defines.
+ *
+ *   CACHE_FLUSH_TS (4)  control. Proven on this silicon. If this dword does not
+ *                       change, the packet is malformed again and nothing
+ *                       else in the line means anything.
+ *   VS_DONE_TS (2)      the vertex stage drained.
+ *   PS_DONE_TS (3)      the fragment stage drained.
+ *
+ * Placed after CP_DRAW_INDX and before the CACHE_FLUSH barrier, so the barrier
+ * guarantees they have fired by the time F2 lands. Addresses are 64-bit-write
+ * aligned and clear of the fences (48..75) and the page-draw target (256+).
+ */
+#define CP_EVENT_VS_DONE_TS             2U
+#define CP_EVENT_PS_DONE_TS             3U
+#define A306_D4_TS_CTRL_DW      80U
+#define A306_D4_TS_CTRLB_DW     82U
+#define A306_D4_TS_VS_DW        84U
+#define A306_D4_TS_PS_DW        86U
+#define A306_D4_TS_CTRL2_DW     88U
+/*
+ * b327: the control wrote nothing (dw 80 stayed A306_FILL) while F2 landed, so
+ * the third payload dword is not a value -- it is the address high half, and a
+ * nonzero one aims the event at a garbage 64-bit address. That also retracts an
+ * assumption: C3's "CACHE_FLUSH_TS retired" only ever proved the CP continued
+ * past the flush, never that a timestamp was written anywhere.
+ *
+ * b329: b328 set that high half to 0 and the control was *still* silent, so the
+ * fault was never the address. adreno_pm4.xml declares the CP_EVENT_WRITE
+ * domain as FOUR dwords:
+ *
+ *   0  EVENT 0:7 | TIMESTAMP bit 30 | IRQ bit 31
+ *   1  ADDR_0_LO
+ *   2  ADDR_0_HI
+ *   3  undocumented
+ *
+ * and annotates bit 30 "when set, write back timestamp instead of value from
+ * packet". b327 and b328 both sent three dwords with bit 30 clear, so neither
+ * ever matched the description of the packet it was sending. freedreno offers
+ * no counter-example: fd_event_write() (freedreno_batch.h) is *always* one
+ * dword with no address, so the address-carrying form has no reference
+ * implementation on a3xx at all and the XML is the only authority for it.
+ *
+ * Hence the helper below: four dwords, TIMESTAMP set. The measurement is the
+ * sentinel -- the page is filled with A306_FILL, and a dword that is no longer
+ * A306_FILL fired.
+ *
+ * b330: and it works. b329's pre-draw control wrote 0x00000000 into dw 80 on all
+ * three samples -- the first pipe-side write this project has ever obtained. But
+ * b329's post-draw readings do not agree with each other: PS_DONE_TS (dw 84)
+ * fired while VS_DONE_TS (dw 82), which the CP must reach first, did not, and the
+ * post-draw control (dw 86) did not fire either. Stream order says that cannot
+ * happen if the CP simply walks the stream, so b329's split is not yet a
+ * measurement. b330 separates position from event number: TWO identical controls
+ * before the draw and one after it.
+ *
+ *   dw 80  control A   CACHE_FLUSH_TS   pre-draw
+ *   dw 82  control B   CACHE_FLUSH_TS   pre-draw, immediately after A
+ *   dw 84  VS_DONE_TS (2)              post-draw
+ *   dw 86  PS_DONE_TS (3)              post-draw
+ *   dw 88  control C   CACHE_FLUSH_TS  post-draw
+ *
+ * A and B fire, C silent  the CP stalls at CP_DRAW_INDX: everything after the
+ *                         draw is unmeasurable, and b329's dw 84 was noise.
+ * A, B and C all fire    the form is position-independent, so VS_DONE_TS really
+ *                         does not fire: the draw does not reach the SP.
+ */
+static inline uint32_t
+op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
+{
+	ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 4);
+	ring[w++] = event | (1U << 30);   /* EVENT 0:7, TIMESTAMP 30 */
+	ring[w++] = addr;                 /* ADDR_0_LO */
+	ring[w++] = 0U;                   /* ADDR_0_HI */
+	ring[w++] = 0U;                   /* domain dword 3, undocumented */
+	return w;
+}
+
 #define A306_D4_BASE            0xc3d40000U
 #define A306_D4_STEPS           3U
 /*
@@ -3271,9 +3362,9 @@ OP2GPU8916::drawPoint(void)
 #define A306_DI_ONE_POINT_ALT       (1U | (2U << 6) | (1U << 14))
 
 static const char *const kOP2D4What[A306_D4_STEPS] = {
-	"initiator PRIM_TYPE 9 (control), VFD group in base",
-	"initiator PRIM_TYPE 1 - if 9 was POINTLIST_PSIZE, this is it",
-	"+ PC_PRIM_VTX_CNTL fd3 value (STRIDE_IN_VPC 0, PROVOKING last)",
+	"b330 ts probe, A/B pre-draw + C post-draw (sample 1)",
+	"b330 ts probe, A/B pre-draw + C post-draw (sample 2)",
+	"b330 ts probe, A/B pre-draw + C post-draw (sample 3)",
 };
 
 struct op2_c3_sysmem {
@@ -3419,6 +3510,9 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 {
 	uint32_t w = 0;
 	const uint32_t f1Dw = fenceDw0 + 1U, f1Val = fenceVal0 + 1U;
+
+	/* b328: the rungs are identical now, so step only picks the target. */
+	(void)step;
 	const uint32_t f2Dw = fenceDw0 + 2U, f2Val = fenceVal0 + 2U;
 
 	/*
@@ -3599,16 +3693,6 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_type0(ring, w, A3XX_VFD_VS_THREADING, &thr, 1);
 	}
 
-	/*
-	 * Step 2 -- PC_PRIM_VTX_CNTL at fd3's value instead of 2c's 9. See
-	 * A306_D4_PRIMVTX_FD3: 9 is STRIDE_IN_VPC 9 with PROVOKING_VTX_LAST
-	 * clear, and there is no primtype field in this register to be 9.
-	 */
-	if (step >= 2U) {
-		const uint32_t pv = A306_D4_PRIMVTX_FD3;
-
-		w = op2_c3_type0(ring, w, 0x21ecU, &pv, 1);
-	}
 
 	/* F1 -- the state retired. If this is missing, F0 named the innocent. */
 	w = op2_c3_fence(ring, w, statusPhys, f1Dw, f1Val);
@@ -3635,11 +3719,29 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 1);
 	ring[w++] = CP_EVENT_HLSQ_FLUSH;
 
+	/*
+	 * b330 -- two identical controls before the draw. A and B differ only in
+	 * their target dword, so if one fires and the other does not, the form
+	 * is not repeatable and nothing downstream of them can be read.
+	 */
+	w = op2_c3_event_ts(ring, w, CP_EVENT_CACHE_FLUSH_TS,
+	    statusPhys + A306_D4_TS_CTRL_DW * 4U);
+	w = op2_c3_event_ts(ring, w, CP_EVENT_CACHE_FLUSH_TS,
+	    statusPhys + A306_D4_TS_CTRLB_DW * 4U);
+
 	/* The draw: one point, auto-indexed, three payload dwords. */
 	ring[w++] = cp_type3_packet(CP_DRAW_INDX_OP, 3);
 	ring[w++] = 0U;                    /* viz query info      */
-	ring[w++] = (step >= 1U) ? A306_DI_ONE_POINT_ALT : A306_DI_ONE_POINT;
+	ring[w++] = A306_DI_ONE_POINT;
 	ring[w++] = 1U;                    /* NumIndices          */
+
+	/* The pipe's testimony: did the vertex and fragment stages drain? */
+	w = op2_c3_event_ts(ring, w, CP_EVENT_VS_DONE_TS,
+	    statusPhys + A306_D4_TS_VS_DW * 4U);
+	w = op2_c3_event_ts(ring, w, CP_EVENT_PS_DONE_TS,
+	    statusPhys + A306_D4_TS_PS_DW * 4U);
+	w = op2_c3_event_ts(ring, w, CP_EVENT_CACHE_FLUSH_TS,
+	    statusPhys + A306_D4_TS_CTRL2_DW * 4U);
 
 	/*
 	 * The barrier, and then the fence. Without the barrier F2 is a CP-side
@@ -3905,6 +4007,21 @@ OP2GPU8916::drawSysmem(void)
 	    "fetch 0x%08x@0x%08x decode 0x%08x thresh 0x%08x\n",
 	    A306_D4_VFD_CTL0, A306_D4_VFD_CTL1, A306_D4_VFD_FETCH,
 	    statusPhys, A306_D4_VFD_DECODE, A306_D4_VFD_THRESH);
+	/*
+	 * The measurement, and what makes it one. b329: the packet is the
+	 * four-dword domain adreno_pm4.xml declares, with TIMESTAMP set, and
+	 * the control is emitted on BOTH sides of the draw -- before it, so
+	 * the form is tested with nothing else in flight, and after it, so a
+	 * draw that wedges the CP is distinguishable from a form that never
+	 * writes.
+	 */
+	IOLog("OP2 GPU8916 C3Y: ts probe: 4-dword CP_EVENT_WRITE|TIMESTAMP, "
+	    "control A->dw %u and B->dw %u before the draw, then "
+	    "VS_DONE_TS(2)->dw %u, PS_DONE_TS(3)->dw %u, control C->dw %u, "
+	    "then the CACHE_FLUSH barrier\n",
+	    (unsigned)A306_D4_TS_CTRL_DW, (unsigned)A306_D4_TS_CTRLB_DW,
+	    (unsigned)A306_D4_TS_VS_DW, (unsigned)A306_D4_TS_PS_DW,
+	    (unsigned)A306_D4_TS_CTRL2_DW);
 
 	for (uint32_t step = 0; step < A306_D4_STEPS; step++) {
 		uint32_t tgtPhys = tgtBase + step * A306_D4_TGT_STRIDE;
@@ -3965,6 +4082,48 @@ OP2GPU8916::drawSysmem(void)
 		    op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS),
 		    op2_rd(fGPU, A3XX_RBBM_STATUS),
 		    op2_rd(fGPU, AXXX_CP_ME_CNTL));
+
+		/*
+		 * b330: five dwords, and the ordering is the point. A and B are
+		 * the same event before the draw; C is the same event after it.
+		 * Only once A and B agree, and C agrees with them, does the
+		 * VS/PS pair mean anything about the pipe.
+		 */
+		op2_flush_dcache((vm_offset_t)st32, 512);
+		{
+			const uint32_t tsA = st32[A306_D4_TS_CTRL_DW];
+			const uint32_t tsB = st32[A306_D4_TS_CTRLB_DW];
+			const uint32_t tsVs = st32[A306_D4_TS_VS_DW];
+			const uint32_t tsPs = st32[A306_D4_TS_PS_DW];
+			const uint32_t tsC = st32[A306_D4_TS_CTRL2_DW];
+			const bool pre = (tsA != A306_FILL) && (tsB != A306_FILL);
+			const bool post = (tsC != A306_FILL);
+
+			IOLog("OP2 GPU8916 C3Y: step %u ts A=0x%08x B=0x%08x "
+			    "vs=0x%08x ps=0x%08x C=0x%08x\n",
+			    step, tsA, tsB, tsVs, tsPs, tsC);
+			if (!pre) {
+				IOLog("OP2 GPU8916 C3Y: step %u: the pre-draw "
+				    "controls did not both fire -- the form "
+				    "is not repeatable and this step measures "
+				    "nothing\n", step);
+			} else if (!post) {
+				IOLog("OP2 GPU8916 C3Y: step %u: the controls "
+				    "fire before the draw and not after it -- "
+				    "the CP stops at CP_DRAW_INDX, so the VS "
+				    "and PS dwords are unreachable and b329's "
+				    "dw 84 was noise\n", step);
+			} else if (tsVs != A306_FILL) {
+				IOLog("OP2 GPU8916 C3Y: step %u: the VS drained "
+				    "-- the draw reaches the SP, so the gap is "
+				    "rasterisation, VPC or the RB\n", step);
+			} else {
+				IOLog("OP2 GPU8916 C3Y: step %u: all three "
+				    "controls fired and the VS never drained -- "
+				    "the draw is accepted and does not reach the "
+				    "SP\n", step);
+			}
+		}
 
 		if (hits != 0U) {
 			IOLog("OP2 GPU8916 C3Y: step %u first dw %u=0x%08x "
