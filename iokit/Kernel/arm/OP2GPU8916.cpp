@@ -2001,34 +2001,16 @@ OP2GPU8916::stateProbe(void)
 	 * 13..15 and landed every time the CP resumed at 11, so its absence in
 	 * b308 means the pointer really did move to 0.
 	 *
-	 * So: always write from dword 0, so no stale packet survives, and fill
-	 * the dead line with packets that are legal and harmless. Sacrificial
-	 * fences into a scratch word plus two single-register type-0 writes,
-	 * 4x3 + 2x2 = 16 dwords exactly. Whether the line executes or not,
-	 * nothing in it can fault, and every real fence then sits at dword 16
-	 * or above.
+	 * b311 (b308's layout shifted by 16, head = 4 fences + 2 type-0 writes,
+	 * total 131 dwords): 0/8 and RPTR 48 again. So the head's *content* is
+	 * not the variable. What separates b308 from b309-b311 is length: 115
+	 * dwords against 131, and 131 crosses eight 64-byte lines. Before a
+	 * draw, whose stream is several times longer than any of these, that
+	 * has to be settled -- so b312 restores b308 exactly and appends 16
+	 * dwords of the same harmless packets to the *end*. Same head, same
+	 * content, only the length differs from the configuration that worked.
 	 */
 	w = 0;
-	{
-		uint32_t i;
-		const uint32_t zero = 0;
-
-		for (i = 0; i < 4; i++) {
-			w = op2_c3_fence(ring, w, statusPhys,
-			    A306_S2_SCRATCH_DW, 0U);
-		}
-		for (i = 0; i < 2; i++) {
-			w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW,
-			    &zero, 1);
-		}
-	}
-	/*
-	 * The fill is 4 fences (3 dwords) + 2 type-0 writes (2 each). Assert the
-	 * arithmetic rather than testing it at run time: w is constant-foldable,
-	 * so a runtime check compiles to nothing (and takes its IOLog with it).
-	 */
-	static_assert(4 * 3 + 2 * 2 == (int)A306_S2_HEAD,
-	    "head fill must be exactly one 64-byte ring line");
 
 	gOP2C3S.ringStart = w;
 
@@ -2158,6 +2140,27 @@ OP2GPU8916::stateProbe(void)
 	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
 	    CP_STATE_TYPE_CONSTANTS, 0, 8, kFsConst, 16);
 	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[7], A306_S2_FS_CONST);
+
+	/*
+	 * b312's only change from b308: 16 more dwords of the same harmless
+	 * packets at the end. Total 131, which is what b309-b311 submitted;
+	 * the head is b308's, which is the configuration that executed. If this
+	 * wedges, length is the variable and every stream design has to respect
+	 * it; if it lands 5/8, length was never the issue and the head is.
+	 */
+	{
+		uint32_t i;
+		const uint32_t zero = 0;
+
+		for (i = 0; i < 4; i++) {
+			w = op2_c3_fence(ring, w, statusPhys,
+			    A306_S2_SCRATCH_DW, 0U);
+		}
+		for (i = 0; i < 2; i++) {
+			w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW,
+			    &zero, 1);
+		}
+	}
 
 	gOP2C3S.ringEnd = w;
 
