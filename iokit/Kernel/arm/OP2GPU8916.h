@@ -95,6 +95,16 @@ private:
 	bool pipeProbe(void);
 	bool stateProbe(void);
 	bool drawState(void);
+	bool drawPoint(void);
+
+	/*
+	 * C3/2d's render target. Deliberately larger than the target itself:
+	 * RB_MRT[0].BUF_BASE's shift is unsettled, so the pixel may land at the
+	 * address we wrote or at half of it. Filling and scanning 64 KiB keeps
+	 * both answers inside memory we own.
+	 */
+	void *fTgtVirt;
+	uint64_t fTgtPhys;
 };
 
 #endif /* _OP2_GPU8916_H_ */

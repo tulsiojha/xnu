@@ -192,6 +192,7 @@ static struct {
 #define OP2_GPU_FLAG_PIPE   (1U << 8)   /* +256: 3D block reachability sweep */
 #define OP2_GPU_FLAG_STATE  (1U << 9)   /* +512: C3/2b HLSQ state upload      */
 #define OP2_GPU_FLAG_DRAW   (1U << 10)  /* +1024: C3/2c minimal draw state    */
+#define OP2_GPU_FLAG_POINT  (1U << 11)  /* +2048: C3/2d CP_DRAW_INDX          */
 
 /* ---- Adreno 306, kgsl_3d0_reg_memory (0x01c00000 + 0x10000) -------------- */
 /* vivo.dtb qcom,iommu@1f00000 qcom,iommu-secure-id; same value the reference
@@ -344,6 +345,12 @@ static struct {
 	(CP_TYPE3_PKT | (((cnt) - 1) << 16) | (((op) & 0xffU) << 8))
 #define CP_NOP_OP                   0x10U
 #define CP_MEM_WRITE_OP             0x3dU
+/*
+ * adreno_pm4.xml: CP_DRAW_INDX is 0x22 and takes three payload dwords --
+ * viz-query info, VGT_DRAW_INITIATOR, vertex count (freedreno_draw.h:92 emits
+ * exactly that, and fd3_gmem.c:929 the same shape for its dummy draw).
+ */
+#define CP_DRAW_INDX_OP             0x22U
 
 /*
  * The value the GPU writes. Not 0 and not 0xffffffff: the ring is pre-filled
@@ -2559,6 +2566,365 @@ OP2GPU8916::drawState(void)
 	return gOP2C3D.landed == A306_D2_FENCES;
 }
 
+/* =========================================================================
+ * C3 step 2d -- the first draw
+ *
+ * 2c proved the register file accepts a draw configuration. Fences cannot
+ * answer the next question, because a fence is a CP_MEM_WRITE: it says the CP
+ * executed the packet, not that the 3D pipe did anything with it. 2d asks the
+ * pipe to *produce* something and then looks for it in memory.
+ *
+ * The whole design is one sentence: render into system memory, and search for
+ * the pixel rather than assert where it must be.
+ *
+ * - Bypass. RB_MODE_CONTROL.GMEM_BYPASS (bit 7) plus RB_RENDER_CONTROL with
+ *   ENABLE_GMEM clear means BUF_BASE is a system address. No binning pass, no
+ *   bin data, no VSC, no resolve -- the first draw is the only draw, and the
+ *   buffer the GPU writes is the buffer we read.
+ *
+ * - A target bigger than the target. RB_MRT[0].BUF_BASE is the one encoding
+ *   the XML does not settle: the bitfield is low=4 high=31 shr=5, and the
+ *   generator turns that into pack() = (addr >> 5) << 4, i.e. addr/2 -- but
+ *   freedreno's linear path writes the same register with a plain relocation
+ *   (OUT_RELOC(ring, rsc->bo, offset, 0, -1), fd3_gmem.c:131), which is the raw
+ *   address. The two differ by a factor of two, and either writes a plausible
+ *   address. So: allocate 64 KiB, pre-fill all of it with a pattern, and scan
+ *   all of it afterwards. Wherever the pixel lands says which encoding the
+ *   silicon used -- the address is measured, not assumed.
+ *
+ * - A colour that cannot be a coincidence. The fragment shader writes
+ *   (1,0,0,1); with R8G8B8A8_UNORM and COLOR_SWAP=WZYX that is the dword
+ *   0xff0000ff. Against a 0xa5a5a5a5 fill, "the GPU wrote red" and "the fill
+ *   was already there" cannot be confused, and "wrote 0" cannot either.
+ *
+ * - Two fences around the draw. The one before it proves the state writes
+ *   retired; the one after it separates "the draw wedged the pipe" from "the
+ *   draw ran and produced nothing", which are different bugs with different
+ *   fixes.
+ *
+ * The draw itself is the packet freedreno emits for a3xx -- CP_DRAW_INDX with
+ * three payload dwords (fd_draw, freedreno_draw.h:92) and the initiator word
+ * built by DRAW() (freedreno_util.h:239), whose bit 14 (PRE_DRAW_INITIATOR_
+ * ENABLE) is set unconditionally and is not in the XML bitset. That bit is why
+ * this constant is 0x4089 and not the 0x0089 the register description implies.
+ * ========================================================================= */
+
+#define A306_D3_BASE            0xc3d30000U
+#define A306_D3_G1              (A306_D3_BASE + 1U)  /* RB mode + target */
+#define A306_D3_G2              (A306_D3_BASE + 2U)  /* FS out + point   */
+#define A306_D3_G3              (A306_D3_BASE + 3U)  /* before the draw  */
+#define A306_D3_G4              (A306_D3_BASE + 4U)  /* after  the draw  */
+#define A306_D3_FENCES          4U
+/* Fence words 40..43: clear of C3S's 16..23 and C3D's 32..35. */
+static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
+
+#define A306_TGT_W              64U
+#define A306_TGT_H              64U
+#define A306_TGT_PITCH          256U     /* 64 px * 4 B, and pitch is bytes */
+#define A306_TGT_ALLOC          65536U   /* what we fill, and what we scan  */
+#define A306_TGT_PATTERN        0xa5a5a5a5U
+#define A306_TGT_RED            0xff0000ffU  /* R8G8B8A8, WZYX, (1,0,0,1) */
+/*
+ * Where a 64x64 target puts the centre of clip space: viewport scale/offset of
+ * 32 maps NDC 0 to 32, so row 32, column 32, pitch 64 dwords. Only used to
+ * explain a hit; the scan does not depend on it being right.
+ */
+#define A306_TGT_CENTRE_DW      (32U * (A306_TGT_PITCH / 4U) + 32U)
+
+/*
+ * RB_MODE_CONTROL (0x20c0): GMEM_BYPASS, RENDER_MODE = RB_RENDERING_PASS(0),
+ * MRT = 0 (one render target), MARB_CACHE_SPLIT_MODE. fd3_gmem.c:918 sets the
+ * same three fields for its rendering pass; bit 7 is ours.
+ */
+#define A306_RB_MODE_BYPASS     ((1U << 7) | (0U << 8) | (0U << 12) | \
+				    (1U << 15))
+/*
+ * RB_MRT[0].BUF_INFO: COLOR_FORMAT 8 = RB_R8G8B8A8_UNORM, COLOR_TILE_MODE 0 =
+ * LINEAR, COLOR_SWAP 0 = WZYX (what fd3_pipe2swap returns for R8G8B8A8), and
+ * COLOR_BUF_PITCH = pitch >> 5 at bit 17 (shr=5 in the XML, so 256 becomes 8).
+ */
+#define A306_MRT0_BUF_INFO      (8U | (0U << 6) | (0U << 10) | \
+				    (((A306_TGT_PITCH >> 5) & 0x7fffU) << 17))
+/* RB_MRT[0].CONTROL: ROP_CODE 0 = copy, COMPONENT_ENABLE 0xf = write RGBA. */
+#define A306_MRT0_CONTROL       ((0U << 8) | (0x0fU << 24))
+/*
+ * VGT_DRAW_INITIATOR: PRIM_TYPE 9 = DI_PT_POINTLIST, SOURCE_SELECT 2 =
+ * DI_SRC_SEL_AUTO_INDEX, VIS_CULL 0 = ignore, INDEX_SIZE 0 = none,
+ * NUM_INSTANCES 0, and PRE_DRAW_INITIATOR_ENABLE (bit 14), which DRAW() sets
+ * for every draw it builds.
+ */
+#define A306_DI_ONE_POINT       (9U | (2U << 6) | (1U << 14))
+
+struct op2_c3_point {
+	bool     ran;
+	uint32_t landed;
+	uint32_t fences[A306_D3_FENCES];
+	uint32_t rptr, wptr;
+	uint32_t meCntl;
+	uint32_t rbStatus;
+	uint32_t hwFault, intStatus, ahbError;
+	uint32_t targetPhys;
+	uint32_t hits;          /* dwords in the window that changed */
+	uint32_t hitOff[4];
+	uint32_t hitVal[4];
+	uint32_t redAt;         /* dword offset of a red pixel, ~0 if none */
+} gOP2C3P;
+
+bool
+OP2GPU8916::drawPoint(void)
+{
+	gOP2C3P.ran = true;
+	gOP2C3P.redAt = ~0U;
+
+	/*
+	 * 2d sits on 2c: the target's format and the RB's mode come from there,
+	 * so a failure here would otherwise be blamed on the draw packet.
+	 */
+	if (gOP2C3D.landed != A306_D2_FENCES) {
+		IOLog("OP2 GPU8916 C3P: 2c landed %u/%u groups - not issuing a "
+		    "draw\n", gOP2C3D.landed, A306_D2_FENCES);
+		return false;
+	}
+
+	if (fTgtVirt == NULL) {
+		fTgtVirt = IOMallocContiguous(A306_TGT_ALLOC, PAGE_SIZE,
+		    &fTgtPhys);
+		if (fTgtVirt == NULL) {
+			IOLog("OP2 GPU8916 C3P: target alloc failed (%u bytes)\n",
+			    (unsigned)A306_TGT_ALLOC);
+			return false;
+		}
+	}
+	gOP2C3P.targetPhys = (uint32_t)fTgtPhys;
+
+	/*
+	 * Pattern first, then clean. Both directions matter: the GPU must see
+	 * the pattern (clean) and the CPU must not read a stale line back over
+	 * the GPU's pixel (invalidate) -- dc civac is both.
+	 */
+	uint32_t *tgt = (uint32_t *)fTgtVirt;
+	for (uint32_t i = 0; i < A306_TGT_ALLOC / 4U; i++) {
+		tgt[i] = A306_TGT_PATTERN;
+	}
+	op2_flush_dcache((vm_offset_t)fTgtVirt, A306_TGT_ALLOC);
+
+	uint32_t *ring = (uint32_t *)fRingVirt;
+	uint32_t *st32 = (uint32_t *)fStatusVirt;
+	uint32_t statusPhys = (uint32_t)fStatusPhys;
+	uint32_t w;
+
+	for (uint32_t i = 0; i < 48; i++) {
+		st32[i] = A306_FILL;
+	}
+	op2_flush_dcache((vm_offset_t)fStatusVirt, PAGE_SIZE);
+
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+	IODelay(100);
+	op2_barrier();
+	(void)op2_gpu_rewind(fGPU);
+
+	/* b313's template, verbatim: the lost line, then a type-0 primer. */
+	w = 0;
+	{
+		uint32_t i;
+		const uint32_t zero = 0;
+
+		for (i = 0; i < 3; i++) {
+			w = op2_c3_fence(ring, w, statusPhys,
+			    A306_S2_SCRATCH_DW, 0U);
+		}
+		{
+			const uint32_t v[4] = {
+				A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+			};
+			w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
+		}
+		{
+			const uint32_t v[2] = {
+				(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
+				    ((A306_INSTRLEN & 0xffU) << 24),
+				(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+				    ((A306_INSTRLEN & 0xffU) << 24),
+			};
+			w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, v, 2);
+		}
+		w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW, &zero, 1);
+	}
+
+	/*
+	 * G1 -- the render backend and the target.
+	 *
+	 * 0x20c0..0x20c7 are eight consecutive registers, so this is one
+	 * type-0 packet: mode, render control, MSAA, alpha ref, then MRT0's
+	 * control, buffer info, base and blend.
+	 */
+	{
+		const uint32_t v[8] = {
+			A306_RB_MODE_BYPASS,          /* 0x20c0 MODE_CONTROL */
+			0U,                           /* 0x20c1 RENDER_CNTL   */
+			0U,                           /* 0x20c2 MSAA_CONTROL  */
+			0U,                           /* 0x20c3 ALPHA_REF     */
+			A306_MRT0_CONTROL,            /* 0x20c4 MRT0.CONTROL  */
+			A306_MRT0_BUF_INFO,           /* 0x20c5 MRT0.BUF_INFO */
+			(uint32_t)fTgtPhys,           /* 0x20c6 MRT0.BUF_BASE */
+			0U,                           /* 0x20c7 MRT0.BLEND    */
+		};
+
+		w = op2_c3_type0(ring, w, 0x20c0U, v, 8);
+	}
+	w = op2_c3_fence(ring, w, statusPhys, kPointFenceDw[0], A306_D3_G1);
+
+	/*
+	 * G2 -- the fragment stage's output mapping and the point's size.
+	 *
+	 * SP_FS_OUTPUT_REG's MRT field is "render targets - 1", so 0 for one
+	 * target; DEPTH_REGID 63 is ir3's "no register", which is what 2b
+	 * already wrote. SP_FS_MRT[0] names the register holding COLOR0 -- r0,
+	 * regid 0 -- and 2b never set it, so a fragment shader that writes r0
+	 * had nowhere to write it *to*.
+	 *
+	 * A point with no size is a point of zero pixels, which would look
+	 * exactly like a broken draw, so both the size and the min/max clamp
+	 * are set: 1.0 is 0x10 in this register's 4-bit fixed point.
+	 */
+	{
+		const uint32_t out = (63U << 8);            /* no depth reg */
+		const uint32_t mrt[4] = { 0U, 0U, 0U, 0U }; /* COLOR0 = r0  */
+		const uint32_t pt[2] = { 0x00100010U, 0x00000010U };
+
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &out, 1);
+		w = op2_c3_type0(ring, w, 0x22f0U, mrt, 4);
+		w = op2_c3_type0(ring, w, 0x2068U, pt, 2);
+	}
+	w = op2_c3_fence(ring, w, statusPhys, kPointFenceDw[1], A306_D3_G2);
+
+	w = op2_c3_fence(ring, w, statusPhys, kPointFenceDw[2], A306_D3_G3);
+
+	/*
+	 * The draw. Three payload dwords: viz-query info, the initiator, and
+	 * the vertex count. One vertex, no index buffer, no vertex buffer --
+	 * the vertex shader reads its position from the constant block 2b
+	 * uploaded, so "vertex 0" and "vertex 1" are the same point and the
+	 * count only decides how many times it is drawn.
+	 */
+	{
+		ring[w++] = cp_type3_packet(CP_DRAW_INDX_OP, 3);
+		ring[w++] = 0U;                    /* viz query info */
+		ring[w++] = A306_DI_ONE_POINT;     /* VGT_DRAW_INITIATOR */
+		ring[w++] = 1U;                    /* NumIndices */
+	}
+	w = op2_c3_fence(ring, w, statusPhys, kPointFenceDw[3], A306_D3_G4);
+
+	op2_flush_dcache((vm_offset_t)fRingVirt, A306_RB_BYTES);
+	op2_barrier();
+
+	IOLog("OP2 GPU8916 C3P: submitting %u dwords (draw, target 0x%08x "
+	    "%ux%u pitch %u)\n", w, (uint32_t)fTgtPhys, (unsigned)A306_TGT_W,
+	    (unsigned)A306_TGT_H, (unsigned)A306_TGT_PITCH);
+
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+	IODelay(100);
+	op2_barrier();
+	op2_wr(fGPU, AXXX_CP_RB_WPTR, w);
+	IODelay(100);
+	op2_barrier();
+	op2_wr(fGPU, AXXX_CP_ME_CNTL, 0);
+	IODelay(100);
+	op2_barrier();
+
+	for (uint32_t i = 0; i < 300; i++) {
+		op2_flush_dcache((vm_offset_t)fStatusVirt, 256);
+		if (st32[kPointFenceDw[A306_D3_FENCES - 1]] == A306_D3_G4) {
+			break;
+		}
+		IODelay(1000);
+	}
+
+	gOP2C3P.landed = 0;
+	for (uint32_t i = 0; i < A306_D3_FENCES; i++) {
+		gOP2C3P.fences[i] = st32[kPointFenceDw[i]];
+		if (gOP2C3P.fences[i] == A306_D3_BASE + 1U + i) {
+			gOP2C3P.landed++;
+		}
+	}
+	gOP2C3P.rptr = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+	gOP2C3P.wptr = op2_rd(fGPU, AXXX_CP_RB_WPTR);
+	gOP2C3P.meCntl = op2_rd(fGPU, AXXX_CP_ME_CNTL);
+	gOP2C3P.rbStatus = op2_rd(fGPU, A3XX_RBBM_STATUS);
+	gOP2C3P.hwFault = op2_rd(fGPU, A3XX_CP_HW_FAULT);
+	gOP2C3P.intStatus = op2_rd(fGPU, A3XX_RBBM_INT_0_STATUS);
+	gOP2C3P.ahbError = op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS);
+
+	IOLog("OP2 GPU8916 C3P: groups %u/%u g1=0x%08x g2=0x%08x pre=0x%08x "
+	    "post=0x%08x\n", gOP2C3P.landed, A306_D3_FENCES,
+	    gOP2C3P.fences[0], gOP2C3P.fences[1], gOP2C3P.fences[2],
+	    gOP2C3P.fences[3]);
+	IOLog("OP2 GPU8916 C3P: RPTR=%u WPTR=%u ME_CNTL=0x%08x RBBM=0x%08x "
+	    "HW_FAULT=0x%08x INT0=0x%08x AHB_ERR=0x%08x\n",
+	    gOP2C3P.rptr, gOP2C3P.wptr, gOP2C3P.meCntl, gOP2C3P.rbStatus,
+	    gOP2C3P.hwFault, gOP2C3P.intStatus, gOP2C3P.ahbError);
+
+	/*
+	 * The measurement. Read the window back and count what moved. Four
+	 * offsets and values, because a single changed dword is the answer and
+	 * a hundred of them is a different answer (a clear, or a resolve).
+	 */
+	op2_flush_dcache((vm_offset_t)fTgtVirt, A306_TGT_ALLOC);
+	gOP2C3P.hits = 0;
+	for (uint32_t i = 0; i < A306_TGT_ALLOC / 4U; i++) {
+		if (tgt[i] != A306_TGT_PATTERN) {
+			if (gOP2C3P.hits < 4) {
+				gOP2C3P.hitOff[gOP2C3P.hits] = i;
+				gOP2C3P.hitVal[gOP2C3P.hits] = tgt[i];
+			}
+			if (tgt[i] == A306_TGT_RED && gOP2C3P.redAt == ~0U) {
+				gOP2C3P.redAt = i;
+			}
+			gOP2C3P.hits++;
+		}
+	}
+
+	IOLog("OP2 GPU8916 C3P: target changed %u of %u dwords\n",
+	    gOP2C3P.hits, (unsigned)(A306_TGT_ALLOC / 4U));
+	if (gOP2C3P.hits != 0) {
+		IOLog("OP2 GPU8916 C3P: first at dw %u=0x%08x %u=0x%08x "
+		    "%u=0x%08x %u=0x%08x\n",
+		    gOP2C3P.hitOff[0], gOP2C3P.hitVal[0],
+		    gOP2C3P.hits > 1 ? gOP2C3P.hitOff[1] : 0U,
+		    gOP2C3P.hits > 1 ? gOP2C3P.hitVal[1] : 0U,
+		    gOP2C3P.hits > 2 ? gOP2C3P.hitOff[2] : 0U,
+		    gOP2C3P.hits > 2 ? gOP2C3P.hitVal[2] : 0U,
+		    gOP2C3P.hits > 3 ? gOP2C3P.hitOff[3] : 0U,
+		    gOP2C3P.hits > 3 ? gOP2C3P.hitVal[3] : 0U);
+	}
+
+	if (gOP2C3P.redAt != ~0U) {
+		uint32_t dw = gOP2C3P.redAt;
+		uint32_t rows = dw / (A306_TGT_PITCH / 4U);
+		uint32_t cols = dw % (A306_TGT_PITCH / 4U);
+
+		IOLog("OP2 GPU8916 C3P: RED at dw %u = row %u col %u "
+		    "(centre of the target is dw %u)\n", dw, rows, cols,
+		    (unsigned)A306_TGT_CENTRE_DW);
+		IOLog("OP2 GPU8916 C3P: the 3D pipe rendered a pixel into "
+		    "system memory\n");
+	} else if (gOP2C3P.landed == A306_D3_FENCES) {
+		IOLog("OP2 GPU8916 C3P: the draw packet retired and nothing "
+		    "reached the target - state, target address or shader, not "
+		    "the CP\n");
+	} else if (gOP2C3P.landed >= A306_D3_FENCES - 1U) {
+		IOLog("OP2 GPU8916 C3P: the state before the draw landed and "
+		    "the fence after it did not - CP_DRAW_INDX stopped the "
+		    "pipe\n");
+	} else {
+		IOLog("OP2 GPU8916 C3P: stopped before the draw (%u/%u) - the "
+		    "target configuration is the suspect, not the draw\n",
+		    gOP2C3P.landed, A306_D3_FENCES);
+	}
+
+	return gOP2C3P.redAt != ~0U;
+}
+
 /*
  * RBBM_STATUS names *which* block is busy, which is the cheapest way to see
  * how far into the 3D pipe a packet got. Bit 0 is "always on", i.e. idle;
@@ -3140,14 +3506,17 @@ OP2GPU8916::start(IOService *provider)
 	fFlags = 0;
 	PE_parse_boot_argn("op2_gpu", &fFlags, sizeof(fFlags));
 	IOLog("OP2 GPU8916: op2_gpu=0x%x (probe=%u tune=%u vbif=%u tz=%u "
-	    "sec=%u cb=%u ring=%u)\n",
+	    "sec=%u cb=%u ring=%u state=%u draw=%u point=%u)\n",
 	    fFlags, (fFlags & OP2_GPU_FLAG_ON) ? 1 : 0,
 	    (fFlags & OP2_GPU_FLAG_TUNE) ? 1 : 0,
 	    (fFlags & OP2_GPU_FLAG_VBIF) ? 1 : 0,
 	    (fFlags & OP2_GPU_FLAG_TZ) ? 1 : 0,
 	    (fFlags & OP2_GPU_FLAG_SEC) ? 1 : 0,
 	    (fFlags & OP2_GPU_FLAG_CB) ? 1 : 0,
-	    (fFlags & OP2_GPU_FLAG_RING) ? 1 : 0);
+	    (fFlags & OP2_GPU_FLAG_RING) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_STATE) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_DRAW) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_POINT) ? 1 : 0);
 
 	fGCC = (volatile uint32_t *)ml_io_map(GCC_OXILI_PHYS, GCC_OXILI_SIZE);
 	fBimc = (volatile uint32_t *)ml_io_map(GCC_BIMC_PHYS, GCC_BIMC_SIZE);
@@ -3253,6 +3622,14 @@ OP2GPU8916::start(IOService *provider)
 			 */
 			if (fFlags & OP2_GPU_FLAG_DRAW) {
 				drawState();
+			}
+			/*
+			 * 2d draws one point into system memory on top of 2c's
+			 * target configuration, and refuses if that did not
+			 * land.
+			 */
+			if (fFlags & OP2_GPU_FLAG_POINT) {
+				drawPoint();
 			}
 		}
 	} else {
