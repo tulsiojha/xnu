@@ -2167,7 +2167,25 @@ OP2GPU8916::stateProbe(void)
 			    ((A306_INSTRLEN & 0xffU) << 24),          /* VS_CTRL0 */
 			(A306_CONSTLEN & 0x3ffU) |
 			    ((A306_CONSTLEN - 1U) << 10),             /* VS_CTRL1 */
-			0U,                                       /* VS_PARAM */
+			/*
+			 * b341 -- SP_VS_PARAM_REG. POSREGID 0 is right: the
+			 * shader writes r0 as its clip position. PSIZEREGID
+			 * 0 is NOT right, and it is the same mistake as the
+			 * VFD sentinel in b333: 0 is regid(0,0) = r0.x, not
+			 * "no register".
+			 *
+			 * fd3 sets it to ir3_find_output_regid(vp,
+			 * VARYING_SLOT_PSIZ) (fd3_program.c:149), which
+			 * returns regid(63,0) = 0xFC when the vertex shader
+			 * does not write gl_PointSize. Ours does not. So the
+			 * hardware was being told the point size lives in
+			 * r0.x -- and r0.x is the clip position's x,
+			 * -0.96875 from kVsConst. A negative point size
+			 * covers nothing, the draw retires, no fault is
+			 * raised and the target is untouched: exactly the
+			 * signature b337/b340 finally isolated.
+			 */
+			(0U << 0) | (0xFCU << 8),                 /* VS_PARAM */
 		};
 		w = op2_c3_type0(ring, w, A3XX_SP_VS_CTRL_REG0, v, 3);
 	}
@@ -3440,7 +3458,7 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_DI_ONE_POINT_ALT       (1U | (2U << 6) | (1U << 14))
 
 static const char *const kOP2D4What[A306_D4_STEPS] = {
-	"b340: unused (ladder disabled -- page draw is submission 1)",
+	"b341: PSIZEREGID 0xFC -- page draw is the only submission",
 };
 
 struct op2_c3_sysmem {
