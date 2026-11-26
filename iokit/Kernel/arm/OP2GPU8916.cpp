@@ -3312,11 +3312,41 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A3XX_VFD_DECODE_0           (0x2266U)
 #define A3XX_VFD_VS_THREADING       (0x227eU)
 
+/*
+ * b333: every one of these is fd3's zero-attribute group (fd3_emit.c:458-500),
+ * field by field, and exactly two of them were wrong. Both are `regid` fields
+ * that fd3 fills with the "no register" sentinel and we filled with 0:
+ *
+ *   regid(num, comp) = (num << 2) | (comp & 3)   (instr-a3xx.h:489)
+ *   regid(63, 0)     = 0xFC                      = INVALID_REG
+ *
+ *   VFD_CONTROL_1.REGID4VTX     16:23   fd3 0xFC   ours 0x00
+ *   VFD_CONTROL_1.REGID4INST    24:31   fd3 0xFC   ours 0x00
+ *   VFD_VS_THREADING.REGID_VTXCNT 8:15  fd3 0xFC   ours 0x00
+ *
+ * and regid(0,0) is r0.x -- the register this vertex shader writes as its clip
+ * position. So we were telling the VFD to deliver the vertex id, the instance
+ * id and the vertex count into r0, three writers on the shader's own output,
+ * while the shader declares no inputs at all. That is a plausible way to leave
+ * a vertex packet waiting, and it is the only field-level difference left
+ * between our group and the reference.
+ *
+ * Note the contrast that makes this the interesting one: VFD_DECODE(0).REGID
+ * *is* 0 in fd3, and correctly so -- the const-fill attribute is deliberately
+ * delivered to r0. The sentinel belongs to the sysvals only.
+ *
+ * Everything else already matched:
+ *   VFD_CONTROL_0  TOTALATTRTOVS 1, PACKETSIZE 2, DECCNT 1, FETCHCNT 1
+ *   VFD_FETCH(0)   FETCHSIZE 0, BUFSTRIDE 0, INDEXCODE 0, STEPRATE 1
+ *   VFD_DECODE(0)  CONSTFILL, WRITEMASK 1, FORMAT 0x2C (VFMT_8_UNORM),
+ *                  SWAP 0, REGID 0, SHIFTCNT 1, LASTCOMPVALID
+ *   THRESHOLD      REGID_THRESHOLD 15
+ */
 #define A306_D4_VFD_CTL0            0x08480001U
-#define A306_D4_VFD_CTL1            0x00000001U
+#define A306_D4_VFD_CTL1            0xfc000001U
 #define A306_D4_VFD_FETCH           0x01000000U
 #define A306_D4_VFD_DECODE          0x21000b11U
-#define A306_D4_VFD_THRESH          0x0000000fU
+#define A306_D4_VFD_THRESH          0x0000fc0fU
 
 /*
  * PC_PRIM_VTX_CNTL (0x21ec) is not a primtype register, and 2c's 9 is not a
@@ -3365,9 +3395,9 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_DI_ONE_POINT_ALT       (1U | (2U << 6) | (1U << 14))
 
 static const char *const kOP2D4What[A306_D4_STEPS] = {
-	"b332: MAX 0 + PC_PRIM_VTX_CNTL 0x240",
-	"b332: MAX 0 + 0x240, sample 2",
-	"b332: MAX 0 + 0x240, sample 3",
+	"b333: VFD sysval regids = 0xFC (no register)",
+	"b333: VFD sysval regids = 0xFC, sample 2",
+	"b333: VFD sysval regids = 0xFC, sample 3",
 };
 
 struct op2_c3_sysmem {
