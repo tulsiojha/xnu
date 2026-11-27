@@ -2848,6 +2848,42 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  * LINEAR, COLOR_SWAP 0 = WZYX (what fd3_pipe2swap returns for R8G8B8A8), and
  * COLOR_BUF_PITCH = pitch >> 5 at bit 17 (shr=5 in the XML, so 256 becomes 8).
  */
+/*
+ * b346 -- RB_RENDER_CONTROL.BIN_WIDTH, the one field in this block that fd3
+ * sets for a system-memory target and this driver left at zero.
+ *
+ * fd3's sysmem path ends with (fd3_gmem.c:771)
+ *
+ *     patch_rbrc(batch, A3XX_RB_RENDER_CONTROL_BIN_WIDTH(pitch));
+ *
+ * where `pitch` is fd_resource_pitch(...) / layout.cpp (fd3_gmem.c:739) --
+ * bytes divided by bytes-per-pixel, i.e. a width in PIXELS, not bytes. Note
+ * the contrast with RB_MRT_BUF_INFO.COLOR_BUF_PITCH, which takes the byte
+ * pitch: the two fields are in different units and both are packed >>5.
+ *
+ * The point path wrote 0 here. The page draw already wrote 0x20, which is
+ * the right value for a 64-pixel-wide target -- so this alone cannot be the
+ * whole fault (the page draw sent it and still wrote nothing), but 0 is
+ * wrong on its face and the two paths disagreeing is a defect either way.
+ */
+#define A306_RBRC_BIN_WIDTH     ((((A306_TGT_PITCH) / 4U) >> 5) << 4)
+/*
+ * b346 -- how many points the one draw asks for.
+ *
+ * The instrument below samples RBBM_STATUS from the CPU while the fence is
+ * outstanding. A single point retires in microseconds and would be missed
+ * every time -- a probe whose failure mode matches its success mode, which
+ * this project has already paid for twice. 65,536 points keeps the pipe busy
+ * long enough to be seen, and since every vertex is the same point it cannot
+ * change where the pixel lands.
+ */
+#define A306_D4_MANY_POINTS     65536U
+/* Pipe-side busy bits: VBIF, TSE, RAS, RB (RBBM_STATUS 15..18). */
+#define A306_RBBM_PIPE_BUSY     ((1U << 15) | (1U << 16) | \
+				 (1U << 17) | (1U << 18))
+/* CP-side: HI, ME, PFP, NRT (RBBM_STATUS 0..2, 14). */
+#define A306_RBBM_CP_BUSY       ((1U << 0) | (1U << 1) | (1U << 2) | \
+				 (1U << 14))
 #define A306_MRT0_BUF_INFO      (8U | (0U << 6) | (0U << 10) | \
 				    (((A306_TGT_PITCH >> 5) & 0x7fffU) << 17))
 /* RB_MRT[0].CONTROL: ROP_CODE 0 = copy, COMPONENT_ENABLE 0xf = write RGBA. */
@@ -2966,7 +3002,7 @@ OP2GPU8916::drawPoint(void)
 	{
 		const uint32_t v[8] = {
 			A306_RB_MODE_BYPASS,          /* 0x20c0 MODE_CONTROL */
-			0U,                           /* 0x20c1 RENDER_CNTL   */
+			A306_RBRC_BIN_WIDTH,          /* 0x20c1 RENDER_CNTL   */
 			0U,                           /* 0x20c2 MSAA_CONTROL  */
 			0U,                           /* 0x20c3 ALPHA_REF     */
 			A306_MRT0_CONTROL,            /* 0x20c4 MRT0.CONTROL  */
@@ -3623,7 +3659,7 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_DI_ONE_POINT_ALT       (1U | (2U << 6) | (1U << 14))
 
 static const char *const kOP2D4What[A306_D4_STEPS] = {
-	"b345: fd3 restore set, 1 vertex",
+	"b346: BIN_WIDTH + pipe witness",
 };
 
 struct op2_c3_sysmem {
@@ -4267,12 +4303,61 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 	 * would return while the barrier was still outstanding and report a
 	 * wedged pipe as a clean one.
 	 */
-	for (uint32_t i = 0; i < 300; i++) {
-		op2_flush_dcache((vm_offset_t)st32, 512);
-		if (st32[fenceDw0 + 3U] == fenceVal0 + 3U) {
-			break;
+	/*
+	 * b346 -- while the fence is outstanding, sample RBBM_STATUS from the
+	 * CPU.
+	 *
+	 * Every conclusion since b331 has rested on a CP-level fact: the ring
+	 * was fetched, the fences landed, the ME is idle. None of them says
+	 * the *pipe* ran. The banned instrument for that was a
+	 * CP_EVENT_WRITE timestamp, which wedges the CP when a draw is in
+	 * flight (b329-b336). This one adds no packet at all: it reads a
+	 * register the driver already reads on every boot, from the CPU, in a
+	 * tight loop. It cannot change the stream, so it cannot cause the
+	 * failure it measures.
+	 *
+	 * RBBM_STATUS bits (a3xx.xml:571): 15 VBIF_BUSY, 16 TSE_BUSY,
+	 * 17 RAS_BUSY, 18 RB_BUSY; 0 HI_BUSY, 1 CP_ME_BUSY, 2 CP_PFP_BUSY,
+	 * 14 CP_NRT_BUSY. The OR over all samples is what matters -- one
+	 * assertion anywhere in the window proves the block was active.
+	 *
+	 * Read it as:
+	 *
+	 *   pipe OR != 0   the front end and rasteriser ran. The draw reaches
+	 *                  the pipe, and the fault is downstream: the RB's
+	 *                  write configuration, not the vertex path.
+	 *   pipe OR == 0,
+	 *   CP OR != 0     the CP executed the stream and the pipe never
+	 *                  asserted once in 400 samples/ms. The draw is
+	 *                  discarded before rasterisation, and the question is
+	 *                  PC/VFD/VSC, not the RB.
+	 *   both 0         the instrument is blind -- the pipe ran faster than
+	 *                  it can see. Raise the point count before concluding
+	 *                  anything.
+	 */
+	{
+		uint32_t samples = 0, pipeOr = 0, cpOr = 0;
+
+		for (uint32_t i = 0; i < 300; i++) {
+			for (uint32_t j = 0; j < 400; j++) {
+				uint32_t st = op2_rd(gpu, A3XX_RBBM_STATUS);
+
+				pipeOr |= st & A306_RBBM_PIPE_BUSY;
+				cpOr |= st & A306_RBBM_CP_BUSY;
+				samples++;
+			}
+			op2_flush_dcache((vm_offset_t)st32, 512);
+			if (st32[fenceDw0 + 3U] == fenceVal0 + 3U) {
+				break;
+			}
+			IODelay(1000);
 		}
-		IODelay(1000);
+		IOLog("OP2 GPU8916 C3Y: b346 pipe witness: %u samples, "
+		    "pipe_busy_or=0x%05x cp_busy_or=0x%05x -> %s\n", samples,
+		    pipeOr >> 15, cpOr,
+		    (pipeOr != 0U) ? "the pipe executed" :
+		    ((cpOr != 0U) ? "CP ran, pipe never asserted" :
+		     "blind - no sample saw either"));
 	}
 	op2_flush_dcache((vm_offset_t)st32, 512);
 
@@ -4534,8 +4619,8 @@ OP2GPU8916::drawSysmem(void)
 		 * it would push the page draw to submission three, which is
 		 * the position that always fails.
 		 */
-		w = op2_c3_sysmem_stream(ring + start, statusPhys, step, 1U,
-		    tgtPhys, fenceDw0, fenceVal0);
+		w = op2_c3_sysmem_stream(ring + start, statusPhys, step,
+		    A306_D4_MANY_POINTS, tgtPhys, fenceDw0, fenceVal0);
 
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
