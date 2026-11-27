@@ -7456,35 +7456,50 @@ OP2GPU8916::drawSysmem(void)
 		 */
 		gOP2C3TargetProbeDw = A306_D4_WIDE_CTRL_DW;
 
-		IOLog("OP2 GPU8916 C3Y: b385 first-submission fragment draw: "
-		    "DEST 0x%08x (reg 0x%08x), 64x64 rasterised rectlist "
-		    "(no copy engine), ladder OFF so the sample counter "
-		    "measures THIS draw alone, scan %u KiB, control 0x%08x "
-		    "at +%u\n",
+		IOLog("OP2 GPU8916 C3Y: b386 point draw, first submission: "
+		    "DEST 0x%08x (reg 0x%08x), %u auto-indexed points via "
+		    "the VS (the only draw this driver has ever measured "
+		    "producing fragments), ladder OFF, scan %u KiB, "
+		    "control 0x%08x at +%u\n",
 		    tgtPhys, A306_BUF_BASE(tgtPhys),
+		    (unsigned)A306_D4_MANY_POINTS,
 		    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 		    A306_D4_WIDE_CTRL_VAL,
 		    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
 		/*
-		 * b385 -- A306_D4_RECT_FULL, not A306_D4_CLEAR.
+		 * b386 -- A306_D4_MANY_POINTS, not A306_D4_RECT_FULL.
 		 *
-		 * RB_COPY_CLEAR (b384) is a copy-engine operation: it
-		 * writes the destination through RB_COPY_*, and by
-		 * construction it rasterises nothing, so it produces no
-		 * samples and the counter could not have said anything
-		 * about it even without the ladder. The question this
-		 * boot asks needs a draw that goes through GRAS -> RB ->
-		 * colour unit, and DI_PT_RECTLIST with DI_SRC_SEL_IMMEDIATE
-		 * is the only draw in this driver that does that without a
-		 * vertex shader, a constant file or a VFD fetch
-		 * (fd3_gmem.c:283-291, where fd3 uses the same shape).
+		 * b385 answered its question and the answer was not the
+		 * one either branch expected: the immediate rectlist, as
+		 * the first and only submission, wrote the sample counter
+		 * (8 of 16 dwords) and every written dword was ZERO. So
+		 * the rectlist produces no fragments at all.
 		 *
-		 * 64x64 at RGBA8 is 4,096 fragments. That is the number the
-		 * counter should report, and it is large enough that a
-		 * nonzero reading cannot be a stray dword.
+		 * That retroactively voids the rectlist as an instrument.
+		 * b362, b383 and b384 all used it, all retired 4/4, and
+		 * all reported `changed 0` -- and "the RB will not store"
+		 * was the conclusion drawn from a draw that never made a
+		 * fragment to store. A 4/4 fence says the CP walked past
+		 * the draw packet; it says nothing about pixels.
+		 *
+		 * The draw that HAS been measured producing fragments is
+		 * this one: CP_DRAW_INDX, auto-indexed, vertex placed by
+		 * the shader from constants. As the ladder's step 0 it
+		 * produced 1,097,728 samples for 1,024 points. It has
+		 * never been measured as the PAGE draw with a clean
+		 * counter -- b380 and b382 used it, but as submission two
+		 * behind the ladder, so their counter reading belonged to
+		 * the ladder and their `changed 0` was never attributable.
+		 *
+		 * With the ladder off, this boot is the first time the
+		 * point draw's own sample count and its own target write
+		 * are read in the same submission. Expected: a nonzero
+		 * counter (the ladder's rate was ~1,072 samples per point,
+		 * so 1,024 points is ~1.1 M) and, on every previous boot,
+		 * `changed 0`.
 		 */
 		w = op2_c3_sysmem_stream(ring + start, statusPhys,
-		    0U, A306_D4_RECT_FULL, tgtPhys, fenceDw0, fenceVal0);
+		    0U, A306_D4_MANY_POINTS, tgtPhys, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
@@ -7539,10 +7554,32 @@ OP2GPU8916::drawSysmem(void)
 				}
 				written++;
 			}
-			sum = st32[A306_D4_SAMPLE_DW + 0U] +
-			    st32[A306_D4_SAMPLE_DW + 4U] +
-			    st32[A306_D4_SAMPLE_DW + 8U] +
-			    st32[A306_D4_SAMPLE_DW + 12U];
+			/*
+			 * b385 -- the sum was wrong, and it lied in the
+			 * direction that matters.
+			 *
+			 * It added dwords 0, 4, 8 and 12, which is fd3's
+			 * count_samples() layout (one group of four per
+			 * MRT). But the RB only ever writes EIGHT of the
+			 * sixteen here -- b385's readout is `written 8/16`,
+			 * dwords 0..7 = 0 and 8..15 = 0xdeadbeef -- so
+			 * dwords 8 and 12 were still the fill pattern and
+			 * the sum was 2 x 0xdeadbeef = 0xbd5b7dde. That is
+			 * nonzero, so the `sum != 0` branch printed
+			 * "FRAGMENTS REACHED THE RB" over a counter whose
+			 * every written dword was ZERO. A verdict line that
+			 * fires on the fill pattern is worse than no line.
+			 *
+			 * So: sum only the dwords the RB actually wrote. A
+			 * dword still equal to A306_FILL was never touched
+			 * and cannot be evidence of anything.
+			 */
+			for (uint32_t i = 0; i < A306_D4_SAMPLE_N; i++) {
+				const uint32_t v = st32[A306_D4_SAMPLE_DW + i];
+
+				if (v != A306_FILL)
+					sum += v;
+			}
 
 			IOLog("OP2 GPU8916 C3Y: SAMPLE counters: written %u/%u "
 			    "first +%u=0x%08x sum=%u\n", written,
