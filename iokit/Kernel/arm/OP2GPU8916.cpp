@@ -1439,7 +1439,12 @@ OP2GPU8916::verifyBlock(void)
 /*
  * b364: is the target buffer reachable by the GPU?
  */
-#define A306_RUN_B364   1
+#define A306_RUN_B364   0
+/*
+ * b365: do our writes to the 3D registers stick at all? Never checked -- not
+ * one GRAS or RB register has ever been read back in this project.
+ */
+#define A306_RUN_B365   1
 
 bool
 OP2GPU8916::hwInit(void)
@@ -5594,6 +5599,164 @@ OP2GPU8916::drawSysmem(void)
 	 * Fence bands 64..67 and 68..71, inside the 96 dwords the status page
 	 * pre-fills and clear of every other band this file uses.
 	 */
+	if (A306_RUN_B365) {
+		/*
+		 * b365 -- do our writes to the 3D registers stick at all?
+		 *
+		 * Everything in this file assumes the GRAS/RB block is taking
+		 * the configuration. That has never been checked. This project
+		 * has read back CP_SCRATCH_REG0, CP_RB_RPTR, CP_ME_CNTL,
+		 * RBBM_STATUS, GDSCR and the VBIF trio -- not one GRAS or RB
+		 * register. So every register comparison here compares our
+		 * *intent* with fd3's *intent*, and neither with what the
+		 * silicon holds.
+		 *
+		 * Shape, decided by two existing rules:
+		 *
+		 *  - a CPU write to the pipe window (dword >= 0x2000) resets
+		 *    the SoC, so the writes are CP type-0 packets from the
+		 *    ring, exactly as the drawing stream already writes them;
+		 *  - a probe must control itself, so CP_SCRATCH_REG0 (dword
+		 *    0x0578, outside the window) is probed first and in the
+		 *    same way. If the control holds and a 3D register does
+		 *    not, the block is not accepting writes and that is the
+		 *    answer. If nothing holds, the probe is wrong.
+		 *
+		 * Only the readback is a CPU read, and that is the one part
+		 * with no precedent -- every register this project has ever
+		 * read is outside 0x2000..0x2400. If the results are nonsense,
+		 * suspect the read before the hardware. The control is read
+		 * first for that reason, and each result is logged the moment
+		 * it is taken, so a reset names its own culprit as the
+		 * register after the last line printed.
+		 *
+		 * Two values per register with disjoint bits, so a readback
+		 * that returns a stale or stuck value cannot pass both.
+		 *
+		 *   pass 0  probe A          pass 1  probe B
+		 *   pass 2  restore the canonical values, unconditionally:
+		 *           RB_MODE_CONTROL back to 0x8080 (GMEM_BYPASS |
+		 *           MARB_CACHE_SPLIT), GRAS_SC_CONTROL to 0,
+		 *           PC_PRIM_VTX_CNTL to 0x240, RB_MRT0.BUF_BASE to
+		 *           tgtPhys. A probe must not leave the stream's state
+		 *           changed for the next boot.
+		 */
+		static const uint32_t kOff[5] = {
+			A3XX_CP_SCRATCH_REG0_DW,	/* 0x0578 control */
+			0x20c0U,			/* RB_MODE_CONTROL */
+			0x2072U,			/* GRAS_SC_CONTROL */
+			0x21ecU,			/* PC_PRIM_VTX_CNTL */
+			0x20c6U,			/* RB_MRT0.BUF_BASE */
+		};
+		static const uint32_t kA[5] = {
+			0xa5a50001U, 0x00008080U, 0x00000005U,
+			0x00000240U, 0x12340000U,
+		};
+		static const uint32_t kB[5] = {
+			0xa5a50002U, 0x00000000U, 0x0000000aU,
+			0x00000000U, 0x00001234U,
+		};
+		static const char *const kN[5] = {
+			"CP_SCRATCH_REG0", "RB_MODE_CONTROL",
+			"GRAS_SC_CONTROL", "PC_PRIM_VTX_CNTL",
+			"RB_MRT0.BUF_BASE",
+		};
+		uint32_t ra[5], rb[5], restore[5];
+
+		for (uint32_t i = 0; i < 5U; i++) {
+			ra[i] = ~0U;
+			rb[i] = ~0U;
+		}
+		restore[0] = kA[0];
+		restore[1] = 0x00008080U;
+		restore[2] = 0U;
+		restore[3] = A306_D4_PRIMVTX_FD3;
+		restore[4] = tgtBase;
+
+		IOLog("OP2 GPU8916 C3Y: b365: do writes to the 3D registers "
+		    "stick? writes go through the ring (a CPU write to >=0x2000 "
+		    "resets the SoC); only the readback is a CPU read, which has "
+		    "no precedent here. Control is CP_SCRATCH_REG0, outside the "
+		    "pipe window. tgtPhys=0x%08x me_init=%u\n",
+		    tgtBase, A306_RUN_ME_INIT);
+
+		for (uint32_t pass = 0; pass < 3U; pass++) {
+			const uint32_t *vals = (pass == 0U) ? kA :
+			    (pass == 1U) ? kB : restore;
+			uint32_t ticks[4];
+			uint32_t fenceDw0 = 80U + pass * 4U;
+			uint32_t fenceVal0 = A306_D4_BASE + 500U + pass * 4U;
+			uint32_t landed, w, start, rpBefore;
+
+			op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+			IODelay(100);
+			op2_barrier();
+
+			start = op2_gpu_ring_append(fGPU, 8U * 16U, &rpBefore);
+			if (start == ~0U) {
+				IOLog("OP2 GPU8916 C3Y: b365 pass %u: no room "
+				    "in the ring - stopping\n", pass);
+				break;
+			}
+
+			w = 0;
+			for (uint32_t i = 0; i < 5U; i++) {
+				w = op2_c3_type0(ring + start, w, kOff[i],
+				    &vals[i], 1);
+			}
+			/* The writes must be committed before they are read. */
+			ring[start + w++] = cp_type3_packet(
+			    CP_WAIT_FOR_IDLE_OP, 1);
+			ring[start + w++] = 0U;
+			for (uint32_t i = 0; i < 4U; i++) {
+				w = op2_c3_fence(ring + start, w, statusPhys,
+				    fenceDw0 + i, fenceVal0 + i);
+			}
+
+			landed = op2_c3_timed_run(fGPU, st32, ring, start + w,
+			    fenceDw0, fenceVal0, ticks);
+			IOLog("OP2 GPU8916 C3Y: b365 pass %u (%s): fences "
+			    "%u/4 rptr %u w=%u me=0x%08x\n", pass,
+			    (pass == 0U) ? "probe A" :
+			    (pass == 1U) ? "probe B" : "restore",
+			    landed, rpBefore, w,
+			    op2_rd(fGPU, AXXX_CP_ME_CNTL));
+
+			if (pass == 2U) {
+				break;
+			}
+			if (landed != 4U) {
+				IOLog("OP2 GPU8916 C3Y: b365 pass %u: "
+				    "fences %u/4 -- the writes were never "
+				    "committed, so the readback would be "
+				    "meaningless and is skipped\n",
+				    pass, landed);
+				break;
+			}
+
+			for (uint32_t i = 0; i < 5U; i++) {
+				uint32_t v = op2_rd(fGPU, kOff[i] * 4U);
+
+				if (pass == 0U) {
+					ra[i] = v;
+				} else {
+					rb[i] = v;
+				}
+				IOLog("OP2 GPU8916 C3Y: b365 %s %s (0x%04x) "
+				    "= 0x%08x wrote 0x%08x %s\n",
+				    (pass == 0U) ? "A" : "B", kN[i], kOff[i],
+				    v, vals[i], (v == vals[i]) ? "OK" : "NO");
+			}
+		}
+
+		for (uint32_t i = 0; i < 5U; i++) {
+			IOLog("OP2 GPU8916 C3Y: b365 verdict %s (0x%04x): "
+			    "A 0x%08x/%s B 0x%08x/%s\n", kN[i], kOff[i],
+			    ra[i], (ra[i] == kA[i]) ? "OK" : "NO",
+			    rb[i], (rb[i] == kB[i]) ? "OK" : "NO");
+		}
+	}
+
 	if (A306_RUN_B364) {
 		/*
 		 * b364 -- is the render target reachable by the GPU at all?
