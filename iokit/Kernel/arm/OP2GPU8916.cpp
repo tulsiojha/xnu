@@ -2357,7 +2357,30 @@ static const uint32_t kVsConst[16] = {
 	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
 };
 static const uint32_t kFsConst[16] = {
-	0x3f800000U, 0x00000000U, 0x00000000U, 0x3f800000U,
+	/*
+	 * b387 -- four DIFFERENT channel values, not (1,0,0,1).
+	 *
+	 * b386 stored 0x00ff0000 into a target whose fragment shader is
+	 * `mov r0 <- c0` with c0 = (1,0,0,1). No permutation of a
+	 * (1,0,0,1) input can produce a dword with a single 0xff byte:
+	 * the input has two 1.0 channels and the stored value has one.
+	 * So either the channel order is exotic or the stored dword is
+	 * not the fragment colour at all, and (1,0,0,1) cannot tell
+	 * those apart.
+	 *
+	 * (0.25, 0.5, 0.75, 1.0) can. As RGBA8 UNORM that is
+	 * (0x40, 0x80, 0xbf, 0xff), and as a little-endian dword with
+	 * identity channel order it is 0xffbf8040. Every other channel
+	 * order is a different, immediately readable permutation:
+	 *
+	 *   identity RGBA  0xffbf8040      ABGR  0x4080bfff
+	 *   BGRA           0xffbf8040? no -- see the readback
+	 *
+	 * and a value that is NOT a permutation of {40,80,bf,ff} means
+	 * the stored dword is not the fragment colour, which is a much
+	 * larger finding than a swap.
+	 */
+	0x3e800000U, 0x3f000000U, 0x3f400000U, 0x3f800000U,
 	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
 };
 
@@ -7456,10 +7479,10 @@ OP2GPU8916::drawSysmem(void)
 		 */
 		gOP2C3TargetProbeDw = A306_D4_WIDE_CTRL_DW;
 
-		IOLog("OP2 GPU8916 C3Y: b386 point draw, first submission: "
+		IOLog("OP2 GPU8916 C3Y: b388 point draw, first submission: "
 		    "DEST 0x%08x (reg 0x%08x), %u auto-indexed points via "
-		    "the VS (the only draw this driver has ever measured "
-		    "producing fragments), ladder OFF, scan %u KiB, "
+		    "the VS, FS const (0.25,0.5,0.75,1.0) so the stored "
+		    "dword maps every channel, ladder OFF, scan %u KiB, "
 		    "control 0x%08x at +%u\n",
 		    tgtPhys, A306_BUF_BASE(tgtPhys),
 		    (unsigned)A306_D4_MANY_POINTS,
@@ -7661,6 +7684,40 @@ OP2GPU8916::drawSysmem(void)
 		    (firstOff == ~0U) ? ~0U : firstOff * 4U, firstVal,
 		    outside,
 		    (allOff == ~0U) ? ~0U : allOff * 4U, allVal);
+
+		/*
+		 * b388 -- the whole first row, not eight dwords.
+		 *
+		 * b387 changed the fragment constant from (1,0,0,1) to
+		 * (0.25,0.5,0.75,1.0) and the stored dword did not change:
+		 * still 0x00ff0000. So the FS constant is not reaching the
+		 * store, and the question is no longer "which channel
+		 * order" but "what is being written". Eight dwords showed
+		 * dwords 0..3 = 0x00ff0000 and 4..7 = 0xff000000, which is
+		 * (0,0,1,0) and (0,0,0,1) as RGBA8 -- two basis vectors --
+		 * so there is structure at a four-dword period and eight
+		 * dwords are not enough to name it.
+		 *
+		 * A full 64-dword row in four lines: the period, whether
+		 * the pattern is a gradient, and whether it repeats per row
+		 * are all visible in one boot.
+		 */
+		for (uint32_t r = 0U; r < 4U; r++) {
+			const uint32_t o = r * 16U;
+
+			IOLog("OP2 GPU8916 C3Y: b388 row0[%2u..%2u]: "
+			    "%08x %08x %08x %08x %08x %08x %08x %08x "
+			    "%08x %08x %08x %08x %08x %08x %08x %08x\n",
+			    o, o + 15U,
+			    lad[winDw + o + 0U], lad[winDw + o + 1U],
+			    lad[winDw + o + 2U], lad[winDw + o + 3U],
+			    lad[winDw + o + 4U], lad[winDw + o + 5U],
+			    lad[winDw + o + 6U], lad[winDw + o + 7U],
+			    lad[winDw + o + 8U], lad[winDw + o + 9U],
+			    lad[winDw + o + 10U], lad[winDw + o + 11U],
+			    lad[winDw + o + 12U], lad[winDw + o + 13U],
+			    lad[winDw + o + 14U], lad[winDw + o + 15U]);
+		}
 
 		if (lad[winDw + A306_D4_WIDE_CTRL_DW] != A306_D4_WIDE_CTRL_VAL) {
 			IOLog("OP2 GPU8916 C3Y: WIDE CONTROL MISSING -- "
