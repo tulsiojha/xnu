@@ -5216,17 +5216,46 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 	 *                  anything.
 	 */
 	{
-		uint32_t samples = 0, pipeOr = 0, cpOr = 0, allOr = 0;
+		uint32_t iter = 0, pipeOr = 0, cpOr = 0, allOr = 0;
+		uint32_t firstPipe = ~0U, lastChange = 0U, prev = 0U;
 
-		for (uint32_t i = 0; i < 300; i++) {
-			for (uint32_t j = 0; j < 400; j++) {
-				uint32_t st = op2_rd(gpu, A3XX_RBBM_STATUS);
+		/*
+		 * b369 -- ONE read per millisecond, not 400 back to back.
+		 *
+		 * b366's page draw took this witness over 400 samples and
+		 * retired 4/4. b367's and b368's took it over 120,000 and the
+		 * submission hung. The loop runs long because the fence did not
+		 * land, so the correlation is not proof of cause -- but 120,000
+		 * AHB reads in 300 ms is one every 2.5 us, and this file
+		 * already carries the lesson from CACHE_FLUSH_TS: an
+		 * instrument that stands in the pipe's way creates the stall it
+		 * measures. One read per millisecond cannot.
+		 *
+		 * Coverage goes up at the same time: 300 samples spread over
+		 * the whole 300 ms instead of 400 inside the first 400 us.
+		 *
+		 * firstPipe is the iteration at which any pipe bit first
+		 * asserted; lastChange is the iteration at which the register
+		 * last changed at all. Together they separate STUCK (everything
+		 * set at iteration 0, nothing changes after) from CRAWLING
+		 * (bits arriving in sequence, lastChange late), which the OR
+		 * alone cannot do.
+		 */
+		for (uint32_t i = 0; i < 300U; i++) {
+			uint32_t st = op2_rd(gpu, A3XX_RBBM_STATUS);
 
-				pipeOr |= st & A306_RBBM_PIPE_BUSY;
-				cpOr |= st & A306_RBBM_CP_BUSY;
-				allOr |= st;
-				samples++;
+			pipeOr |= st & A306_RBBM_PIPE_BUSY;
+			cpOr |= st & A306_RBBM_CP_BUSY;
+			allOr |= st;
+			if ((st & A306_RBBM_ALL_BUSY) != 0U &&
+			    firstPipe == ~0U) {
+				firstPipe = i;
 			}
+			if (st != prev) {
+				lastChange = i;
+				prev = st;
+			}
+			iter++;
 			op2_flush_dcache((vm_offset_t)st32, 512);
 			if (st32[fenceDw0 + 3U] == fenceVal0 + 3U) {
 				break;
@@ -5241,9 +5270,11 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 		 * "which blocks ran" is the answer and a hex mask is not.
 		 */
 		IOLog("OP2 GPU8916 C3Y: b367 witness: dw%u %u samples, "
-		    "all_or=0x%08x pipe15_18=0x%x front19_29=0x%x "
-		    "cp=0x%x gpu_busy31=%u\n", fenceDw0, samples, allOr,
-		    (pipeOr >> 15) & 0xfU,
+		    "firstPipe=%d lastChange=%u all_or=0x%08x "
+		    "pipe15_18=0x%x front19_29=0x%x cp=0x%x gpu_busy31=%u\n",
+		    fenceDw0, iter,
+		    (firstPipe == ~0U) ? -1 : (int)firstPipe, lastChange,
+		    allOr, (pipeOr >> 15) & 0xfU,
 		    (allOr & A306_RBBM_FRONT_BUSY) >> 19,
 		    cpOr, (allOr >> 31) & 1U);
 		IOLog("OP2 GPU8916 C3Y: b367 witness dw%u blocks: "
@@ -5259,7 +5290,7 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 		    (allOr >> 27) & 1U, (allOr >> 28) & 1U,
 		    (allOr >> 29) & 1U);
 		IOLog("OP2 GPU8916 C3Y: b346 pipe witness: %u samples, "
-		    "pipe_busy_or=0x%05x cp_busy_or=0x%05x -> %s\n", samples,
+		    "pipe_busy_or=0x%05x cp_busy_or=0x%05x -> %s\n", iter,
 		    pipeOr >> 15, cpOr,
 		    (pipeOr != 0U) ? "the pipe executed" :
 		    ((cpOr != 0U) ? "CP ran, pipe never asserted" :
