@@ -3363,6 +3363,18 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  * paints the whole 64x64 target from anywhere inside it.
  */
 #define A306_D4_POINT_SIZE_VAL  0x0000ffc0U
+/*
+ * b392 -- which register SP_FS_MRT[0] tells the RB to read for render target 0.
+ *
+ * `regid(n, c) = (n << 2) | c` (instr-a3xx.h). The fragment shader writes r0,
+ * so the correct value is 0. b392 deliberately points it at r1 instead, a
+ * register nothing writes, to find out whether the RB reads the field at all:
+ * a per-pixel value that does not move when the shader's constant does is only
+ * explicable if the store is not connected to the shader's output.
+ *
+ * Revert to 0 once b392 has answered.
+ */
+#define A306_D4_MRT0_REGID      4U      /* regid(1,0) = r1 */
 /* Pipe-side busy bits: VBIF, TSE, RAS, RB (RBBM_STATUS 15..18). */
 #define A306_RBBM_PIPE_BUSY     ((1U << 15) | (1U << 16) | \
 				 (1U << 17) | (1U << 18))
@@ -5172,7 +5184,41 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 */
 		const uint32_t out = 0x0000fc00U;
 		const uint32_t sentinel = 0x000000fcU;
-		const uint32_t mrt[4] = { 0U, sentinel, sentinel, sentinel };
+		/*
+		 * b392 -- MRT0 reads r1, not r0.
+		 *
+		 * b391 settled the coverage question: 512 points and 1,024
+		 * points both write 4,097 dwords, so the store is per pixel
+		 * and the surface is being filled correctly. What is left is
+		 * the VALUE, and it is invariant under two very different
+		 * fragment constants -- (1,0,0,1) and (0.25,0.5,0.75,1.0)
+		 * both store 0x00ff0000. So the constant path is dead and
+		 * the untested half is whether the store is connected to the
+		 * shader's output register AT ALL.
+		 *
+		 * SP_FS_MRT[0] (0x22f0) is `REGID low=0 high=7, type=
+		 * a3xx_regid` (a3xx.xml:1451-1457). This driver writes 0,
+		 * i.e. regid(0,0) = r0, and the fragment shader is
+		 * `mov r0.{x,y,z,w} <- c0.{x,y,z,w}`. b392 writes 4 =
+		 * regid(1,0) = r1, a register the shader never touches.
+		 *
+		 *   the value is still 00ff0000 x4, 00000000 x4
+		 *       the RB is NOT reading SP_FS_MRT[0]. The stored value
+		 *       is produced inside the RB and no amount of shader
+		 *       work will reach it.
+		 *   the value changes, or goes uniform
+		 *       the RB IS reading the output register, so r0 is
+		 *       what it stores -- and r0 does not hold c0. The fault
+		 *       moves to the FS constant file, which is a much
+		 *       smaller place than the RB.
+		 *
+		 * A uniform zero is the expected shape of the second branch:
+		 * r1 is never written, so whatever the SP leaves there is
+		 * the same for every pixel. A change of ANY kind is the
+		 * answer; the specific value is secondary.
+		 */
+		const uint32_t mrt[4] = { A306_D4_MRT0_REGID, sentinel, sentinel,
+		    sentinel };
 		/*
 		 * GRAS_SU_POINT_MINMAX and GRAS_SU_POINT_SIZE.
 		 *
@@ -7532,15 +7578,25 @@ OP2GPU8916::drawSysmem(void)
 		 * no %f, and a float format here would be a silent lie at
 		 * exactly the place this line is meant to stop lying.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b391 %u points (not 1024, not 1), "
-		    "point size 0x%08x = %u.%u px, DEST 0x%08x (reg 0x%08x), "
-		    "same state, same shaders, same fences. Per-point "
-		    "predicts 2048 dwords in rows 0..31; per-pixel predicts "
-		    "4096. scan %u KiB, control 0x%08x at +%u\n",
-		    (unsigned)A306_D4_POINTS_HALF,
+		/*
+		 * b392 -- say which register MRT0 reads, and predict both
+		 * branches in the log itself so the reading cannot drift
+		 * after the fact.
+		 */
+		IOLog("OP2 GPU8916 C3Y: b392 SP_FS_MRT[0].REGID=%u "
+		    "(0x%02x = regid(%u,%u) = r%u.%u), point size 0x%08x, "
+		    "%u points, DEST 0x%08x (reg 0x%08x). Same value "
+		    "00ff0000 x4 => the RB does not read this field. Any "
+		    "change => the RB does, and r0 is not c0. scan %u KiB, "
+		    "control 0x%08x at +%u\n",
+		    (unsigned)A306_D4_MRT0_REGID,
+		    (unsigned)A306_D4_MRT0_REGID,
+		    (unsigned)(A306_D4_MRT0_REGID >> 2),
+		    (unsigned)(A306_D4_MRT0_REGID & 3U),
+		    (unsigned)(A306_D4_MRT0_REGID >> 2),
+		    (unsigned)(A306_D4_MRT0_REGID & 3U),
 		    (unsigned)A306_D4_POINT_SIZE_VAL,
-		    (unsigned)(A306_D4_POINT_SIZE_VAL >> 4),
-		    (unsigned)(((A306_D4_POINT_SIZE_VAL & 0xfU) * 10U) >> 4),
+		    (unsigned)A306_D4_POINTS_HALF,
 		    tgtPhys, A306_BUF_BASE(tgtPhys),
 		    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 		    A306_D4_WIDE_CTRL_VAL,
@@ -7810,7 +7866,7 @@ OP2GPU8916::drawSysmem(void)
 			for (uint32_t q = 0U; q < 4U; q++) {
 				const uint32_t o = rowDw + q * 16U;
 
-				IOLog("OP2 GPU8916 C3Y: b391 row%2u[%2u..%2u]: "
+				IOLog("OP2 GPU8916 C3Y: b392 row%2u[%2u..%2u]: "
 				    "%08x %08x %08x %08x %08x %08x %08x %08x "
 				    "%08x %08x %08x %08x %08x %08x %08x %08x\n",
 				    r ? 40U : 0U, q * 16U, q * 16U + 15U,
