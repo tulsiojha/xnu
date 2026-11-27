@@ -3333,6 +3333,45 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
 #define A306_MRT0_BUF_INFO      (8U | (0U << 6) | (0U << 10) | \
 				    (((A306_TGT_PITCH >> 5) & 0x7fffU) << 17))
 /*
+ * b382 -- RB_MRT[0].BUF_BASE, the field that was never packed.
+ *
+ * a3xx.xml: `COLOR_BUF_BASE low=4 high=31 shr=5`. The convention that file
+ * uses everywhere -- and that this driver already follows for every other
+ * field in this same 8-dword packet, COLOR_BUF_PITCH right above and
+ * BIN_WIDTH below -- is
+ *
+ *     reg = (value >> shr) << low
+ *
+ * so the register must receive `(addr >> 5) << 4`, which is `addr >> 1` with
+ * the low 4 bits dropped. This driver has written the RAW address since b340.
+ *
+ * The arithmetic, because "32x" was written down once (b374's note) and it is
+ * wrong: the hardware reconstructs `address = field << 5`, and a raw write
+ * leaves `field = addr >> 4`, so the RB writes at
+ *
+ *     ((addr & ~0xf) << 1)          i.e. twice the intended address,
+ *
+ * not 32x. For an allocation anywhere in RAM that lands outside the buffer
+ * entirely -- typically outside RAM, where a bypassed SMMU silently drops the
+ * transaction. No fault, no bus error, VBIF busy, and a scan of the correct
+ * buffer sees `changed 0`. That is every observation from b319 to b381.
+ *
+ * Why the raw write looked right: fd3_gmem.c:120 reaches this register through
+ * OUT_RELOCW(..., shift = -1) instead of the packing macro the binning branch
+ * at :114 uses. `-1` is freedreno's "use this register's own shr/low" sentinel
+ * -- which is why the only two registers in all of fd3 that get it are exactly
+ * the two the XML declares shr=5 (this one and RB_COPY_DEST_BASE), while every
+ * shr=0 register gets an explicit 0. SP_VS_PVT_MEM_ADDR gets an explicit 0 and
+ * still works because its field is `low=5 shr=5`, where raw and packed are the
+ * same number. This field is `low=4 shr=5`, where they are not.
+ *
+ * b359 tested the packed encoding and got silence, and that negative has been
+ * load-bearing ever since. It should not be: b359 ran the two encodings as two
+ * rungs in one boot, which is the exact confound this project has paid for
+ * four times (b328, b337-b339, b367). b382 re-asks it as ONE submission.
+ */
+#define A306_BUF_BASE(a)        ((((uint32_t)(a)) >> 5) << 4)
+/*
  * RB_MRT[0].CONTROL -- and the ROP code was wrong for every draw this driver
  * has ever submitted.
  *
@@ -3429,8 +3468,23 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  * an immediate rectlist with SP_SP_CTRL_REG.RESOLVE unset. A negative from an
  * untriggered resolve says nothing about the RB, so the code stays and the
  * run is off until the trigger is worth building.
+ *
+ * b382 parks it again, for a better reason. fd3_emit_tile_gmem2mem
+ * (fd3_gmem.c:350) writes GRAS_CL_VPORT, VFD_INDEX_MIN..OFFSET, PC_PRIM_VTX_CNTL,
+ * RB_DEPTH_CONTROL(ZFUNC NEVER), RB_STENCIL_CONTROL, GRAS_SC_CONTROL
+ * (RENDER_MODE = RESOLVE_PASS, RASTER_MODE 1) and a fd_wfi before the copy --
+ * none of which this group writes -- and it reaches the draw with a real
+ * program and a real vertex buffer, not an immediate rectlist. Setting
+ * SP_SP_CTRL_REG alone was never going to be the trigger, so enabling it
+ * would have bought a third untriggered negative.
+ *
+ * b383 ENABLES IT with all fifteen registers written in fd3's own order (see
+ * the group itself). b382 also removed the last alternative: with BUF_BASE
+ * packed correctly the target was still silent in a single submission where
+ * the sample counter fired, so the store is not an addressing problem. If the
+ * colour is going to GMEM, this is the pass that would take it back out.
  */
-#define A306_D4_RESOLVE_PASS    0
+#define A306_D4_RESOLVE_PASS    1
 /*
  * b380 -- the sample counter: the only documented instrument that counts
  * fragments at the RB.
@@ -3573,7 +3627,7 @@ OP2GPU8916::drawPoint(void)
 			0U,                           /* 0x20c3 ALPHA_REF     */
 			A306_MRT0_CONTROL,            /* 0x20c4 MRT0.CONTROL  */
 			A306_MRT0_BUF_INFO,           /* 0x20c5 MRT0.BUF_INFO */
-			(uint32_t)fTgtPhys,           /* 0x20c6 MRT0.BUF_BASE */
+			A306_BUF_BASE(fTgtPhys),      /* 0x20c6 MRT0.BUF_BASE */
 			0U,                           /* 0x20c7 MRT0.BLEND    */
 		};
 
@@ -4104,13 +4158,16 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  * The one thing every previous experiment shares is a 64 KiB scan. Any address
  * transform larger than that puts the write outside the window, where silence
  * is indistinguishable from "nothing was written". BUF_BASE is
- * `low=4 high=31 shr=5`, so a raw write is decoded as `addr << 5` -- 32x --
- * and 32 x 64 KiB is far outside a 64 KiB scan.
+ * `low=4 high=31 shr=5`, and b382 corrects the arithmetic here: the hardware
+ * reconstructs `address = field << 5`, so a raw write (field = addr>>4) lands
+ * at `(addr & ~0xf) << 1` -- 2x, not 32x as this comment claimed until b382.
+ * Either way it is outside a 64 KiB scan, and at 2x it is outside the
+ * allocation entirely, which is why no window size ever found it.
  *
  * So: 4 MiB, pattern-filled, with the target base at offset 64 KiB, and the
  * whole 4 MiB scanned. Every plausible encoding lands inside:
  *
- *   raw  (reg & ~0xf)   +64 KiB    packed  +32 KiB    addr << 5   +2 MiB
+ *   packed (addr>>5)<<4   +64 KiB    raw  2x addr   outside the buffer
  *
  * The offset of the first changed dword therefore names the encoding, and
  * `changed 0` over 4 MiB means the RB writes nowhere in 4 MiB at all.
@@ -4774,10 +4831,37 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * been the only run in the project's history to write the target --
 	 * so the raw write stays (b340 was right) and the address is not the
 	 * fault. The encoding is no longer a rung.
+	 *
+	 * b382 RE-OPENS IT. Two things b359 did not have:
+	 *
+	 *   - one submission. b359 ran packed and raw as two rungs in one
+	 *     boot, which is b328's confound (three byte-identical rungs went
+	 *     3/3 then 2/3) and b367's (two scratch writes ahead of a draw
+	 *     turned 4/4 into 0/4). A second submission competing with the
+	 *     draw is the one thing this project has measured going wrong
+	 *     more often than anything else.
+	 *   - the multiplier. b374 sized the wide scan for `addr << 5` (32x)
+	 *     and for packed (+32 KiB). Under the XML's own reconstruction
+	 *     (`address = field << 5`) a raw write lands at 2x the address,
+	 *     which is outside the allocation altogether -- so the 4 MiB
+	 *     scan could not have seen it whatever it did. b359's scan was
+	 *     smaller still.
+	 *
+	 * And the defect is visible without any of that: BUF_INFO in this
+	 * very packet packs its pitch as `(v>>5)<<17`, BIN_WIDTH packs as
+	 * `(v>>5)<<4`, and BUF_BASE -- `low=4 shr=5`, the same shape as
+	 * BIN_WIDTH -- is written raw. One field in eight disagrees with the
+	 * other seven. That is the same "wrong on its face" standard that
+	 * retired BIN_WIDTH=0 at b346.
+	 *
+	 * So b382 is b380's draw, unchanged, with one field packed. The
+	 * sample counter stays armed: it re-proves in the same boot that
+	 * fragments reached the RB, so a hit is not attributable to a
+	 * different draw.
 	 */
 	{
 		const uint32_t rbrc = A306_D4_BIN_WIDTH;
-		const uint32_t mrtBase = tgtPhys;
+		const uint32_t mrtBase = A306_BUF_BASE(tgtPhys);
 		const uint32_t v[8] = {
 			A306_RB_MODE_BYPASS,          /* 0x20c0 MODE_CONTROL */
 			rbrc,                         /* 0x20c1 RENDER_CNTL   */
@@ -5192,14 +5276,84 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t sc = (2U << 4) | (1U << 12);
 		const uint32_t copy[4] = {
 			(1U << 4),                      /* MODE = RESOLVE, GMEM 0 */
-			tgtPhys,                        /* DEST_BASE, raw         */
+			A306_BUF_BASE(tgtPhys),         /* DEST_BASE, shr=5      */
 			(A306_TGT_PITCH >> 5),          /* DEST_PITCH, bytes >> 5 */
 			(8U << 2) | (0xfU << 14),       /* LINEAR|RGBA8|enable f  */
 		};
+		/*
+		 * b383 -- fd3_emit_tile_gmem2mem (fd3_gmem.c:350), written
+		 * out in its own order. b378 had five of these registers and
+		 * b382 added a sixth; the function has fifteen. The eight
+		 * that were missing are the ones that decide whether the copy
+		 * has geometry at all:
+		 *
+		 *   RB_DEPTH_CONTROL / RB_STENCIL_CONTROL / STENCILREFMASK
+		 *       ZFUNC NEVER, all stencil ops KEEP -- fd3 kills the
+		 *       depth and stencil paths outright so nothing can
+		 *       reject the resolve's fragments.
+		 *   GRAS_CL_VPORT (6 dwords)
+		 *       the resolve still rasterises a rectlist, and without
+		 *       a viewport that rect covers nothing. This is the one
+		 *       omission most likely to explain b378 on its own.
+		 *   GRAS_SU_MODE_CONTROL / GRAS_CL_CLIP_CNTL
+		 *       clipping off, line width 0.
+		 *   GRAS_SC_WINDOW_SCISSOR
+		 *       fd3 scissor to the full surface.
+		 *   VFD_INDEX_MIN..INDEX_OFFSET = 0, 2, 0, 0
+		 *       the index range of a 2-vertex rectlist.
+		 *   CP_WAIT_FOR_IDLE before the viewport
+		 *       fd3's fd_wfi. It is in the middle of its state block,
+		 *       not just before the draw, and that is where it goes.
+		 *
+		 * The one substitution: fd3 draws DI_PT_RECTLIST with
+		 * DI_SRC_SEL_AUTO_INDEX and two vertices out of a real vertex
+		 * buffer, through its solid program. This driver's vertex
+		 * shader places its vertex from constants and ignores
+		 * attributes, so an AUTO_INDEX rectlist would collapse to a
+		 * point. The immediate rectlist carries the same 64x64 extent
+		 * without needing a vbuf. That is the only respect in which
+		 * this is not fd3's block, and it is the thing to suspect if
+		 * the copy is silent again.
+		 */
+		const uint32_t spc = (1U << 16) | (1U << 18) | (1U << 20);
+		const uint32_t znever = 0U;              /* ZFUNC(FUNC_NEVER)   */
+		const uint32_t stnever = 0U;             /* all FUNC_NEVER/KEEP */
+		const uint32_t sref[2] = { 0xff000000U, 0xff000000U };
+		const uint32_t su = 0U;                  /* LINEHALFWIDTH(0)    */
+		const uint32_t clip = 0U;
+		const uint32_t vport[6] = {
+			A306_D4_HALF,                    /* XOFFSET = w/2 - 0.5 */
+			0x42000000U,                     /* XSCALE  = w/2       */
+			A306_D4_HALF,                    /* YOFFSET = h/2 - 0.5 */
+			0xc2000000U,                     /* YSCALE  = -(h/2)    */
+			0x00000000U,                     /* ZOFFSET = 0.0       */
+			0x3f800000U,                     /* ZSCALE  = 1.0       */
+		};
+		const uint32_t pvtc = 0x240U;            /* fd3 no-varyings     */
+		const uint32_t wsc[2] = {
+			0U,                              /* TL (0,0)            */
+			(A306_TGT_W - 1U) |
+			    ((A306_TGT_H - 1U) << 16),   /* BR (63,63)          */
+		};
+		const uint32_t vidx[4] = { 0U, 2U, 0U, 0U };
 
+		w = op2_c3_type0(ring, w, 0x2100U, &znever, 1);
+		w = op2_c3_type0(ring, w, 0x2104U, &stnever, 1);
+		w = op2_c3_type0(ring, w, 0x2108U, sref, 2);
+		w = op2_c3_type0(ring, w, 0x2070U, &su, 1);
+		w = op2_c3_type0(ring, w, 0x2040U, &clip, 1);
+
+		ring[w++] = cp_type3_packet(CP_WAIT_FOR_IDLE_OP, 1);
+		ring[w++] = 0U;
+
+		w = op2_c3_type0(ring, w, 0x2048U, vport, 6);
+		w = op2_c3_type0(ring, w, 0x22c0U, &spc, 1);
 		w = op2_c3_type0(ring, w, 0x20c0U, &mode, 1);
 		w = op2_c3_type0(ring, w, 0x20c1U, &rbrc, 1);
 		w = op2_c3_type0(ring, w, 0x2072U, &sc, 1);
+		w = op2_c3_type0(ring, w, 0x21ecU, &pvtc, 1);
+		w = op2_c3_type0(ring, w, 0x2079U, wsc, 2);
+		w = op2_c3_type0(ring, w, 0x2242U, vidx, 4);
 		w = op2_c3_type0(ring, w, 0x20ecU, copy, 4);
 	}
 
@@ -7205,15 +7359,16 @@ OP2GPU8916::drawSysmem(void)
 		 */
 		gOP2C3TargetProbeDw = A306_D4_WIDE_CTRL_DW;
 
-		IOLog("OP2 GPU8916 C3Y: wide draw: submitting 1 point at "
-		    "0x%08x (base+%u), scan %u KiB, "
-		    "control 0x%08x at +%u\n", tgtPhys,
-		    (unsigned)A306_D4_WIDE_BASE_OFF,
+		IOLog("OP2 GPU8916 C3Y: b383 RESOLVE PASS, fd3's gmem2mem block "
+		    "complete: 15 registers + vport + VFD_INDEX(0..2) + wfi, "
+		    "64x64 immediate rectlist, DEST 0x%08x (reg 0x%08x), "
+		    "GMEM_BASE 0, scan %u KiB, control 0x%08x at +%u\n",
+		    tgtPhys, A306_BUF_BASE(tgtPhys),
 		    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 		    A306_D4_WIDE_CTRL_VAL,
 		    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
 		w = op2_c3_sysmem_stream(ring + start, statusPhys,
-		    0U, 1U, tgtPhys, fenceDw0, fenceVal0);
+		    0U, A306_D4_RESOLVE, tgtPhys, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
@@ -7278,6 +7433,33 @@ OP2GPU8916::drawSysmem(void)
 			    (unsigned)A306_D4_SAMPLE_N,
 			    (firstNz == ~0U) ? ~0U : firstNz, firstNzVal,
 			    sum);
+			/*
+			 * b381 -- all sixteen, raw. b380 read 1,097,728
+			 * (0x0010c000) for one 4092 px point and that
+			 * magnitude is not yet explained: the raw block says
+			 * whether it is one counter with a fraction, four
+			 * counters per MRT, or something else.
+			 */
+			IOLog("OP2 GPU8916 C3Y: SAMPLE raw: %08x %08x %08x "
+			    "%08x %08x %08x %08x %08x\n",
+			    st32[A306_D4_SAMPLE_DW + 0U],
+			    st32[A306_D4_SAMPLE_DW + 1U],
+			    st32[A306_D4_SAMPLE_DW + 2U],
+			    st32[A306_D4_SAMPLE_DW + 3U],
+			    st32[A306_D4_SAMPLE_DW + 4U],
+			    st32[A306_D4_SAMPLE_DW + 5U],
+			    st32[A306_D4_SAMPLE_DW + 6U],
+			    st32[A306_D4_SAMPLE_DW + 7U]);
+			IOLog("OP2 GPU8916 C3Y: SAMPLE raw2: %08x %08x %08x "
+			    "%08x %08x %08x %08x %08x\n",
+			    st32[A306_D4_SAMPLE_DW + 8U],
+			    st32[A306_D4_SAMPLE_DW + 9U],
+			    st32[A306_D4_SAMPLE_DW + 10U],
+			    st32[A306_D4_SAMPLE_DW + 11U],
+			    st32[A306_D4_SAMPLE_DW + 12U],
+			    st32[A306_D4_SAMPLE_DW + 13U],
+			    st32[A306_D4_SAMPLE_DW + 14U],
+			    st32[A306_D4_SAMPLE_DW + 15U]);
 
 			if (written == 0U) {
 				IOLog("OP2 GPU8916 C3Y: ZPASS_DONE did not write "
@@ -7339,20 +7521,18 @@ OP2GPU8916::drawSysmem(void)
 		} else if (hits > 1U || outside != 0U) {
 			IOLog("OP2 GPU8916 C3Y: THE RB WROTE -- %u dwords in "
 			    "the window (first +%u=0x%08x) and %u outside "
-			    "it (first +%u=0x%08x), base written raw at "
-			    "0x%08x.\n",
+			    "it (first +%u=0x%08x), base PACKED as "
+			    "0x%08x for 0x%08x.\n",
 			    hits, (firstOff == ~0U) ? ~0U : firstOff * 4U,
 			    firstVal, outside,
 			    (allOff == ~0U) ? ~0U : allOff * 4U, allVal,
-			    tgtPhys);
+			    A306_BUF_BASE(tgtPhys), tgtPhys);
 			gOP2C3Y.pagePixel = true;
 		} else {
-			IOLog("OP2 GPU8916 C3Y: the RB wrote NOTHING in %u "
-			    "KiB around a base set at +%u, with 1 point of "
-			    "4092 px retired 4/4 -- and the control dword "
-			    "landed at +%u, so the window is live and the "
-			    "scan is honest. The fragments are not going to "
-			    "system memory.\n",
+			IOLog("OP2 GPU8916 C3Y: nothing was written in %u "
+			    "KiB around a base set at +%u -- and the control "
+			    "dword landed at +%u, so the window is live and "
+			    "the scan is honest.\n",
 			    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 			    (unsigned)A306_D4_WIDE_BASE_OFF,
 			    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
@@ -7365,6 +7545,75 @@ OP2GPU8916::drawSysmem(void)
 		 * op2_smmu_cb_after_draws().
 		 */
 		op2_smmu_cb_after_draws();
+
+		/*
+		 * b381 -- does RB_MODE_CONTROL.GMEM_BYPASS exist on this
+		 * chip?
+		 *
+		 * b380 settled the rasteriser: the RB's own sample counter
+		 * moved, so fragments reach it. The store is what fails, and
+		 * the one field in the store path that has never been shown
+		 * to be implementable is bit 7. b366 tried to probe this
+		 * register with 0x8081 and got a "wrong" readback -- but
+		 * 0x8081 sets bit 0, which is not a defined field, so that
+		 * probe proved nothing about bit 7 and this project has been
+		 * assuming the bypass works ever since.
+		 *
+		 * The test is the one this project trusts: two exact,
+		 * disjoint values in a defined-field-only pattern, and the
+		 * readback has to track. 0x8080 = GMEM_BYPASS | MARB |
+		 * MRT(0); 0x8000 is the same with the bit cleared.
+		 *
+		 *   bit 7 tracks   the bypass is real, and the store's fault
+		 *                  is elsewhere
+		 *   bit 7 stuck 0  the RB cannot bypass GMEM on this chip.
+		 *                  Every fragment has been landing in GMEM
+		 *                  and the target could never have changed --
+		 *                  which is why fd3's architecture is GMEM
+		 *                  plus RB_COPY_RESOLVE, and why the resolve
+		 *                  run is worth finishing rather than parking.
+		 *
+		 * It runs last, restores 0x8080, and announces itself before
+		 * the first write: this is the pipe window, and a probe whose
+		 * failure mode is a bus hang has to print before the touch.
+		 */
+		{
+			const uint32_t on = A306_RB_MODE_BYPASS;
+			const uint32_t off = A306_RB_MODE_BYPASS & ~(1U << 7);
+			uint32_t rOn, rOff, rOn2;
+
+			IOLog("OP2 GPU8916 C3Y: probing RB_MODE_CONTROL.GMEM_BYPASS"
+			    " with 0x%08x and 0x%08x\n", on, off);
+
+			op2_wr(fGPU, 0x20c0U * 4U, on);
+			op2_barrier();
+			rOn = op2_rd(fGPU, 0x20c0U * 4U);
+			op2_wr(fGPU, 0x20c0U * 4U, off);
+			op2_barrier();
+			rOff = op2_rd(fGPU, 0x20c0U * 4U);
+			op2_wr(fGPU, 0x20c0U * 4U, on);
+			op2_barrier();
+			rOn2 = op2_rd(fGPU, 0x20c0U * 4U);
+
+			IOLog("OP2 GPU8916 C3Y: GMEM_BYPASS readback on=0x%08x "
+			    "off=0x%08x on2=0x%08x\n", rOn, rOff, rOn2);
+
+			if (((rOn >> 7) & 1U) == 1U && ((rOff >> 7) & 1U) == 0U &&
+			    ((rOn2 >> 7) & 1U) == 1U) {
+				IOLog("OP2 GPU8916 C3Y: GMEM_BYPASS EXISTS and "
+				    "tracks -- the bypass is not the fault, "
+				    "and the store is wrong somewhere else.\n");
+			} else {
+				IOLog("OP2 GPU8916 C3Y: GMEM_BYPASS DOES NOT "
+				    "TRACK -- bit 7 does not follow the write, "
+				    "so the RB cannot bypass GMEM on this chip "
+				    "and every fragment this driver has ever "
+				    "produced landed in GMEM. The target could "
+				    "never have changed. fd3's architecture -- "
+				    "render to GMEM, then RB_COPY_RESOLVE -- is "
+				    "the only one available.\n");
+			}
+		}
 pageDone:
 		;
 	}
