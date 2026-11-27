@@ -1449,8 +1449,50 @@ OP2GPU8916::verifyBlock(void)
  * b366: re-run the same probe with values that actually land in
  * GRAS_SC_CONTROL's defined fields. b365's 5 and 0xa were all-zero in every
  * field, so its "NO" for that register proved nothing.
+ *
+ * Result, two identical boots: GRAS_SC_CONTROL reads back 0x10 and 0x100,
+ * PC_PRIM_VTX_CNTL 0x240 and 0x0000, RB_MRT0.BUF_BASE 0x12340000 exactly and
+ * 0x00001234 as 0x00001230 (the low=4 mask). The block takes writes, b361's
+ * write of 0 landed, and RENDER_MODE is not the fault. RB_MODE_CONTROL 0x8081
+ * reading 0x8080 is bit 0 not existing (a3xx.xml has no field below bit 7);
+ * CP_SCRATCH_REG0 reading 0 is the one loose end -- see b367.
  */
-#define A306_RUN_B366   1
+#define A306_RUN_B366   0
+/*
+ * b367 -- two questions, neither of which adds a packet to the draw stream.
+ *
+ * 1. The witness was blind where the fault is. b346's pipe_busy_or is an OR
+ *    over RBBM_STATUS bits 15..18 only -- VBIF, TSE, RAS, RB, the back of the
+ *    pipe. The bits that say whether the primitive was ever *built* are
+ *    PC_DCALL(19), PC_VSD(20), VFD(21), VPC(22), SP(24), HLSQ(29) and
+ *    GPU_BUSY(31), and not one of them has ever been sampled. The ladder
+ *    draws 65,536 points, so the window is long enough to see them.
+ *
+ * 2. b366's control failed: a type-0 write to CP_SCRATCH_REG0 at dword 98 of a
+ *    running ring left the register at 0, while every packet after it in the
+ *    same submission executed. This file already records the mechanism (the
+ *    b313 note in op2_gpu_ring_append: after a fetch restart the first packet
+ *    can be consumed without executing). One submission settles it: write
+ *    SCRATCH_REG1 first and SCRATCH_REG0 second, then read both. The register
+ *    that holds a value names the packet that ran.
+ *
+ * RAN, AND IT IS SWITCHED OFF. Two boots, four driver inits each, all
+ * identical: pass 0 executed BOTH packets (REG1=0xdead0001, REG0=0xa5a50002)
+ * and pass 1 executed only its second (REG0 stayed 0xa5a50002, REG1 became
+ * 0xcafe0002). So "the first packet of a submission is dropped" is false --
+ * pass 0's first packet ran -- and the passes differ in something other than
+ * position, which is not identified. The probe is therefore not a control and
+ * cannot be cited either way.
+ *
+ * Worse, it cost the boot: after the two passes the page draw -- unchanged
+ * code, unchanged stream -- went from `fences 4/4` in b366 to `fences 0/4`
+ * with `rptr 134->176` (the CP consumed 42 dwords and stopped executing) and
+ * the kernel then reset four times in 30 s. That is b285's signature: the PFP
+ * fetches, the ME runs nothing. Two extra submissions before the draw are
+ * enough to do it, which is the "one trustworthy submission per boot" rule
+ * this file already carries.
+ */
+#define A306_RUN_B367   0
 
 bool
 OP2GPU8916::hwInit(void)
@@ -3229,14 +3271,62 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  * The instrument below samples RBBM_STATUS from the CPU while the fence is
  * outstanding. A single point retires in microseconds and would be missed
  * every time -- a probe whose failure mode matches its success mode, which
- * this project has already paid for twice. 65,536 points keeps the pipe busy
- * long enough to be seen, and since every vertex is the same point it cannot
+ * this project has already paid for twice. The count keeps the pipe busy long
+ * enough to be seen, and since every vertex is the same point it cannot
  * change where the pixel lands.
+ *
+ * b372 -- 65,536 -> 1,024. Not a retreat: the count is now the experiment.
+ *
+ * b368 established both ends of the range with the same code on the same
+ * boot. One point retires 4/4. 65,536 points does not: F2 lands (the CP
+ * accepted CP_DRAW_INDX), F3 behind CP_EVENT_WRITE(CACHE_FLUSH) never does
+ * over 300 ms, rptr reaches the end of the stream, me=0 and fault=0 -- the
+ * CP parked at a barrier waiting for a pipe that never drains. So "the pipe
+ * runs" and "the pipe never finishes" are both true, and the only thing
+ * separating them is how much work was queued.
+ *
+ * That makes the vertex count the cheapest measurement left: if 1,024 also
+ * hangs, the pipe cannot complete *any* multi-primitive batch and the fault
+ * is a drain/ordering one. If 1,024 retires and 65,536 does not, the pipe
+ * does drain and the fault is a limit -- depth, a counter, or the point-size
+ * expansion overflowing something. Either answer is new and both are one
+ * boot.
+ *
+ * 65,536 was also what turned this image into a visible loop: the wedge is
+ * reached *before* the boot finishes, so every cycle died early instead of
+ * reaching the root-media wait. See the guard below -- the count is why the
+ * pipe wedges, the guard is why a wedge can no longer cascade.
  */
 #define A306_D4_MANY_POINTS     1024U
 /* Pipe-side busy bits: VBIF, TSE, RAS, RB (RBBM_STATUS 15..18). */
 #define A306_RBBM_PIPE_BUSY     ((1U << 15) | (1U << 16) | \
 				 (1U << 17) | (1U << 18))
+/*
+ * b367 -- the half of the pipe that builds the primitive.
+ *
+ * b346's witness OR'd bits 15..18 only. Those are VBIF/TSE/RAS/RB: the *back*
+ * of the pipe. A primitive that is never assembled never reaches them, so
+ * "pipe_busy_or == 0" cannot distinguish "the RB is misconfigured" from "the
+ * primitive was discarded at PC or VFD" -- and the second is upstream of
+ * everything b361..b366 tested.
+ *
+ * RBBM_STATUS carries a busy bit per block (a3xx.xml offset 0x0030):
+ *
+ *   19 PC_DCALL_BUSY   20 PC_VSD_BUSY   21 VFD_BUSY   22 VPC_BUSY
+ *   23 UCHE_BUSY       24 SP_BUSY       25 TPL1_BUSY  26 MARB_BUSY
+ *   27 VSC_BUSY        28 ARB_BUSY      29 HLSQ_BUSY  31 GPU_BUSY
+ *
+ * GPU_BUSY is the control for the whole instrument: a 65,536-point draw is
+ * hundreds of microseconds of real work, so bit 31 must be set in at least
+ * one of 400 samples taken inside it. If it is not, RBBM_STATUS is not a
+ * usable witness on this part and every reading below it is withdrawn.
+ */
+#define A306_RBBM_FRONT_BUSY    ((1U << 19) | (1U << 20) | (1U << 21) | \
+				 (1U << 22) | (1U << 24) | (1U << 29))
+#define A306_RBBM_ALL_BUSY      (A306_RBBM_PIPE_BUSY | \
+				 A306_RBBM_FRONT_BUSY | \
+				 (1U << 23) | (1U << 25) | (1U << 26) | \
+				 (1U << 27) | (1U << 28) | (1U << 31))
 /* CP-side: HI, ME, PFP, NRT (RBBM_STATUS 0..2, 14). */
 #define A306_RBBM_CP_BUSY       ((1U << 0) | (1U << 1) | (1U << 2) | \
 				 (1U << 14))
@@ -3904,6 +3994,19 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  * RBBM_STATUS can assert at all on this board, and a draw cannot answer it.
  * With the ladder off, the calibration is submission two and the page draw
  * third -- and the page draw's position does not matter here.
+ *
+ * b368: ON, one rung, and for one reason only -- the page draw draws ONE
+ * point, so a witness taken across its fence has nothing to see even when the
+ * draw retires. The step draws A306_D4_MANY_POINTS points, which is
+ * microseconds of work, and that is the window the full-width witness needs.
+ * The step's own scan still reports, so this boot answers both "which blocks
+ * ran" and "did anything reach the 64 KiB target".
+ *
+ * b372: still ON, but the count is now 1,024 and the step is guarded. b368
+ * answered "which blocks ran" -- all of them -- and in doing so found that
+ * 65,536 points never drain. So the witness has nothing left to prove on this
+ * rung; what the rung is for now is the *threshold*, and what the guard is
+ * for is that a rung which fails can no longer take the boot down with it.
  */
 #define A306_D4_RUN_LADDER      1
 /*
@@ -5141,24 +5244,81 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 	 *                  anything.
 	 */
 	{
-		uint32_t samples = 0, pipeOr = 0, cpOr = 0;
+		uint32_t iter = 0, pipeOr = 0, cpOr = 0, allOr = 0;
+		uint32_t firstPipe = ~0U, lastChange = 0U, prev = 0U;
 
-		for (uint32_t i = 0; i < 300; i++) {
-			for (uint32_t j = 0; j < 400; j++) {
-				uint32_t st = op2_rd(gpu, A3XX_RBBM_STATUS);
+		/*
+		 * b369 -- ONE read per millisecond, not 400 back to back.
+		 *
+		 * b366's page draw took this witness over 400 samples and
+		 * retired 4/4. b367's and b368's took it over 120,000 and the
+		 * submission hung. The loop runs long because the fence did not
+		 * land, so the correlation is not proof of cause -- but 120,000
+		 * AHB reads in 300 ms is one every 2.5 us, and this file
+		 * already carries the lesson from CACHE_FLUSH_TS: an
+		 * instrument that stands in the pipe's way creates the stall it
+		 * measures. One read per millisecond cannot.
+		 *
+		 * Coverage goes up at the same time: 300 samples spread over
+		 * the whole 300 ms instead of 400 inside the first 400 us.
+		 *
+		 * firstPipe is the iteration at which any pipe bit first
+		 * asserted; lastChange is the iteration at which the register
+		 * last changed at all. Together they separate STUCK (everything
+		 * set at iteration 0, nothing changes after) from CRAWLING
+		 * (bits arriving in sequence, lastChange late), which the OR
+		 * alone cannot do.
+		 */
+		for (uint32_t i = 0; i < 300U; i++) {
+			uint32_t st = op2_rd(gpu, A3XX_RBBM_STATUS);
 
-				pipeOr |= st & A306_RBBM_PIPE_BUSY;
-				cpOr |= st & A306_RBBM_CP_BUSY;
-				samples++;
+			pipeOr |= st & A306_RBBM_PIPE_BUSY;
+			cpOr |= st & A306_RBBM_CP_BUSY;
+			allOr |= st;
+			if ((st & A306_RBBM_ALL_BUSY) != 0U &&
+			    firstPipe == ~0U) {
+				firstPipe = i;
 			}
+			if (st != prev) {
+				lastChange = i;
+				prev = st;
+			}
+			iter++;
 			op2_flush_dcache((vm_offset_t)st32, 512);
 			if (st32[fenceDw0 + 3U] == fenceVal0 + 3U) {
 				break;
 			}
 			IODelay(1000);
 		}
+		/*
+		 * b367 -- the whole register, not bits 15..18.
+		 *
+		 * The OR is over every sample, so one assertion anywhere in the
+		 * window counts. The decode line names each block, because
+		 * "which blocks ran" is the answer and a hex mask is not.
+		 */
+		IOLog("OP2 GPU8916 C3Y: b367 witness: dw%u %u samples, "
+		    "firstPipe=%d lastChange=%u all_or=0x%08x "
+		    "pipe15_18=0x%x front19_29=0x%x cp=0x%x gpu_busy31=%u\n",
+		    fenceDw0, iter,
+		    (firstPipe == ~0U) ? -1 : (int)firstPipe, lastChange,
+		    allOr, (pipeOr >> 15) & 0xfU,
+		    (allOr & A306_RBBM_FRONT_BUSY) >> 19,
+		    cpOr, (allOr >> 31) & 1U);
+		IOLog("OP2 GPU8916 C3Y: b367 witness dw%u blocks: "
+		    "VBIF=%u TSE=%u RAS=%u RB=%u PCdc=%u PCvsd=%u "
+		    "VFD=%u VPC=%u UCHE=%u SP=%u TPL1=%u MARB=%u "
+		    "VSC=%u ARB=%u HLSQ=%u\n", fenceDw0,
+		    (allOr >> 15) & 1U, (allOr >> 16) & 1U,
+		    (allOr >> 17) & 1U, (allOr >> 18) & 1U,
+		    (allOr >> 19) & 1U, (allOr >> 20) & 1U,
+		    (allOr >> 21) & 1U, (allOr >> 22) & 1U,
+		    (allOr >> 23) & 1U, (allOr >> 24) & 1U,
+		    (allOr >> 25) & 1U, (allOr >> 26) & 1U,
+		    (allOr >> 27) & 1U, (allOr >> 28) & 1U,
+		    (allOr >> 29) & 1U);
 		IOLog("OP2 GPU8916 C3Y: b346 pipe witness: %u samples, "
-		    "pipe_busy_or=0x%05x cp_busy_or=0x%05x -> %s\n", samples,
+		    "pipe_busy_or=0x%05x cp_busy_or=0x%05x -> %s\n", iter,
 		    pipeOr >> 15, cpOr,
 		    (pipeOr != 0U) ? "the pipe executed" :
 		    ((cpOr != 0U) ? "CP ran, pipe never asserted" :
@@ -5605,6 +5765,152 @@ OP2GPU8916::drawSysmem(void)
 	 * Fence bands 64..67 and 68..71, inside the 96 dwords the status page
 	 * pre-fills and clear of every other band this file uses.
 	 */
+	/*
+	 * b367 -- which packet of a mid-ring submission actually executes?
+	 *
+	 * b366 wrote CP_SCRATCH_REG0 as the *first* packet of a submission that
+	 * began at dword 98 of a running ring, and read back 0 -- while the four
+	 * packets behind it in the same stream all landed, the fences landed
+	 * 4/4, and the CP reported idle. So the packet was fetched and not
+	 * executed, or the write path to that register is broken only in this
+	 * position, and b366 cannot tell which.
+	 *
+	 * The same register written from dword 0 of a fresh ring (C2, 0xc0ffee01)
+	 * and from an indirect buffer (C3, 0xc3ffee03) both land. The address is
+	 * right, the encoding is right, and the CPU read is right. The only
+	 * variable left is position -- and this file already has the mechanism
+	 * written down in op2_gpu_ring_append's b313 note: after a fetch restart
+	 * the first packet can be consumed without executing. That is exactly
+	 * why every stream here is built primer-first.
+	 *
+	 * Shape: two scratch writes, back to back, into two DIFFERENT registers,
+	 * and then read both. Only one write per register, so nothing is
+	 * overwritten and each readback names exactly one packet:
+	 *
+	 *   pass 0   packet 0 -> REG1 = 0xdead0001
+	 *            packet 1 -> REG0 = 0xa5a50002
+	 *   pass 1   packet 0 -> REG0 = 0xbeef0001
+	 *            packet 1 -> REG1 = 0xcafe0002      (positions exchanged)
+	 *
+	 * Pass 1 is the reason this is two submissions and not one: REG0 still
+	 * holds 0xa5a50002 from pass 0, so if pass 1's first packet is dropped
+	 * REG0 reads 0xa5a50002 rather than 0xbeef0001, and a stale value is
+	 * distinguishable from a fresh one. A single pass could not tell
+	 * "dropped" from "never written".
+	 *
+	 * | reading                                  | meaning                                                              |
+	 * |------------------------------------------|----------------------------------------------------------------------|
+	 * | pass 0 REG1=0xdead0001, REG0=0xa5a50002  | both packets ran. The first-packet story is wrong; b366's scratch     |
+	 * |                                          | failure has another cause and the control is broken some other way.   |
+	 * | pass 0 REG1=0,          REG0=0xa5a50002  | the first packet of a mid-ring submission is not executed. b366's     |
+	 * | pass 1 REG0=0xa5a50002, REG1=0xcafe0002  | control failure is explained, and the primer-first convention is what  |
+	 * |                                          | has been silently protecting every other stream in this file.         |
+	 * | both registers 0 in both passes           | scratch writes from a mid-ring stream never land at all, position     |
+	 * |                                          | independent. Then b366's control was measuring the ring, not the 3D   |
+	 * |                                          | block, and only its three 3D results stand.                           |
+	 *
+	 * Fence dwords 96..103, clear of every other band and inside the 128
+	 * dwords of the status page that op2_flush_dcache covers.
+	 */
+	if (A306_RUN_B367) {
+		static const uint32_t kReg0Dw = A3XX_CP_SCRATCH_REG0_DW;   /* 0x0578 */
+		static const uint32_t kReg1Dw = 0x0579U;                   /* CP_SCRATCH_REG1 */
+		uint32_t pre0, pre1;
+
+		pre0 = op2_rd(fGPU, kReg0Dw * 4U);
+		pre1 = op2_rd(fGPU, kReg1Dw * 4U);
+		IOLog("OP2 GPU8916 C3Y: b367: does the first packet of a "
+		    "mid-ring submission execute? two scratch writes, positions "
+		    "exchanged between passes. pre: REG0=0x%08x REG1=0x%08x\n",
+		    pre0, pre1);
+
+		for (uint32_t pass = 0; pass < 2U; pass++) {
+			uint32_t ticks[4];
+			uint32_t fenceDw0 = 96U + pass * 4U;
+			uint32_t fenceVal0 = A306_D4_BASE + 700U + pass * 4U;
+			uint32_t firstReg = (pass == 0U) ? kReg1Dw : kReg0Dw;
+			uint32_t firstVal = (pass == 0U) ? 0xdead0001U :
+			    0xbeef0001U;
+			uint32_t secondReg = (pass == 0U) ? kReg0Dw : kReg1Dw;
+			uint32_t secondVal = (pass == 0U) ? 0xa5a50002U :
+			    0xcafe0002U;
+			uint32_t landed, w, start, rpBefore;
+			uint32_t r0, r1;
+
+			op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+			IODelay(100);
+			op2_barrier();
+
+			start = op2_gpu_ring_append(fGPU, 8U * 16U, &rpBefore);
+			if (start == ~0U) {
+				IOLog("OP2 GPU8916 C3Y: b367 pass %u: no room "
+				    "in the ring - stopping\n", pass);
+				break;
+			}
+
+			w = 0;
+			w = op2_c3_type0(ring + start, w, firstReg,
+			    &firstVal, 1);
+			w = op2_c3_type0(ring + start, w, secondReg,
+			    &secondVal, 1);
+			ring[start + w++] = cp_type3_packet(
+			    CP_WAIT_FOR_IDLE_OP, 1);
+			ring[start + w++] = 0U;
+			for (uint32_t i = 0; i < 4U; i++) {
+				w = op2_c3_fence(ring + start, w, statusPhys,
+				    fenceDw0 + i, fenceVal0 + i);
+			}
+
+			landed = op2_c3_timed_run(fGPU, st32, ring, start + w,
+			    fenceDw0, fenceVal0, ticks);
+			r0 = op2_rd(fGPU, kReg0Dw * 4U);
+			r1 = op2_rd(fGPU, kReg1Dw * 4U);
+
+			/*
+			 * Verdict, spelled out. Pass 1's pkt0 is the one that
+			 * matters: REG0 still holds pass 0's pkt1 value, so
+			 * "0xa5a50002" means pass 1's first packet did not
+			 * execute and "0xbeef0001" means it did. The second
+			 * register says whether the packet behind it ran.
+			 */
+			{
+				const char *v;
+				uint32_t firstRead =
+				    (firstReg == kReg0Dw) ? r0 : r1;
+				uint32_t secondRead =
+				    (secondReg == kReg0Dw) ? r0 : r1;
+
+				if (landed != 4U) {
+					v = "fences did not land - unreadable";
+				} else if (firstRead == firstVal &&
+				    secondRead == secondVal) {
+					v = "pkt0 ran and pkt1 ran";
+				} else if (firstRead != firstVal &&
+				    secondRead == secondVal) {
+					v = "PKT0 DID NOT RUN, pkt1 did";
+				} else if (secondRead != secondVal) {
+					v = "pkt1 did not run either - "
+					    "scratch writes from this "
+					    "position do not land at all";
+				} else {
+					v = "unexpected - neither value is "
+					    "one this pass wrote";
+				}
+				IOLog("OP2 GPU8916 C3Y: b367 pass %u: fences "
+				    "%u/4 rptr %u w=%u me=0x%08x\n", pass,
+				    landed, rpBefore, w,
+				    op2_rd(fGPU, AXXX_CP_ME_CNTL));
+				IOLog("OP2 GPU8916 C3Y: b367 pass %u: pkt0 "
+				    "-> REG0x%04x = 0x%08x   pkt1 -> "
+				    "REG0x%04x = 0x%08x\n", pass, firstReg,
+				    firstVal, secondReg, secondVal);
+				IOLog("OP2 GPU8916 C3Y: b367 pass %u: read "
+				    "REG0 (0x0578) = 0x%08x  REG1 (0x0579) "
+				    "= 0x%08x  -> %s\n", pass, r0, r1, v);
+			}
+		}
+	}
+
 	if (A306_RUN_B366) {
 		/*
 		 * b366 -- do our writes to the 3D registers stick at all?
@@ -6254,6 +6560,31 @@ OP2GPU8916::drawSysmem(void)
 	IOLog("OP2 GPU8916 C3Y: probe: fences only -- F0 primer, F1 state, "
 	    "F2 draw, F3 barrier; one CACHE_FLUSH, no timestamp events\n");
 
+	/*
+	 * b372 -- the wedge flag, and the reason this image is bootable.
+	 *
+	 * A ladder step that cannot reach 4/4 has left the pipe holding work
+	 * that never completes: F2 landed, so the CP accepted CP_DRAW_INDX,
+	 * and F3 behind the CACHE_FLUSH barrier did not, so the pipe never
+	 * went idle. The CP is parked. It is not merely slow -- nothing that
+	 * is submitted after it will ever be fetched.
+	 *
+	 * Before this flag the page draw was queued anyway, on the theory
+	 * that a second submission costs nothing if the first is already
+	 * lost. That theory is what this project has been paying for since
+	 * b328: there is exactly one trustworthy submission per boot, and
+	 * appending to a parked CP is not free -- b367 lost the page draw
+	 * 4/4 -> 0/4 and reset the kernel four times in thirty seconds by
+	 * putting two packets in front of it.
+	 *
+	 * So: a wedged ladder stops the experiment. Everything below the
+	 * failing step has already been read back and logged -- that is why
+	 * each step is measured before the next is built -- and the one thing
+	 * worse than an incomplete measurement is a measurement that takes
+	 * the boot with it.
+	 */
+	uint32_t wedged = 0U;
+
 	for (uint32_t step = 0; step < (A306_D4_RUN_LADDER ? A306_D4_STEPS : 0U); step++) {
 		uint32_t tgtPhys = tgtBase + step * A306_D4_TGT_STRIDE;
 		uint32_t fenceDw0 = A306_D4_FENCE_DW0 + step * 4U;
@@ -6434,8 +6765,44 @@ OP2GPU8916::drawSysmem(void)
 			}
 			IOLog("OP2 GPU8916 C3Y: nothing after step %u was "
 			    "attempted\n", step);
+			/*
+			 * b372: and nothing after it is *submitted* either.
+			 * The break is what used to end the ladder; the flag
+			 * is what now ends the experiment, because the page
+			 * draw sits below this loop and used to run
+			 * unconditionally.
+			 */
+			wedged = 1U;
 			break;
 		}
+	}
+
+	/*
+	 * b372 -- the guard. Refuse every further submission once the pipe is
+	 * holding work that will never complete.
+	 *
+	 * The page draw below is a *second* submission. On a parked CP it is
+	 * not a measurement, it is load: the ring keeps its write pointer,
+	 * the CP never fetches, and the boot spends its remaining time in a
+	 * driver that thinks it is waiting for a fence rather than in a
+	 * kernel that could have gone on to mount a root. That is the
+	 * difference between "the experiment failed" and "the image loops",
+	 * and it is the only thing in this build that has to be right.
+	 *
+	 * Returning false is the same answer the function already gave in
+	 * this situation -- the `firstPixel == ~0` path below -- reached one
+	 * submission earlier and with the reason stated instead of inferred.
+	 */
+	if (wedged) {
+		IOLog("OP2 GPU8916 C3Y: WEDGED at step %u -- the pipe is "
+		    "holding work that never completes, so the page draw and "
+		    "the confirmation are both SKIPPED. No second submission "
+		    "is made onto a parked CP.\n", gOP2C3Y.attempted - 1U);
+		IOLog("OP2 GPU8916 C3Y: the ladder used %u points; 1 retires "
+		    "4/4 and 65536 never drains (b368), so this boot is the "
+		    "threshold question: does %u?\n",
+		    A306_D4_MANY_POINTS, A306_D4_MANY_POINTS);
+		return false;
 	}
 
 	/*
