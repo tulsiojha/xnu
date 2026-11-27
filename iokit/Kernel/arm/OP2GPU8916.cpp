@@ -71,6 +71,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <string.h>
 
@@ -1400,6 +1401,60 @@ OP2GPU8916::hwInit(void)
 	    gOP2GPUResult.meStatusBefore);
 
 	/*
+	 * b351 -- what aboot left behind.
+	 *
+	 * The boot splash on this phone was rendered by this GPU. So at the
+	 * moment this function runs there is, sitting in the register file, a
+	 * configuration that demonstrably drives the 3D pipe to completion --
+	 * and this driver has never looked at it. Every value programmed since
+	 * stage B came from fd3 or from mainline, and no draw has ever
+	 * completed: b349 showed the first draw is accepted and never leaves
+	 * the pipe, and b350 showed the input handshake was not the reason.
+	 *
+	 * That is the wrong order to work in. The reference configuration is
+	 * on the hardware, and it is about to be overwritten by the first
+	 * pipe-window write this boot, so it is read here, before anything
+	 * else touches the block.
+	 *
+	 * Reads only -- nothing below can change the state it measures. The
+	 * dump is two ranges: the RB/GRAS register block at 0x0c00, which sits
+	 * below the pipe window, and then the 3D block at 0x2000 (PC, VFD, SP,
+	 * VPC, HLSQ). The 0x2000 range goes last and in ascending order on
+	 * purpose: the one thing known to reset this SoC is touching the pipe
+	 * window with the wrong clock, and if that happens the last complete
+	 * line names the register that did it.
+	 *
+	 * What to look for, before reading any single value: registers that
+	 * are non-zero here and that this driver never writes at all. Those
+	 * are the ones aboot needed and fd3 does not mention -- a block-level
+	 * enable, a power or thread control, a threshold. The second thing to
+	 * look for is a register where aboot's value and ours disagree in a
+	 * field that gates work rather than shaping it.
+	 */
+	{
+		static const uint32_t kBase[2] = { 0x0c00U, 0x2000U };
+		static const uint32_t kDwords[2] = { 0x100U, 0x300U };
+
+		for (uint32_t b = 0; b < 2U; b++) {
+			for (uint32_t i = 0; i < kDwords[b]; i += 8U) {
+				const uint32_t r = kBase[b] + i;
+
+				IOLog("OP2 GPU8916 b351 dump %03x: %08x %08x %08x "
+				    "%08x %08x %08x %08x %08x\n", r,
+				    op2_rd(fGPU, (r + 0U) * 4U),
+				    op2_rd(fGPU, (r + 1U) * 4U),
+				    op2_rd(fGPU, (r + 2U) * 4U),
+				    op2_rd(fGPU, (r + 3U) * 4U),
+				    op2_rd(fGPU, (r + 4U) * 4U),
+				    op2_rd(fGPU, (r + 5U) * 4U),
+				    op2_rd(fGPU, (r + 6U) * 4U),
+				    op2_rd(fGPU, (r + 7U) * 4U));
+			}
+		}
+		IOLog("OP2 GPU8916 b351 dump complete\n");
+	}
+
+	/*
 	 * The soft reset is now OPT-IN (op2_gpu_reset=1), because silicon said
 	 * so: with it on, the boot died at this exact point -- the ring's newest
 	 * byte ended mid-IOLog right after the two reads above, with no "soft
@@ -1903,6 +1958,33 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
 #define A306_HLSQ3  (63U | (63U << 8) | (63U << 16) | (63U << 24))
 #define A306_INSTRLEN   5U      /* instructions in kIr3CopyConst          */
 #define A306_CONSTLEN   4U      /* vec4 constants uploaded per stage      */
+/*
+ * b350 -- SP_VS_CTRL_REG1.INITIALOUTSTANDING, the input the SP is promised.
+ *
+ * fd3_program.c:226 writes
+ *
+ *     A3XX_SP_VS_CTRL_REG1_INITIALOUTSTANDING(vp->total_in)
+ *
+ * and `total_in` is the number of input *components* the vertex shader reads
+ * (fd3_emit.c:434: `total_in += util_bitcount(vp->inputs[i].compmask)`). This
+ * driver wrote 0 there -- CONSTFOOTPRINT's value sat at bit 10, where it
+ * belongs, and bits 24:30 were simply left clear.
+ *
+ * The same count is what VFD_CONTROL_0.TOTALATTRTOVS is set from
+ * (fd3_emit.c:472), and this driver's VFD_CONTROL_0 already says 1
+ * (`0x08480001`). So the two registers disagreed: the vertex fetch promised
+ * the SP one input component and the SP was told zero were outstanding.
+ *
+ * That is the shape of a pipe that never finishes. The VFD has a value to
+ * deliver, the SP has no outstanding-input slot to receive it in, and neither
+ * side can make progress -- which is what a 1-vertex draw has looked like
+ * since 2c: accepted by the CP, `fences 4/4`, no fragment, and (b349) still
+ * in the pipe when the next submission arrives.
+ *
+ * One component, because the VFD decode writes WRITEMASK 1 (r0.x) -- the same
+ * number the fetch control register already carries.
+ */
+#define A306_VS_TOTAL_IN 1U
 
 /*
  * A type-0 packet writes consecutive registers: bits 31:30 = 0, bits 29:16 =
@@ -2270,7 +2352,8 @@ OP2GPU8916::stateProbe(void)
 			    (0U << 20) | (1U << 21) |
 			    ((A306_INSTRLEN & 0xffU) << 24),          /* VS_CTRL0 */
 			(A306_CONSTLEN & 0x3ffU) |
-			    ((A306_CONSTLEN - 1U) << 10),             /* VS_CTRL1 */
+			    ((A306_CONSTLEN - 1U) << 10) |
+			    (A306_VS_TOTAL_IN << 24),                 /* VS_CTRL1 */
 			/*
 			 * b341 -- SP_VS_PARAM_REG. POSREGID 0 is right: the
 			 * shader writes r0 as its clip position. PSIZEREGID
@@ -3476,6 +3559,26 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  */
 #define A306_D4_RUN_LADDER      0
 /*
+ * b349: the b348 calibration is compiled but NOT run.
+ *
+ * b348 answered its question and the answer was that the instrument was
+ * wrong: 3,084 dwords of nothing but CP_MEM_WRITE wedge the ME at fetch
+ * (rptr 93 -> 128, wrote 0/1024, me=0x20000000 BUSY). That is a fact about
+ * the CP, recorded in docs/08, and it is now a standing rule -- no probe is
+ * made "louder" with a run of memory writes.
+ *
+ * It also has a consequence for this boot that is easy to miss: the
+ * calibration runs *before* the canary, so on the b348 boots it wedged the
+ * CP and the canary afterwards reported
+ *
+ *   canary: idle=0 rptr 128->128 wptr=3182 fence=MISSING me=0x20000000
+ *
+ * which reads like a broken ring and is not one. Anything that measures the
+ * pipe has to run on a CP that still works, so the calibration leaves the
+ * boot path here rather than being repeated.
+ */
+#define A306_D4_RUN_CALIB       0
+/*
  * b336: NumIndices is passed explicitly rather than derived from `step`,
  * because the page draw reuses step A306_D4_STEPS-1 and needs a real vertex.
  * A sentinel keeps "no draw" a property of the argument, not of the index.
@@ -3813,7 +3916,8 @@ op2_c3_shader_bind(uint32_t *ring, uint32_t w, uint32_t shaderPhys)
 		    (0U << 20) | (1U << 21) |
 		    ((A306_INSTRLEN & 0xffU) << 24),          /* VS_CTRL0 */
 		(A306_CONSTLEN & 0x3ffU) |
-		    ((A306_CONSTLEN - 1U) << 10),             /* VS_CTRL1 */
+		    ((A306_CONSTLEN - 1U) << 10) |
+		    (A306_VS_TOTAL_IN << 24),                 /* VS_CTRL1 */
 		(0U << 0) | (0xFCU << 8),                         /* VS_PARAM */
 	};
 	const uint32_t vso[2] = { 0U, shaderPhys };   /* OBJ_OFFSET, OBJ_START */
@@ -4375,6 +4479,106 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 	return landed;
 }
 
+/*
+ * b349 -- publish one stream and time each of its four fences.
+ *
+ * The question this answers is the one b346 could not: does the 3D pipe
+ * execute at all? b346 asked the RBBM_STATUS busy bits and got zero across
+ * 120,000 samples, which is either "the pipe never runs" or "those four bits
+ * are inert on a306", and b347/b348 failed to calibrate them because a stream
+ * of pure memory writes wedges the ME.
+ *
+ * This instrument adds nothing to the stream. It reads the four fences that
+ * are already there, from the CPU, and records *when* each one landed:
+ *
+ *   t(F0)  the ME executed the primer
+ *   t(F1)  the state group retired
+ *   t(F2)  the CP accepted CP_DRAW_INDX
+ *   t(F3)  the barrier behind the draw completed -- CP_EVENT_CACHE_FLUSH
+ *          waits for the pipe to drain, so this is the drain
+ *
+ * The pair that matters is t(F3) - t(F2). It is the time the barrier spent
+ * waiting for the pipe, and it is the only quantity in this driver that can
+ * grow with the number of vertices without the CP itself doing more work:
+ * the draw packet is the same three dwords at 1 vertex and at 65,536.
+ *
+ *   t(F3)-t(F2) grows with the vertex count   the pipe is executing the
+ *                                             vertices. The fault is
+ *                                             downstream -- RB write
+ *                                             configuration -- and b346's
+ *                                             zero is a blind instrument.
+ *   identical at 1 and 65,536                 the barrier does not wait for
+ *                                             anything, so either the pipe
+ *                                             never sees the draw or it
+ *                                             discards it in zero time.
+ *                                             Either way the vertex path is
+ *                                             where to look, and b346's
+ *                                             zero is confirmed by a second,
+ *                                             independent method.
+ *
+ * Both branches are real, and that is the point: b327, b329 and b336 each
+ * failed because their success and failure modes printed the same thing.
+ *
+ * Timing is mach_absolute_time(), 19,200 ticks per millisecond (1 tick =
+ * 52.1 ns, from OP2I2C's 19200-ticks-per-ms divisor on this SoC). t0 is
+ * taken after the unhalt that starts the fetch, so what is measured is the
+ * stream's execution and not the halt/write-pointer handshake.
+ */
+static uint32_t
+op2_c3_timed_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
+    uint32_t w, uint32_t fenceDw0, uint32_t fenceVal0, uint32_t *ticks)
+{
+	uint64_t t0, now, deadline;
+	uint32_t landed = 0;
+
+	for (uint32_t i = 0; i < 4U; i++) {
+		ticks[i] = ~0U;
+	}
+
+	op2_flush_dcache((vm_offset_t)ring, A306_RB_BYTES);
+	op2_barrier();
+
+	op2_wr(gpu, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+	IODelay(100);
+	op2_barrier();
+	op2_wr(gpu, AXXX_CP_RB_WPTR, w);
+	IODelay(100);
+	op2_barrier();
+	op2_wr(gpu, AXXX_CP_ME_CNTL, 0);
+	t0 = mach_absolute_time();
+
+	/*
+	 * 200 ms is a cap, not a wait. The loop exits on the sample that first
+	 * sees F3, so the reported number is the fence's own latency plus one
+	 * dcache invalidate -- not the poll period, and not the cap. A fence
+	 * that never lands reads as ~0 and is logged as MISSING, which is a
+	 * different line from "landed late".
+	 */
+	deadline = t0 + (19200ULL * 200ULL);
+
+	for (;;) {
+		op2_flush_dcache((vm_offset_t)st32, 512);
+		now = mach_absolute_time();
+		for (uint32_t i = 0; i < 4U; i++) {
+			if (ticks[i] == ~0U &&
+			    st32[fenceDw0 + i] == fenceVal0 + i) {
+				ticks[i] = (uint32_t)(now - t0);
+			}
+		}
+		if (ticks[3] != ~0U || now >= deadline) {
+			break;
+		}
+	}
+
+	op2_flush_dcache((vm_offset_t)st32, 512);
+	for (uint32_t i = 0; i < 4U; i++) {
+		if (st32[fenceDw0 + i] == fenceVal0 + i) {
+			landed++;
+		}
+	}
+	return landed;
+}
+
 /* Count what the GPU changed in one window, and find the first red dword. */
 static void
 op2_c3_sysmem_scan(const uint32_t *buf, uint32_t dwords, uint32_t *hits,
@@ -4524,8 +4728,12 @@ OP2GPU8916::drawSysmem(void)
 	 *                       question has to be asked another way.
 	 *
 	 * Fence dwords 80..83, a band nothing else uses.
+	 *
+	 * b349: NOT RUN. See A306_D4_RUN_CALIB -- this block wedges the CP, and
+	 * it sits in front of the canary, so leaving it in would make the b349
+	 * measurement start on a dead ME and report that as a dead pipe.
 	 */
-	{
+	if (A306_D4_RUN_CALIB) {
 		const uint32_t fenceDw0 = 80U;
 		const uint32_t fenceVal0 = A306_D4_BASE + 300U;
 		const uint32_t calibDw = 1000U;
@@ -4661,6 +4869,159 @@ OP2GPU8916::drawSysmem(void)
 			    op2_rd(fGPU, AXXX_CP_ME_CNTL));
 			return false;
 		}
+	}
+
+	/*
+	 * b350 -- the drain probe, and the one register b349 said to look at.
+	 *
+	 * b349 established the instrument: a second draw is a pipe-drain probe.
+	 * If its F2 lands, the first draw drained; if it blocks, the first draw
+	 * is still in the pipe. Two boots agreed, and the vertex count was
+	 * swapped between them without changing the outcome -- so what blocks
+	 * is the second draw, always, and `fences 4/4` means "accepted and
+	 * never retired" rather than "finished".
+	 *
+	 * b350 applies that instrument to the one defect static comparison
+	 * found: SP_VS_CTRL_REG1.INITIALOUTSTANDING was 0 while
+	 * VFD_CONTROL_0.TOTALATTRTOVS said 1. The vertex fetch had an input
+	 * component to deliver and the shader processor had no outstanding
+	 * input slot to deliver it into. See A306_VS_TOTAL_IN.
+	 *
+	 * Both runs are one vertex and carry the same state; the only thing
+	 * that changed from b349 is that register. Run 0 is the draw, run 1 is
+	 * the probe.
+	 *
+	 *   run 1 lands 4/4   the pipe drained draw 0. The hang was the input
+	 *                     handshake, the vertex path is alive, and the next
+	 *                     question is why no fragment reaches the RB --
+	 *                     a much smaller question, asked with a working
+	 *                     pipe for the first time.
+	 *   run 1 stops at F2  the input handshake was not it. The probe then
+	 *                     reports the same 2/4 as b349, and the witness
+	 *                     sample below says whether the CP's busy bits are
+	 *                     the only thing that moved.
+	 *
+	 * Fence bands 64..67 and 68..71, inside the 96 dwords the status page
+	 * pre-fills and clear of every other band this file uses.
+	 */
+	{
+		static const uint32_t kCount[2] = { 1U, 1U };
+		static const uint32_t kDw0[2] = { 64U, 68U };
+		uint32_t hits, redAt, firstOff, firstVal;
+
+		for (uint32_t r = 0; r < 2U; r++) {
+			uint32_t ticks[4];
+			uint32_t fenceDw0 = kDw0[r];
+			uint32_t fenceVal0 = A306_D4_BASE + 400U + r * 4U;
+			uint32_t landed, w, idle, start, rpBefore, rpAfter;
+
+			op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+			IODelay(100);
+			op2_barrier();
+			idle = op2_gpu_idle(fGPU, 100);
+
+			start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
+			if (start == ~0U) {
+				IOLog("OP2 GPU8916 C3Y: b349 run %u: no room "
+				    "in the ring - stopping\n", r);
+				break;
+			}
+
+			w = op2_c3_sysmem_stream(ring + start, statusPhys, r,
+			    kCount[r], tgtBase, fenceDw0, fenceVal0);
+
+			landed = op2_c3_timed_run(fGPU, st32, ring, start + w,
+			    fenceDw0, fenceVal0, ticks);
+			rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+
+			/*
+			 * Ticks, not microseconds: 19,200 ticks per ms means
+			 * one tick is 52.1 ns, and the log carries the raw
+			 * count so a reader can see the timebase's real
+			 * resolution instead of a rounded conversion.
+			 */
+			IOLog("OP2 GPU8916 C3Y: b350 run %u (%s): %u vertices "
+			    "fences %u/4 rptr %u->%u w=%u me=0x%08x\n",
+			    r, (r == 0U) ? "draw" : "probe", kCount[r],
+			    landed, rpBefore, rpAfter, w,
+			    op2_rd(fGPU, AXXX_CP_ME_CNTL));
+			/*
+			 * A fence that never landed is ~0U, and a subtraction
+			 * across that would print a huge number that reads as
+			 * "very slow" when it means "never". Every one of these
+			 * is printed as a signed tick count with -1 for absent,
+			 * so no line in this log can be misread in the one
+			 * direction that matters.
+			 */
+			{
+				int32_t t0 = (ticks[0] == ~0U) ? -1 :
+				    (int32_t)ticks[0];
+				int32_t t1 = (ticks[1] == ~0U) ? -1 :
+				    (int32_t)ticks[1];
+				int32_t t2 = (ticks[2] == ~0U) ? -1 :
+				    (int32_t)ticks[2];
+				int32_t t3 = (ticks[3] == ~0U) ? -1 :
+				    (int32_t)ticks[3];
+				int32_t d21 = (t1 < 0 || t2 < 0) ? -1 : (t2 - t1);
+				int32_t d32 = (t2 < 0 || t3 < 0) ? -1 : (t3 - t2);
+
+				IOLog("OP2 GPU8916 C3Y: b350 run %u: t(F0)=%d "
+				    "t(F1)=%d t(F2)=%d t(F3)=%d ticks "
+				    "(f2-f1=%d f3-f2=%d) idle=%u\n", r,
+				    t0, t1, t2, t3, d21, d32, idle);
+			}
+
+			if (landed != 4U) {
+				/*
+				 * b350 -- the witness, taken in the blocked
+				 * state rather than during a healthy draw.
+				 *
+				 * b346 sampled these bits while a draw was in
+				 * flight and got zero, which was ambiguous
+				 * until b349: a blocked submission is a state
+				 * in which the pipe is provably holding work,
+				 * so silence here is not "the pipe is idle",
+				 * it is "these bits do not report the pipe".
+				 * 2,000 reads, no packets, no delays.
+				 */
+				uint32_t pipeOr = 0, cpOr = 0;
+
+				for (uint32_t i = 0; i < 2000U; i++) {
+					uint32_t st = op2_rd(fGPU,
+					    A3XX_RBBM_STATUS);
+
+					pipeOr |= st & A306_RBBM_PIPE_BUSY;
+					cpOr |= st & A306_RBBM_CP_BUSY;
+				}
+				IOLog("OP2 GPU8916 C3Y: b350 run %u: not "
+				    "4/4 - fault=0x%08x int0=0x%08x "
+				    "ahb=0x%08x rbbm=0x%08x\n", r,
+				    op2_rd(fGPU, A3XX_CP_HW_FAULT),
+				    op2_rd(fGPU, A3XX_RBBM_INT_0_STATUS),
+				    op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS),
+				    op2_rd(fGPU, A3XX_RBBM_STATUS));
+				IOLog("OP2 GPU8916 C3Y: b350 run %u: witness "
+				    "2000 samples, pipe_busy_or=0x%05x "
+				    "cp_busy_or=0x%05x\n", r, pipeOr >> 15,
+				    cpOr);
+			}
+		}
+
+		/*
+		 * The target is scanned once, after both, because a pixel is
+		 * not what this boot is asking about -- but if one appeared,
+		 * the probe result has to be read knowing the draw reached the
+		 * RB, so it is logged rather than assumed absent.
+		 */
+		op2_flush_dcache((vm_offset_t)lad, A306_D4_TGT_STRIDE);
+		op2_c3_sysmem_scan(lad, A306_D4_WINDOW_DW, &hits, &redAt,
+		    &firstOff, &firstVal);
+		IOLog("OP2 GPU8916 C3Y: b350 target after two draws: "
+		    "changed %u red %d%s%u=0x%08x\n", hits,
+		    (redAt == ~0U) ? -1 : (int)redAt,
+		    (hits != 0U) ? " first " : "",
+		    (hits != 0U) ? firstOff : 0U,
+		    (hits != 0U) ? firstVal : 0U);
 	}
 
 	IOLog("OP2 GPU8916 C3Y: ladder: %u steps, targets 0x%08x + %u KiB "
