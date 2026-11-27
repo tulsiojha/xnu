@@ -3468,7 +3468,13 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  *
  * Submission 1 = the ladder's 64 KiB window, submission 2 = the page draw.
  */
-#define A306_D4_RUN_LADDER      1
+/*
+ * b347 is a calibration boot: the question is whether the pipe busy bits in
+ * RBBM_STATUS can assert at all on this board, and a draw cannot answer it.
+ * With the ladder off, the calibration is submission two and the page draw
+ * third -- and the page draw's position does not matter here.
+ */
+#define A306_D4_RUN_LADDER      0
 /*
  * b336: NumIndices is passed explicitly rather than derived from `step`,
  * because the page draw reuses step A306_D4_STEPS-1 and needs a real vertex.
@@ -3659,7 +3665,7 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_DI_ONE_POINT_ALT       (1U | (2U << 6) | (1U << 14))
 
 static const char *const kOP2D4What[A306_D4_STEPS] = {
-	"b346: BIN_WIDTH + pipe witness",
+	"b348: calibration into the ladder buffer",
 };
 
 struct op2_c3_sysmem {
@@ -4493,6 +4499,105 @@ OP2GPU8916::drawSysmem(void)
 	 * confirmation's 60..63, and its own value band so it cannot be
 	 * mistaken for a step's.
 	 */
+	/*
+	 * b347 -- the calibration. No draw, no state, no shader.
+	 *
+	 * b346 measured `pipe_busy_or == 0` across 120,000 CPU samples while
+	 * the CP's own busy bits asserted, which is consistent with "the pipe
+	 * never executes" and equally consistent with "VBIF_BUSY / TSE_BUSY /
+	 * RAS_BUSY / RB_BUSY are inert on a306". Those are different
+	 * conclusions with different next steps, and b346 cannot separate
+	 * them. This can.
+	 *
+	 * The stream is nothing but CP_MEM_WRITE -- 2,048 dwords, back to
+	 * back, 8 KiB of bus traffic with no front end involved. CP_MEM_WRITE
+	 * takes a 32-bit byte address and N data dwords (header count = N+1),
+	 * so two packets carry it.
+	 *
+	 *   VBIF_BUSY asserts   the bit works. Its silence during a draw then
+	 *                       means the 3D path never touched memory, and
+	 *                       "no primitive is produced" becomes the working
+	 *                       conclusion -- with an instrument that has
+	 *                       passed its own control.
+	 *   VBIF_BUSY stays 0   the four pipe bits are inert here and b346's
+	 *                       result is withdrawn, not confirmed. The
+	 *                       question has to be asked another way.
+	 *
+	 * Fence dwords 80..83, a band nothing else uses.
+	 */
+	{
+		const uint32_t fenceDw0 = 80U;
+		const uint32_t fenceVal0 = A306_D4_BASE + 300U;
+		const uint32_t calibDw = 1000U;
+		const uint32_t chunk = 1024U;   /* one dword each: 3 ring dwords */
+		uint32_t w, idle, start, rpBefore, rpAfter, landed;
+
+		idle = op2_gpu_idle(fGPU, 100);
+		start = op2_gpu_ring_append(fGPU, 3200U, &rpBefore);
+		if (start == ~0U) {
+			IOLog("OP2 GPU8916 C3Y: b348 calibration: no room in "
+			    "the ring - not drawing\n");
+			return false;
+		}
+
+		/*
+		 * One dword per packet, 1,024 packets. The multi-dword form
+		 * is NOT used: adreno_pm4.xml declares CP_MEM_WRITE as
+		 * ADDR_LO, ADDR_HI, then data, while this board only ever
+		 * wrote the 32-bit form ([addr][value], count 2) and the
+		 * 64-bit form wrote 0 (stage C2). A long packet would have to
+		 * pick one of those layouts and could desynchronise the
+		 * stream -- which would make fences 0/4 mean "bad packet"
+		 * instead of "the bit is inert", the exact ambiguity this
+		 * boot exists to remove. Repeating the proven shape costs
+		 * ring space and nothing else.
+		 */
+		w = 0;
+		for (uint32_t i = 0; i < chunk; i++) {
+			/*
+			 * b348 -- into the ladder buffer, not the status
+			 * page. b347 wrote dwords 1000..2023 of a page that
+			 * is exactly 1024 dwords (PAGE_SIZE / 4), so 1,000
+			 * of its 1,024 writes were past the end of the
+			 * allocation: fences 0/4 and a wedged ME there
+			 * measure an out-of-bounds address, not the CP's
+			 * appetite for consecutive writes. The ladder buffer
+			 * is 64 KiB and the ladder is compiled out, so
+			 * dwords 1000..2023 of it are ours alone.
+			 */
+			w = op2_c3_fence(ring + start, w, tgtBase,
+			    calibDw + i, 0xca1b0000U + i);
+		}
+		for (uint32_t i = 0; i < 4U; i++) {
+			w = op2_c3_fence(ring + start, w, statusPhys,
+			    fenceDw0 + i, fenceVal0 + i);
+		}
+
+		IOLog("OP2 GPU8916 C3Y: b348 calibration: %u dwords of "
+		    "CP_MEM_WRITE, no draw, no state (idle=%u at=%u)\n", w,
+		    idle, start);
+
+		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
+		    fenceDw0, fenceVal0);
+		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+		op2_flush_dcache((vm_offset_t)fLadVirt, A306_D4_ALLOC);
+		{
+			uint32_t wrote = 0, firstGap = ~0U;
+
+			for (uint32_t i = 0; i < chunk; i++) {
+				if (lad[calibDw + i] == 0xca1b0000U + i) {
+					wrote++;
+				} else if (firstGap == ~0U) {
+					firstGap = i;
+				}
+			}
+			IOLog("OP2 GPU8916 C3Y: b348 calibration: fences "
+			    "%u/4 rptr %u->%u wrote %u/%u first gap %d\n",
+			    landed, rpBefore, rpAfter, wrote, chunk,
+			    (firstGap == ~0U) ? -1 : (int)firstGap);
+		}
+	}
+
 	{
 		const uint32_t canaryDw = A306_D4_CANARY_DW;
 		const uint32_t canaryVal = A306_D4_BASE + 100U;
