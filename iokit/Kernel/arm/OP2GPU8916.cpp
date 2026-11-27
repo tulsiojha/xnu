@@ -3233,7 +3233,7 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  * long enough to be seen, and since every vertex is the same point it cannot
  * change where the pixel lands.
  */
-#define A306_D4_MANY_POINTS     65536U
+#define A306_D4_MANY_POINTS     1024U
 /* Pipe-side busy bits: VBIF, TSE, RAS, RB (RBBM_STATUS 15..18). */
 #define A306_RBBM_PIPE_BUSY     ((1U << 15) | (1U << 16) | \
 				 (1U << 17) | (1U << 18))
@@ -3905,7 +3905,7 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  * With the ladder off, the calibration is submission two and the page draw
  * third -- and the page draw's position does not matter here.
  */
-#define A306_D4_RUN_LADDER      0
+#define A306_D4_RUN_LADDER      1
 /*
  * b349: the b348 calibration is compiled but NOT run.
  *
