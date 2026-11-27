@@ -386,6 +386,14 @@ static struct {
  * exactly that, and fd3_gmem.c:929 the same shape for its dummy draw).
  */
 #define CP_DRAW_INDX_OP             0x22U
+/*
+ * b362 -- CP_DRAW_INDX_2 (0x36) is the variant that carries its vertices in
+ * the ring instead of an index buffer: adreno_pm4.xml:769 gives it
+ * [VIZ_QUERY, vgt_draw_initiator, NUM_INDICES] "followed by NUM_INDICES
+ * indices". fd3 uses it for the one draw in its clear path that needs no
+ * vertex shader at all (fd3_gmem.c:283).
+ */
+#define CP_DRAW_INDX_2_OP           0x36U
 
 /*
  * The value the GPU writes. Not 0 and not 0xffffffff: the ring is pre-filled
@@ -1404,6 +1412,34 @@ OP2GPU8916::verifyBlock(void)
  * note inside hwInit() before turning it back on.
  */
 #define A306_RUN_RECON  0
+
+/*
+ * b361 ran GRAS_SC_CONTROL and the rest of fd3_emit_restore's unwritten set on
+ * two agreeing boots: both runs silent, 4/4 fences, me=0. Kept, switched off,
+ * because it is the boot that closed the fragment-side register list.
+ */
+#define A306_RUN_B361   0
+/*
+ * b362: fd3's immediate-mode rectlist, the one draw in the reference that needs
+ * no vertex shader. See A306_DI_RECTLIST_IMM.
+ *
+ * Result, two agreeing boots: both runs silent, 4/4 fences, me=0. So the vertex
+ * shader is not required to reproduce the failure -- the fragment dies at
+ * primitive setup or later, and the entire VS/VPC hypothesis space is closed.
+ */
+#define A306_RUN_B362   0
+/*
+ * b363 tried to prove the target reachable with a stream of seven consecutive
+ * CP_MEM_WRITEs. The CP ate all 21 dwords and wedged (me=0x20000000, fences
+ * 0/4), which is b347/b348's documented mem-write burst -- the boot measured a
+ * dead CP, not the buffer. b364 does the same thing as ONE write inside the
+ * proven 144-dword stream.
+ */
+#define A306_RUN_B363   0
+/*
+ * b364: is the target buffer reachable by the GPU?
+ */
+#define A306_RUN_B364   1
 
 bool
 OP2GPU8916::hwInit(void)
@@ -3229,6 +3265,56 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  * for every draw it builds.
  */
 #define A306_DI_ONE_POINT       (9U | (2U << 6) | (1U << 14))
+/*
+ * b362 -- fd3's immediate-mode rectlist, the one draw in the reference that
+ * needs no vertex shader, no constant file, no VFD fetch and no index buffer
+ * (fd3_gmem.c:283-291, `fd3_emit_tile_mem2gmem`, the clear it uses to write
+ * memory):
+ *
+ *     OUT_PKT3(ring, CP_DRAW_INDX_2, 5);
+ *     OUT_RING(ring, 0x00000000);            viz query info
+ *     OUT_RING(ring, DRAW(DI_PT_RECTLIST, DI_SRC_SEL_IMMEDIATE,
+ *                         INDEX_SIZE_32_BIT, IGNORE_VISIBILITY, 0));
+ *     OUT_RING(ring, 2);                     NumIndices
+ *     OUT_RING(ring, 2);
+ *     OUT_RING(ring, 1);
+ *
+ * with VFD_INDEX_MIN 0 / VFD_INDEX_MAX 2 and a 1:1 viewport under
+ * GRAS_CL_CLIP_CNTL 0x003b0000 -- all of which this stream already has, apart
+ * from the index bound.
+ *
+ * The fields, from adreno_pm4.xml:718 and :769: PRIM_TYPE 8 = DI_PT_RECTLIST,
+ * SOURCE_SELECT 1 = DI_SRC_SEL_IMMEDIATE (bits 6..7), INDEX_SIZE 1 =
+ * INDEX_SIZE_32_BIT (bit 11), VIS_CULL 0 = IGNORE_VISIBILITY, NUM_INSTANCES 0,
+ * and bit 14 PRE_DRAW_INITIATOR_ENABLE, which DRAW() sets on every draw it
+ * builds (b345 measured that on the point: 9|2<<6|1<<14 = 0x4089). So the
+ * constant is 8|1<<6|1<<11|1<<14 = 0x4848.
+ *
+ * Why this instrument and not another register: b361 closed the last field
+ * that could route a fragment away from the RB, and the timing arithmetic says
+ * the rasteriser produces none -- 65,536 points of 4092 px is 268 million
+ * fragments, which cannot cost the 131,229 ticks b357 measured (51x more than
+ * the whole submission). The vertex shader runs; nothing downstream of it does.
+ * This draw removes the vertex shader from the experiment completely, so it
+ * splits "the VS/VPC position handoff is broken" from "GRAS or the RB cannot
+ * produce a fragment at all" in one boot.
+ */
+#define A306_DI_RECTLIST_IMM    (8U | (1U << 6) | (1U << 11) | (1U << 14))
+/*
+ * The two rectlist runs, carried in the `numIdx` argument of
+ * op2_c3_sysmem_stream, which already uses A306_D4_NO_DRAW (~0) as a "no draw"
+ * sentinel. Overloading `step` instead would collide with the page draw, which
+ * picks its own step from gOP2C3Y.firstPixel.
+ *
+ *   A306_D4_RECT_FD3   fd3's exact clear: NumIndices 2, indices 2 and 1,
+ *                      VFD_INDEX_MAX 2, window scissor (0,1)-(0,1). Writes
+ *                      one pixel -- dword 64 of a 64-dword-pitch target.
+ *   A306_D4_RECT_FULL  the same mechanism scaled to the target: indices 64
+ *                      and 64, VFD_INDEX_MAX 64, full window scissor.
+ */
+#define A306_D4_RECT_FD3        (~1U)
+#define A306_D4_RECT_FULL       (~2U)
+
 
 struct op2_c3_point {
 	bool     ran;
@@ -4072,6 +4158,25 @@ struct op2_c3_sysmem {
 } gOP2C3Y;
 
 /*
+ * b364 -- where to put one CP_MEM_WRITE inside the drawing submission, in
+ * dwords from the target base. ~0 means "no probe".
+ *
+ * b363 tried to prove the target reachable by emitting three target writes and
+ * four status-page fences as a stream of seven consecutive CP_MEM_WRITEs. The
+ * CP consumed all 21 dwords (`rptr 98->119`, exactly `w`) and then wedged:
+ * `me=0x20000000`, `fences 0/4`, and the page draw behind it could not even be
+ * submitted (`rptr 144->144`, `idle=0`). That is b347/b348's documented failure
+ * -- a long run of nothing but mem writes wedges the ME -- reproduced by
+ * ignoring this file's own rule ("keep probes short and mixed").
+ *
+ * So the probe becomes ONE write, placed inside the full 144-dword mixed
+ * stream that b362 ran 4/4 twice. It costs three dwords and cannot become a
+ * burst, and the submission it rides in is the one shape this driver has
+ * repeatedly proved it can run.
+ */
+static uint32_t gOP2C3TargetProbeDw = ~0U;
+
+/*
  * Wait for the CP to be idle, not merely halted.
  *
  * b316's first rung landed zero fences -- not even the one before the draw --
@@ -4331,43 +4436,31 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * this changes nothing about their reading.
 		 */
 		/*
-		 * b360 -- two geometries, one boot.
+		 * b361 -- the geometry is fixed at fd3's clear pass for both
+		 * runs; `step` selects a register group instead (see the b361
+		 * group below). b360 showed the clear-pass geometry alone is
+		 * not enough, so it becomes the most permissive base this
+		 * driver has and every later run builds on it.
 		 *
-		 *   step 0   fd3's clear-pass geometry: 1:1 viewport, clip
-		 *            off, perspective divide off. The vertex shader's
-		 *            (0.5, 0.5) is used as a window coordinate
-		 *            directly, so a degenerate w cannot kill it.
-		 *   step 1   the 31.5/32 viewport every boot since b325 has
-		 *            used, unchanged -- the control, in the same boot,
-		 *            with the same constants and the same target.
-		 *
-		 * Both put the point on pixel 0's neighbourhood (pixel 0 and
-		 * pixel 47 respectively), so neither depends on the other's
-		 * arithmetic and a silent run means "no fragment", not "wrong
-		 * pixel".
+		 * The vertex shader's (0.5, 0.5) is used as a window
+		 * coordinate directly: a degenerate w cannot kill the
+		 * primitive, and a 4092 px point covers the whole 64x64
+		 * target from anywhere inside it.
 		 */
-		const uint32_t vpOld[6] = {
-			A306_D4_HALF, 0x42000000U,   /* XOFFSET 31.5, XSCALE  32 */
-			A306_D4_HALF, 0x42000000U,   /* YOFFSET 31.5, YSCALE  32 */
-			0x3f000000U, 0x3f000000U,    /* ZOFFSET/ZSCALE 0.5 */
-		};
 		const uint32_t vpOne[6] = {
 			A306_D4_ZERO_F, A306_D4_ONE_F,
 			A306_D4_ZERO_F, A306_D4_ONE_F,
 			A306_D4_ZERO_F, A306_D4_ONE_F,
 		};
-		const uint32_t clip = (step == 0U) ?
-		    A306_D4_CLIP_CLEARPASS : 0U;
+		const uint32_t clip = A306_D4_CLIP_CLEARPASS;
 
-		w = op2_c3_type0(ring, w, 0x2048U,
-		    (step == 0U) ? vpOne : vpOld, 6);
+		w = op2_c3_type0(ring, w, 0x2048U, vpOne, 6);
 		/*
 		 * b360: GRAS_CL_CLIP_CNTL, which this file had never written
 		 * -- not in the C3 stream, not at init. fd3 writes it per draw
 		 * from the rasterizer state (fd3_emit_state) and resets it to 0
 		 * in fd3_emit_restore, so 0 is the value for an ordinary draw
-		 * and 0x003b0000 is the value for a clear. Writing it in both
-		 * runs also removes the reset value from the experiment.
+		 * and 0x003b0000 is the value for a clear.
 		 */
 		w = op2_c3_type0(ring, w, 0x2040U, &clip, 1);
 	}
@@ -4414,7 +4507,16 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * from b360 on: they are fd3's per-draw state and they cost 4 dwords.
 	 */
 	{
-		const uint32_t v[2] = { 0U, 0x003f003fU };
+		/*
+		 * b362 -- fd3's clear pass clears one pixel per draw, so its
+		 * window scissor is the single pixel TL(0,1) BR(0,1)
+		 * (fd3_gmem.c:255-261). The rectlist run that copies that
+		 * clear verbatim keeps its scissor; every other run keeps the
+		 * full target, as since b360.
+		 */
+		const uint32_t vFull[2] = { 0U, 0x003f003fU };
+		const uint32_t vOne[2] = { 0x00010000U, 0x00010000U };
+		const uint32_t *v = (numIdx == A306_D4_RECT_FD3) ? vOne : vFull;
 		const uint32_t woff = 0U;
 
 		w = op2_c3_type0(ring, w, 0x2079U, v, 2);
@@ -4499,6 +4601,78 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_type0(ring, w, 0x2104U, zsa, 1);   /* STENCIL_CONTROL */
 		w = op2_c3_type0(ring, w, 0x2108U, zsa, 2);   /* STENCILREFMASK  */
 		w = op2_c3_type0(ring, w, 0x2114U, zclamp, 2);/* Z_CLAMP_MIN/MAX */
+	}
+
+	/*
+	 * b361 run 0 -- GRAS_SC_CONTROL (0x2072), one register.
+	 *
+	 * This is the prime suspect left, and it is a single field that no
+	 * experiment in this file has ever touched. GRAS_SC_CONTROL carries
+	 *
+	 *   RENDER_MODE   bits 4..7   RB_RENDERING_PASS(0) | RB_TILING_PASS(1)
+	 *                             | RB_RESOLVE_PASS(2)   (adreno_common.xml)
+	 *   MSAA_SAMPLES  bits 8..11
+	 *   RASTER_MODE   bits 12..15
+	 *
+	 * fd3 writes it on every batch -- RENDER_MODE(RB_RENDERING_PASS) |
+	 * MSAA_SAMPLES(MSAA_ONE) | RASTER_MODE(0) in fd3_emit_restore
+	 * (fd3_emit.c:850), and again on each side of its binning pass
+	 * (fd3_gmem.c:645, :893). The C3 stream has never written it, so every
+	 * draw this project has submitted ran with the hardware's reset value
+	 * of RENDER_MODE.
+	 *
+	 * If that reset value is RB_TILING_PASS, GRAS hands fragments to the
+	 * binning path instead of to the RB: no binning pass was ever run, no
+	 * bin data exists, and the render target is never written -- while the
+	 * draw still retires, the pipe still executes every vertex, and every
+	 * fence still lands. That is a complete explanation of b319-b360 and
+	 * it costs three dwords to test.
+	 */
+	{
+		const uint32_t sc = 0U;   /* RENDERING_PASS | MSAA_ONE | RASTER_MODE 0 */
+
+		w = op2_c3_type0(ring, w, 0x2072U, &sc, 1);
+	}
+
+	/*
+	 * b361 run 1 -- the rest of fd3_emit_restore's set that this stream has
+	 * never written.
+	 *
+	 * Not a hypothesis, an assumption being closed: every one of these is a
+	 * register fd3 writes on every batch and this file has never written,
+	 * so each has been running on its reset value since b313 and the file
+	 * has quietly assumed that value was benign. They are grouped because
+	 * none of them is individually likely -- GRAS_SU_MODE_CONTROL's cull
+	 * bits do not apply to a point, RB_BLEND_RED is only read when blending
+	 * is on, and the rest are 0 -- and because run 0 has already isolated
+	 * the one that is likely.
+	 *
+	 *   GRAS_CL_GB_CLIP_ADJ     0x2044  0     (fd3_emit.c:861)
+	 *   GRAS_SU_MODE_CONTROL    0x2070  0     cull off, poly offset off
+	 *   GRAS_SU_POLY_OFFSET_*   0x206c  0, 0
+	 *   PC_VERTEX_REUSE_BLOCK   0x21ea  0x0b  (fd3_emit.c:848)
+	 *   PC_RESTART_INDEX        0x21ed  0xffffffff
+	 *   PC_VSTREAM_CONTROL      0x21e4  0
+	 *   RB_BLEND_RED..ALPHA     0x20e4  0, 0, 0, 0x3f8000ff
+	 *   HLSQ_CONST_*PRESV_RANGE 0x2206  0, 0
+	 *   VPC_VARY_CYLWRAP_0/1    0x228a  0, 0
+	 */
+	if (step >= 1U) {
+		const uint32_t zero = 0U;
+		const uint32_t one[2] = { 0U, 0U };
+		const uint32_t reuse = 0x0000000bU;
+		const uint32_t restart = 0xffffffffU;
+		const uint32_t blend[4] = { 0U, 0U, 0U, 0x3f8000ffU };
+
+		w = op2_c3_type0(ring, w, 0x2044U, &zero, 1);
+		w = op2_c3_type0(ring, w, 0x2070U, &zero, 1);
+		w = op2_c3_type0(ring, w, 0x206cU, one, 2);
+		w = op2_c3_type0(ring, w, 0x21eaU, &reuse, 1);
+		w = op2_c3_type0(ring, w, 0x21edU, &restart, 1);
+		w = op2_c3_type0(ring, w, 0x21e4U, &zero, 1);
+		w = op2_c3_type0(ring, w, 0x20e4U, blend, 4);
+		w = op2_c3_type0(ring, w, 0x2206U, one, 2);
+		w = op2_c3_type0(ring, w, 0x228aU, one, 2);
 	}
 
 	/*
@@ -4589,17 +4763,15 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * small to cover a pixel" from everything else.
 		 */
 		/*
-		 * b360 -- step 0 gets the MAX point, 4092 px.
+		 * b361 -- the MAX point, 4092 px, unconditionally.
 		 *
-		 * b359 ran the 4092 px point together with the window scissor and
-		 * the sentinels and got nothing, which rules out coverage as the
-		 * reason a fragment is missing: a point that covers all 4,096
-		 * pixels of the target cannot fail to cover pixel 0. Keeping the
-		 * MAX for the clear-pass run means the run tests the transform
-		 * and nothing else. Step 1 keeps fd3's per-draw 1.0 px so the
-		 * control stays comparable with every boot since b338.
+		 * b359 ran it and got nothing, which ruled out coverage: a point
+		 * that covers all 4,096 pixels of a 64x64 target cannot fail to
+		 * cover pixel 0. Keeping it means no run in this file can be
+		 * silent for the reason "the point was too small", which is a
+		 * reading this project has already paid for twice (b338, b341).
 		 */
-		const uint32_t ptSize = (step == 0U) ? 0x0000ffc0U : 0x00000010U;
+		const uint32_t ptSize = 0x0000ffc0U;
 		const uint32_t pt[2] = { 0xffc00010U, ptSize };
 
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &out, 1);
@@ -4639,7 +4811,18 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * That makes the vertex path, not the draw packet, the place to
 		 * look, and 0 is the value to keep while looking.
 		 */
-		const uint32_t idxMax = 0U;
+		/*
+		 * b362 -- the rectlist's indices are 2 and 1, so the bound
+		 * has to admit them. fd3 writes VFD_INDEX_MIN 0 / VFD_INDEX_MAX
+		 * 2 for exactly that draw (fd3_gmem.c:238-241), which is the
+		 * only place in the reference where the bound is not the
+		 * draw's own vertex count -- it is the largest index the
+		 * immediate payload names. A one-vertex auto-indexed point
+		 * uses index 0, so 0 stays right for every other run.
+		 */
+		const uint32_t idxMax =
+		    (numIdx == A306_D4_RECT_FD3) ? 2U :
+		    (numIdx == A306_D4_RECT_FULL) ? A306_TGT_W : 0U;
 		const uint32_t idx[4] = { 0U, idxMax, 0U, 0U };
 		const uint32_t fet[2] = { A306_D4_VFD_FETCH, statusPhys };
 		const uint32_t dec = A306_D4_VFD_DECODE;
@@ -4709,6 +4892,23 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 
 	/* F1 -- the state retired. If this is missing, F0 named the innocent. */
 	w = op2_c3_fence(ring, w, statusPhys, f1Dw, f1Val);
+
+	/*
+	 * b364 -- the target-reachability probe: ONE CP_MEM_WRITE into the
+	 * render target, here, between F1 and the flush. Everything before
+	 * this is state and everything after is the draw, so it is a single
+	 * mem write inside a mixed stream rather than a burst (see
+	 * gOP2C3TargetProbeDw for why that distinction cost a boot).
+	 *
+	 * If this dword reads back as 0xdeadbe01 the target's physical
+	 * address is reachable and the scan is honest -- which after b362 is
+	 * the assumption carrying the whole conclusion. If it does not, the
+	 * buffer is the fault and no further register work can find it.
+	 */
+	if (gOP2C3TargetProbeDw != ~0U) {
+		w = op2_c3_fence(ring, w, tgtPhys, gOP2C3TargetProbeDw,
+		    0xdeadbe01U);
+	}
 
 	/*
 	 * The HLSQ flush, immediately before every draw -- which is what fd3
@@ -4782,6 +4982,31 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 */
 	if (numIdx == A306_D4_NO_DRAW) {
 		/* no CP_DRAW_INDX -- see above */
+	} else if (numIdx == A306_D4_RECT_FD3 ||
+	    numIdx == A306_D4_RECT_FULL) {
+		/*
+		 * b362 -- fd3's immediate-mode rectlist, five payload dwords
+		 * (fd3_gmem.c:283-291). The vertices are the two indices; for
+		 * DI_PT_RECTLIST with DI_SRC_SEL_IMMEDIATE the pair is the
+		 * rectangle's extent, so (2,1) is fd3's own 2x1 clear rect
+		 * and (64,64) covers the whole target.
+		 *
+		 * This draw needs no vertex shader, no constant file and no
+		 * VFD fetch, which is the point of it: if it writes, the
+		 * fragment path from GRAS to memory is sound and the fault is
+		 * the VS/VPC position handoff; if it is silent too, nothing in
+		 * this driver can produce a fragment and the target/state is
+		 * wrong in a way no register comparison found.
+		 */
+		const uint32_t ext = (numIdx == A306_D4_RECT_FD3) ?
+		    1U : A306_TGT_H;
+
+		ring[w++] = cp_type3_packet(CP_DRAW_INDX_2_OP, 5);
+		ring[w++] = 0U;                 /* viz query info      */
+		ring[w++] = A306_DI_RECTLIST_IMM;
+		ring[w++] = 2U;                 /* NumIndices          */
+		ring[w++] = ext;                /* rect width          */
+		ring[w++] = ext;                /* rect height         */
 	} else {
 		/* The draw: auto-indexed, three payload dwords. */
 		ring[w++] = cp_type3_packet(CP_DRAW_INDX_OP, 3);
@@ -5369,58 +5594,308 @@ OP2GPU8916::drawSysmem(void)
 	 * Fence bands 64..67 and 68..71, inside the 96 dwords the status page
 	 * pre-fills and clear of every other band this file uses.
 	 */
-	{
+	if (A306_RUN_B364) {
 		/*
-		 * b360 -- the clear-pass geometry, and what b359 left.
+		 * b364 -- is the render target reachable by the GPU at all?
 		 *
-		 * b359 spent one boot on three submissions and both boots
-		 * agreed: BUF_BASE packed, BUF_BASE raw, and raw plus the
-		 * window scissor, both regid sentinels and a 4092 px point --
-		 * all silent, 4/4 fences, `changed 0`. Four hypotheses gone:
-		 * the address (packed would have been the first write to a
-		 * target this project ever saw), the window scissor, the
-		 * sentinels, and coverage -- a point that covers all 4,096
-		 * pixels of a 64x64 target cannot miss pixel 0.
+		 * Every fence this project has ever used writes into the
+		 * *status page*. Not one has ever written into the render
+		 * target. So "the GPU can write memory" is proved for exactly
+		 * one 4 KiB buffer, and `changed 0` on the target has always
+		 * been read as "the rasteriser produced nothing" -- which
+		 * assumes the target's physical address is reachable and that
+		 * the scan reads what the GPU wrote. Neither has been
+		 * measured, and after b362 that assumption carries the whole
+		 * conclusion: the vertex shader is not needed, the register
+		 * set is mechanically complete against fd3, and the values
+		 * match.
 		 *
-		 * What is left is exactly two possibilities, and they are
-		 * different bugs: no fragment is produced, or the RB discards
-		 * every fragment it is handed. fd3's clear pass is the one draw
-		 * in fd3 that cannot depend on a vertex shader, and it
-		 * configures the front end to stop transforming anything (see
-		 * A306_D4_CLIP_CLEARPASS). That is the question; the five
-		 * registers written unconditionally above (GRAS_CL_CLIP_CNTL,
-		 * RB_DEPTH_CONTROL, RB_STENCIL_CONTROL, RB_STENCILREFMASK,
-		 * RB_Z_CLAMP) remove the other half of the ambiguity, because
-		 * none of them had ever been written by this stream and a
-		 * hostile reset value in any of them kills every fragment at
-		 * the RB without a trace.
+		 * b363 tried this with seven consecutive CP_MEM_WRITEs and
+		 * wedged the ME after the CP had consumed all 21 dwords
+		 * (`rptr 98->119`, `me=0x20000000`, `fences 0/4`, and the page
+		 * draw behind it could not be submitted). That is b347/b348's
+		 * mem-write burst, i.e. the boot measured a dead CP. So the
+		 * probe is now ONE write, emitted by the stream itself between
+		 * F1 and the flush, inside the same 144-dword mixed submission
+		 * that b362 ran 4/4 twice.
 		 *
-		 * Two submissions, one point each, each with its own scan of
-		 * its own freshly pattern-filled window:
+		 *   run 0  probe dword 0 of the target
+		 *   run 1  probe dword 16383, the last dword of the 64 KiB
+		 *          window, so a write that lands at the wrong *end* of
+		 *          the buffer is distinguishable from one that lands
+		 *          nowhere
 		 *
-		 *   run 0 fills the target   the rasteriser and the RB accept
-		 *                            fragments. The fault was upstream in
-		 *                            the transform or the divide -- c0,
-		 *                            the constant file, or the viewport.
-		 *   both silent              a fragment at window (0.5, 0.5)
-		 *                            with clipping off, depth and stencil
-		 *                            explicitly off, a 4092 px point and a
-		 *                            valid target writes nothing. The RB
-		 *                            receives nothing, and PA/SU primitive
-		 *                            setup is the next subject.
-		 *   run 1 fills the target   the control is not a control: the
-		 *                            31.5/32 geometry worked all along.
+		 * Both runs draw fd3's rectlist as well, so each is a complete
+		 * b362 run plus one dword: if the probe lands and the draw
+		 * still does not, the two facts are from the same submission.
+		 *
+		 *   probe misses  THE TARGET IS NOT REACHABLE. Every
+		 *                 `changed 0` since b319 is downstream of the
+		 *                 buffer, not the pipe; re-allocate the target
+		 *                 instead of touching another register.
+		 *   probe lands   the buffer and the scan are honest and the
+		 *                 RB specifically writes nothing. The fault is
+		 *                 in the RB's write path; next instrument is
+		 *                 RB_COPY (0x20ec).
+		 *
+		 * Both boots must agree.
+		 */
+		static const uint32_t kDw0[2] = { 64U, 68U };
+		static const uint32_t kProbeDw[2] = { 0U,
+		    A306_D4_WINDOW_DW - 1U };
+		uint32_t hits, redAt, firstOff, firstVal;
+
+		IOLog("OP2 GPU8916 C3Y: b364: is the TARGET reachable? one "
+		    "CP_MEM_WRITE inside the proven 144-dword stream, at dw 0 "
+		    "(run 0) and dw %u (run 1), value 0xdeadbe01. The first "
+		    "time any fence has not gone to the status page. "
+		    "tgtPhys=0x%08x me_init=%u\n",
+		    A306_D4_WINDOW_DW - 1U, tgtBase, A306_RUN_ME_INIT);
+
+		for (uint32_t r = 0; r < 2U; r++) {
+			uint32_t ticks[4];
+			uint32_t fenceDw0 = kDw0[r];
+			uint32_t fenceVal0 = A306_D4_BASE + 400U + r * 4U;
+			uint32_t landed, w, idle, start, rpBefore, rpAfter;
+
+			op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+			IODelay(100);
+			op2_barrier();
+			idle = op2_gpu_idle(fGPU, 100);
+
+			for (uint32_t i = 0; i < A306_D4_WINDOW_DW; i++) {
+				lad[i] = A306_TGT_PATTERN;
+			}
+			op2_flush_dcache((vm_offset_t)lad, A306_D4_TGT_STRIDE);
+			op2_barrier();
+
+			start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
+			if (start == ~0U) {
+				IOLog("OP2 GPU8916 C3Y: b364 run %u: no room "
+				    "in the ring - stopping\n", r);
+				break;
+			}
+
+			gOP2C3TargetProbeDw = kProbeDw[r];
+			w = op2_c3_sysmem_stream(ring + start, statusPhys,
+			    1U, A306_D4_RECT_FD3, tgtBase, fenceDw0,
+			    fenceVal0);
+			gOP2C3TargetProbeDw = ~0U;
+
+			landed = op2_c3_timed_run(fGPU, st32, ring, start + w,
+			    fenceDw0, fenceVal0, ticks);
+			rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+
+			IOLog("OP2 GPU8916 C3Y: b364 run %u (probe dw %u): "
+			    "fences %u/4 rptr %u->%u w=%u me=0x%08x\n",
+			    r, kProbeDw[r], landed, rpBefore, rpAfter, w,
+			    op2_rd(fGPU, AXXX_CP_ME_CNTL));
+
+			op2_flush_dcache((vm_offset_t)lad, A306_D4_TGT_STRIDE);
+			op2_barrier();
+			op2_c3_sysmem_scan(lad, A306_D4_WINDOW_DW, &hits,
+			    &redAt, &firstOff, &firstVal);
+			IOLog("OP2 GPU8916 C3Y: b364 run %u target: changed %u "
+			    "first %u=0x%08x | probe[%u]=0x%08x "
+			    "(want 0xdeadbe01)\n", r, hits, firstOff,
+			    firstVal, kProbeDw[r], lad[kProbeDw[r]]);
+			if (hits != 0U && gOP2C3Y.firstPixel == ~0U) {
+				gOP2C3Y.firstPixel = r;
+			}
+		}
+	}
+
+	if (A306_RUN_B362) {
+		/*
+		 * b362 -- take the vertex shader out of the experiment.
+		 *
+		 * b361 closed the last fragment-side register: GRAS_SC_CONTROL
+		 * and the nine-register group are neutral on two agreeing
+		 * boots. And the timing already says where the work stops --
+		 * 65,536 points of 4092 px is 268 million fragments, which
+		 * cannot cost the 131,229 ticks b357 measured (6.7 M ticks at
+		 * any plausible fill rate, 51x the whole submission). The
+		 * vertex shader runs once per vertex; nothing downstream of it
+		 * ever fires.
+		 *
+		 * So the question is now narrow: is the position the VS
+		 * produces never handed on, or can this pipe not produce a
+		 * fragment at all? Every experiment so far has used the VS to
+		 * place the vertex, so both readings predict `changed 0`
+		 * identically and no boot could separate them.
+		 *
+		 * fd3 has a draw that needs no vertex shader, no constant
+		 * file, no VFD fetch and no index buffer: the clear pass it
+		 * uses to write memory (fd3_gmem.c:283-291), a CP_DRAW_INDX_2
+		 * with DI_PT_RECTLIST and DI_SRC_SEL_IMMEDIATE whose rectangle
+		 * is the two indices in the packet. See A306_DI_RECTLIST_IMM.
+		 *
+		 * Both runs carry identical state -- the full b361 set,
+		 * including GRAS_SC_CONTROL and the nine -- and differ only in
+		 * the rectangle:
+		 *
+		 *   run 0  fd3's exact clear: indices (2,1), VFD_INDEX_MAX 2,
+		 *          window scissor TL(0,1) BR(0,1). Predicts dword 64.
+		 *   run 1  the same mechanism scaled to the target: indices
+		 *          (64,64), VFD_INDEX_MAX 64, full scissor. Predicts
+		 *          dwords 0..4095.
+		 *
+		 * run 0 red    the fragment path from GRAS to memory is sound
+		 *              and the fault is the VS/VPC position handoff --
+		 *              a much smaller question than the one this file
+		 *              has been asking since b319.
+		 * run 1 red    same conclusion, reached without relying on my
+		 *              reading of the immediate rectangle's units.
+		 * both silent  nothing this driver can submit produces a
+		 *              fragment, and the target/state is wrong in a way
+		 *              no register comparison found. The next instrument
+		 *              is then the RB's own copy engine, which writes
+		 *              memory with no GRAS involvement at all.
+		 *
+		 * Both boots must agree before any of those is written down.
+		 */
+		static const uint32_t kDw0[2] = { 64U, 68U };
+		uint32_t hits, redAt, firstOff, firstVal;
+
+		IOLog("OP2 GPU8916 C3Y: b362: fd3's immediate-mode rectlist -- no "
+		    "vertex shader, no constant file, no VFD fetch. run 0 is "
+		    "fd3's exact clear (indices 2,1; scissor (0,1)-(0,1)), "
+		    "run 1 scales it to the target (64,64; full scissor). "
+		    "tgtPhys=0x%08x me_init=%u\n",
+		    tgtBase, A306_RUN_ME_INIT);
+
+		for (uint32_t r = 0; r < 2U; r++) {
+			uint32_t ticks[4];
+			uint32_t fenceDw0 = kDw0[r];
+			uint32_t fenceVal0 = A306_D4_BASE + 400U + r * 4U;
+			uint32_t landed, w, idle, start, rpBefore, rpAfter;
+			uint32_t numIdx = (r == 0U) ? A306_D4_RECT_FD3 :
+			    A306_D4_RECT_FULL;
+
+			op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+			IODelay(100);
+			op2_barrier();
+			idle = op2_gpu_idle(fGPU, 100);
+
+			for (uint32_t i = 0; i < A306_D4_WINDOW_DW; i++) {
+				lad[i] = A306_TGT_PATTERN;
+			}
+			op2_flush_dcache((vm_offset_t)lad, A306_D4_TGT_STRIDE);
+			op2_barrier();
+
+			start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
+			if (start == ~0U) {
+				IOLog("OP2 GPU8916 C3Y: b362 run %u: no room "
+				    "in the ring - stopping\n", r);
+				break;
+			}
+
+			/*
+			 * `step` is 1 + r for both runs, so the gate at
+			 * `step >= 1` gives both the identical full state
+			 * and the only variable left in this boot is the
+			 * draw. The draw itself is chosen by `numIdx`, not
+			 * by step -- see the note on A306_D4_RECT_FD3.
+			 */
+			w = op2_c3_sysmem_stream(ring + start, statusPhys,
+			    1U + r, numIdx, tgtBase, fenceDw0, fenceVal0);
+
+			landed = op2_c3_timed_run(fGPU, st32, ring, start + w,
+			    fenceDw0, fenceVal0, ticks);
+			rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+
+			IOLog("OP2 GPU8916 C3Y: b362 run %u (%s): "
+			    "fences %u/4 rptr %u->%u w=%u me=0x%08x\n",
+			    r,
+			    (r == 0U) ? "fd3 clear rect (2,1)" :
+			     "full-target rect (64,64)",
+			    landed, rpBefore, rpAfter, w,
+			    op2_rd(fGPU, AXXX_CP_ME_CNTL));
+			{
+				int32_t t0 = (ticks[0] == ~0U) ? -1 :
+				    (int32_t)ticks[0];
+				int32_t t1 = (ticks[1] == ~0U) ? -1 :
+				    (int32_t)ticks[1];
+				int32_t t2 = (ticks[2] == ~0U) ? -1 :
+				    (int32_t)ticks[2];
+				int32_t t3 = (ticks[3] == ~0U) ? -1 :
+				    (int32_t)ticks[3];
+				int32_t d21 = (t1 < 0 || t2 < 0) ? -1 : (t2 - t1);
+				int32_t d32 = (t2 < 0 || t3 < 0) ? -1 : (t3 - t2);
+
+				IOLog("OP2 GPU8916 C3Y: b362 run %u: t(F0)=%d "
+				    "t(F1)=%d t(F2)=%d t(F3)=%d ticks "
+				    "(f2-f1=%d f3-f2=%d) idle=%u\n", r,
+				    t0, t1, t2, t3, d21, d32, idle);
+			}
+
+			op2_flush_dcache((vm_offset_t)lad, A306_D4_TGT_STRIDE);
+			op2_barrier();
+			op2_c3_sysmem_scan(lad, A306_D4_WINDOW_DW, &hits,
+			    &redAt, &firstOff, &firstVal);
+			IOLog("OP2 GPU8916 C3Y: b362 run %u target: changed %u "
+			    "red %d%s%u=0x%08x predicted dw %u\n", r, hits,
+			    (redAt == ~0U) ? -1 : (int)redAt,
+			    (hits != 0U) ? " first " : "",
+			    (hits != 0U) ? firstOff : 0U,
+			    (hits != 0U) ? firstVal : 0U,
+			    (r == 0U) ? 64U : 0U);
+			if (hits != 0U && gOP2C3Y.firstPixel == ~0U) {
+				gOP2C3Y.firstPixel = r;
+			}
+		}
+	}
+
+	if (A306_RUN_B361) {
+		/*
+		 * b361 -- GRAS_SC_CONTROL, and the last of the unwritten set.
+		 *
+		 * b360 ran two geometries in one boot: fd3's clear pass (1:1
+		 * viewport, CLIP_DISABLE | VP_XFORM_DISABLE |
+		 * PERSP_DIVISION_DISABLE, 4092 px point) and the b325 viewport
+		 * as its control, with GRAS_CL_CLIP_CNTL, RB_DEPTH_CONTROL,
+		 * RB_STENCIL_CONTROL, RB_STENCILREFMASK and RB_Z_CLAMP written
+		 * explicitly for the first time. Both silent, 4/4 fences.
+		 *
+		 * That is a fragment at window (0.5, 0.5), with clipping off,
+		 * the divide off, depth and stencil explicitly off, a point
+		 * covering the entire target and a target the GPU demonstrably
+		 * writes, and it still produced nothing. So the RB is not
+		 * discarding fragments -- it is not being handed any.
+		 *
+		 * One register is left that can route them away before the RB
+		 * sees them: GRAS_SC_CONTROL.RENDER_MODE (bits 4..7) selects
+		 * RB_RENDERING_PASS(0) / RB_TILING_PASS(1) / RB_RESOLVE_PASS(2),
+		 * fd3 writes it on every batch, and this stream never has. If
+		 * it resets to TILING_PASS, GRAS sends fragments to a binning
+		 * path that was never set up, no bin data exists, and the target
+		 * is never written -- with the draw retiring, the pipe executing
+		 * every vertex and every fence landing.
+		 *
+		 * Two submissions, both on the clear-pass geometry, each with
+		 * its own scan of its own freshly pattern-filled window:
+		 *
+		 *   run 0  + GRAS_SC_CONTROL = 0        one register
+		 *   run 1  + the rest of fd3_emit_restore's unwritten set
+		 *
+		 *   run 0 red   GRAS_SC_CONTROL was it, and every `changed 0`
+		 *               since b319 is explained.
+		 *   run 1 red   one of the nine in the group, and the group is
+		 *               small enough to split in one more boot.
+		 *   both silent the fragment dies before GRAS: PA/SU primitive
+		 *               setup is the only block left, and it is the one
+		 *               this file has never re-read.
 		 *
 		 * Both boots must agree before any of those is written down.
 		 */
 		static const uint32_t kDw0[3] = { 64U, 68U, 76U };
 		uint32_t hits, redAt, firstOff, firstVal;
 
-		IOLog("OP2 GPU8916 C3Y: b360: clear-pass geometry -- run 0 is fd3's "
-		    "1:1 viewport with CLIP_DISABLE|VP_XFORM_DISABLE|"
-		    "PERSP_DIVISION_DISABLE (clip_cntl=0x%08x) and a 4092 px "
-		    "point, run 1 is the b325 viewport as the control. "
-		    "c0=(0.5,0.5) tgtPhys=0x%08x me_init=%u\n",
+		IOLog("OP2 GPU8916 C3Y: b361: clear-pass geometry in both runs (1:1 "
+		    "vp, clip_cntl=0x%08x, 4092 px). run 0 adds "
+		    "GRAS_SC_CONTROL=0 (RENDER_MODE RB_RENDERING_PASS), run 1 adds "
+		    "the rest of fd3_emit_restore's unwritten set. "
+		    "tgtPhys=0x%08x me_init=%u\n",
 		    A306_D4_CLIP_CLEARPASS, tgtBase, A306_RUN_ME_INIT);
 
 		for (uint32_t r = 0; r < 2U; r++) {
@@ -5449,7 +5924,7 @@ OP2GPU8916::drawSysmem(void)
 
 			start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 			if (start == ~0U) {
-				IOLog("OP2 GPU8916 C3Y: b360 run %u: no room "
+				IOLog("OP2 GPU8916 C3Y: b361 run %u: no room "
 				    "in the ring - stopping\n", r);
 				break;
 			}
@@ -5473,11 +5948,11 @@ OP2GPU8916::drawSysmem(void)
 			 * count so a reader can see the timebase's real
 			 * resolution instead of a rounded conversion.
 			 */
-			IOLog("OP2 GPU8916 C3Y: b360 run %u (%s): "
+			IOLog("OP2 GPU8916 C3Y: b361 run %u (%s): "
 			    "fences %u/4 rptr %u->%u w=%u me=0x%08x\n",
 			    r,
-			    (r == 0U) ? "clear pass: 1:1 vp, clip off, 4092 px" :
-			     "control: 31.5/32 vp, clip on, 1.0 px",
+			    (r == 0U) ? "GRAS_SC_CONTROL=0" :
+			     "GRAS_SC_CONTROL + the rest",
 			    landed, rpBefore, rpAfter, w,
 			    op2_rd(fGPU, AXXX_CP_ME_CNTL));
 			/*
@@ -5500,7 +5975,7 @@ OP2GPU8916::drawSysmem(void)
 				int32_t d21 = (t1 < 0 || t2 < 0) ? -1 : (t2 - t1);
 				int32_t d32 = (t2 < 0 || t3 < 0) ? -1 : (t3 - t2);
 
-				IOLog("OP2 GPU8916 C3Y: b360 run %u: t(F0)=%d "
+				IOLog("OP2 GPU8916 C3Y: b361 run %u: t(F0)=%d "
 				    "t(F1)=%d t(F2)=%d t(F3)=%d ticks "
 				    "(f2-f1=%d f3-f2=%d) idle=%u\n", r,
 				    t0, t1, t2, t3, d21, d32, idle);
@@ -5518,7 +5993,7 @@ OP2GPU8916::drawSysmem(void)
 			op2_barrier();
 			op2_c3_sysmem_scan(lad, A306_D4_WINDOW_DW, &hits,
 			    &redAt, &firstOff, &firstVal);
-			IOLog("OP2 GPU8916 C3Y: b360 run %u target: changed %u "
+			IOLog("OP2 GPU8916 C3Y: b361 run %u target: changed %u "
 			    "red %d%s%u=0x%08x\n", r, hits,
 			    (redAt == ~0U) ? -1 : (int)redAt,
 			    (hits != 0U) ? " first " : "",
