@@ -1493,6 +1493,27 @@ OP2GPU8916::verifyBlock(void)
  * this file already carries.
  */
 #define A306_RUN_B367   0
+/*
+ * b370 -- the witness itself is the last untested part of the measurement.
+ *
+ * b368 saw every block busy on a 65,536-point draw, and F3 never landed. That
+ * is either a real deadlock or a stall the witness caused: 120,000 AHB reads
+ * in 300 ms, one every 2.5 us, while the pipe is trying to make progress.
+ * b366 took the same witness over 400 samples and its draw retired 4/4, so the
+ * two cases differ in exactly one variable -- how hard the witness hammered.
+ *
+ * This switch takes the witness out of the experiment entirely. Nothing reads
+ * RBBM_STATUS while the fence is out; the loop only polls the status page.
+ *
+ *   F3 lands with the witness off      the hang was the instrument. b368's
+ *                                      "never drains" is withdrawn, the pipe
+ *                                      runs and drains, and the target is the
+ *                                      RB's write path.
+ *   F3 still missing                   the deadlock is real and independent of
+ *                                      any instrument. The question becomes
+ *                                      which dependency the pipe waits on.
+ */
+#define A306_RUN_WITNESS        0
 
 bool
 OP2GPU8916::hwInit(void)
@@ -5216,6 +5237,7 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 	 *                  anything.
 	 */
 	{
+	if (A306_RUN_WITNESS) {
 		uint32_t iter = 0, pipeOr = 0, cpOr = 0, allOr = 0;
 		uint32_t firstPipe = ~0U, lastChange = 0U, prev = 0U;
 
@@ -5295,6 +5317,26 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 		    (pipeOr != 0U) ? "the pipe executed" :
 		    ((cpOr != 0U) ? "CP ran, pipe never asserted" :
 		     "blind - no sample saw either"));
+	} else {
+		/*
+		 * b370 -- no register reads at all.
+		 *
+		 * The only thing this loop does is poll the status page for
+		 * F3, so the pipe has the memory system to itself. Same 300 ms
+		 * ceiling as the witness above, so the two runs are directly
+		 * comparable: the only difference between them is whether
+		 * 300 register reads happen while the fence is outstanding.
+		 */
+		for (uint32_t i = 0; i < 300U; i++) {
+			op2_flush_dcache((vm_offset_t)st32, 512);
+			if (st32[fenceDw0 + 3U] == fenceVal0 + 3U) {
+				break;
+			}
+			IODelay(1000);
+		}
+		IOLog("OP2 GPU8916 C3Y: b370 witness OFF (dw%u): fence "
+		    "polled only, no register reads\n", fenceDw0);
+	}
 	}
 	op2_flush_dcache((vm_offset_t)st32, 512);
 
