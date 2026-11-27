@@ -4046,6 +4046,33 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_D4_TGT_STRIDE      65536U  /* one 64 KiB window per step        */
 #define A306_D4_TGTS            (A306_D4_STEPS + 1U)
 #define A306_D4_ALLOC           (A306_D4_TGTS * A306_D4_TGT_STRIDE)
+/*
+ * b374 -- the wide scan.
+ *
+ * b373 proved the pipe rasterises fragments (the draw's cost scales with pixel
+ * area, 52 ms at 4,092 px against ~2 ms at 1 px) and that VBIF is busy for the
+ * whole of the big draw and idle for the small one. VBIF is the memory
+ * interface, so the RB is pushing fragment writes at memory -- 16.8 MB of them
+ * -- and none of it lands in a target whose configuration matches
+ * fd3_emit_sysmem_prep field for field.
+ *
+ * The one thing every previous experiment shares is a 64 KiB scan. Any address
+ * transform larger than that puts the write outside the window, where silence
+ * is indistinguishable from "nothing was written". BUF_BASE is
+ * `low=4 high=31 shr=5`, so a raw write is decoded as `addr << 5` -- 32x --
+ * and 32 x 64 KiB is far outside a 64 KiB scan.
+ *
+ * So: 4 MiB, pattern-filled, with the target base at offset 64 KiB, and the
+ * whole 4 MiB scanned. Every plausible encoding lands inside:
+ *
+ *   raw  (reg & ~0xf)   +64 KiB    packed  +32 KiB    addr << 5   +2 MiB
+ *
+ * The offset of the first changed dword therefore names the encoding, and
+ * `changed 0` over 4 MiB means the RB writes nowhere in 4 MiB at all.
+ */
+#define A306_D4_WIDE_BYTES      (4U * 1024U * 1024U)
+#define A306_D4_WIDE_BASE_OFF   65536U
+#define A306_D4_WIDE_DW         (A306_D4_WIDE_BYTES / 4U)
 #define A306_D4_WINDOW_DW       (A306_D4_TGT_STRIDE / 4U)
 /* 31.5f: fd3's translate - 0.5, i.e. the centre of pixel 31. */
 #define A306_D4_HALF            0x41fc0000U
@@ -4916,8 +4943,16 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * One variable, and all three branches are actionable. The
 		 * prediction to check first is the witness sample count, because
 		 * it is printed before `changed` is even scanned.
+		 *
+		 * b373 result: `iter` went 52 -> 2, i.e. to the measurement
+		 * floor, for a 4,092x reduction in pixels. So the cost is per
+		 * PIXEL and fragments ARE produced -- row two. VBIF_BUSY also
+		 * went 1 -> 0, which says the RB was pushing memory traffic at
+		 * 4,092 px and none at 1 px. Back to 0xffc0 for b374, because
+		 * maximum fragment count is what produced that traffic and the
+		 * wide scan wants the same write pressure.
 		 */
-		const uint32_t ptSize = 0x00000010U;
+		const uint32_t ptSize = 0x0000ffc0U;
 		const uint32_t pt[2] = { 0xffc00010U, ptSize };
 
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &out, 1);
@@ -5553,6 +5588,33 @@ OP2GPU8916::drawSysmem(void)
 			    (unsigned)A306_D4_ALLOC);
 			return false;
 		}
+	}
+	/*
+	 * b374 -- the 4 MiB target for the wide scan. Allocated once and
+	 * pattern-filled every boot, because the fill is the measurement: a
+	 * dword that is no longer A306_TGT_PATTERN is a dword the RB wrote,
+	 * wherever it happens to be.
+	 */
+	if (fWideVirt == NULL) {
+		fWideVirt = IOMallocContiguous(A306_D4_WIDE_BYTES, PAGE_SIZE,
+		    &fWidePhys);
+		if (fWideVirt == NULL) {
+			IOLog("OP2 GPU8916 C3Y: wide alloc failed (%u bytes) "
+			    "- no wide scan this boot\n",
+			    (unsigned)A306_D4_WIDE_BYTES);
+		}
+	}
+	if (fWideVirt != NULL) {
+		uint32_t *wide = (uint32_t *)fWideVirt;
+
+		for (uint32_t i = 0; i < A306_D4_WIDE_DW; i++) {
+			wide[i] = A306_TGT_PATTERN;
+		}
+		op2_flush_dcache((vm_offset_t)fWideVirt, A306_D4_WIDE_BYTES);
+		IOLog("OP2 GPU8916 C3Y: wide target 0x%08x, %u KiB, base at "
+		    "+%u, filled 0x%08x\n", (uint32_t)fWidePhys,
+		    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
+		    (unsigned)A306_D4_WIDE_BASE_OFF, A306_TGT_PATTERN);
 	}
 
 	uint32_t *lad = (uint32_t *)fLadVirt;
@@ -6869,9 +6931,13 @@ OP2GPU8916::drawSysmem(void)
 	 *                     shader's inputs, not another register.
 	 */
 	{
-		const uint32_t pageDw = A306_D4_PAGE_DW;
-		const uint32_t tgtPhys = (uint32_t)fStatusPhys +
-		    A306_D4_PAGE_BYTES;
+		/*
+		 * b374: the target is the wide buffer's offset 64 KiB, not the
+		 * status page. See A306_D4_WIDE_BYTES for why every encoding
+		 * lands inside this one.
+		 */
+		const uint32_t tgtPhys = (uint32_t)fWidePhys +
+		    A306_D4_WIDE_BASE_OFF;
 		const uint32_t fenceDw0 = A306_D4_PAGE_FENCE_DW;
 		const uint32_t fenceVal0 = A306_D4_BASE + 200U;
 		uint32_t hits, redAt, firstOff, firstVal;
@@ -6897,24 +6963,29 @@ OP2GPU8916::drawSysmem(void)
 		 * the 0.5,0.5 constant the point lands on pixel 47, i.e. dword
 		 * 3055 of the target, which is 2,799 dwords past the end of
 		 * A306_D4_PAGE_SCAN_DW. That would have been a silent zero.
+		 *
+		 * b374: A306_D4_MANY_POINTS indices, not 1. b373 measured that
+		 * the RB's memory traffic scales with fragment count, so this
+		 * draw asks for the same 4.19 M fragments that lit VBIF up.
 		 */
 		w = op2_c3_sysmem_stream(ring + start, statusPhys,
-		    0U, 1U, tgtPhys, fenceDw0, fenceVal0);
+		    0U, A306_D4_MANY_POINTS, tgtPhys, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
 
-		op2_flush_dcache((vm_offset_t)fStatusVirt, PAGE_SIZE);
-		op2_c3_page_scan(st32 + pageDw, A306_D4_PAGE_SCAN_DW,
-		    &hits, &redAt, &firstOff, &firstVal);
+		op2_flush_dcache((vm_offset_t)fWideVirt, A306_D4_WIDE_BYTES);
+		op2_c3_sysmem_scan((const uint32_t *)fWideVirt,
+		    A306_D4_WIDE_DW, &hits, &redAt, &firstOff, &firstVal);
 
-		IOLog("OP2 GPU8916 C3Y: page draw into 0x%08x (status page): "
-		    "idle=%u at=%u rptr %u->%u fences %u/4 changed %u "
-		    "first %u=0x%08x red %d, predicted dw %u\n",
-		    tgtPhys, idle, start, rpBefore, rpAfter, landed, hits,
-		    (firstOff == ~0U) ? ~0U : firstOff + pageDw, firstVal,
-		    (redAt == ~0U) ? -1 : (int)(redAt + pageDw),
-		    (unsigned)A306_D4_CENTRE_DW);
+		IOLog("OP2 GPU8916 C3Y: WIDE draw into 0x%08x (%u KiB scan, "
+		    "base at +%u): idle=%u at=%u rptr %u->%u fences %u/4 "
+		    "changed %u first +%u=0x%08x red %d\n",
+		    tgtPhys, (unsigned)(A306_D4_WIDE_BYTES / 1024U),
+		    (unsigned)A306_D4_WIDE_BASE_OFF, idle, start, rpBefore,
+		    rpAfter, landed, hits,
+		    (firstOff == ~0U) ? ~0U : firstOff * 4U, firstVal,
+		    (redAt == ~0U) ? -1 : (int)(redAt * 4U));
 
 		if (redAt == A306_D4_CENTRE_DW) {
 			IOLog("OP2 GPU8916 C3Y: PAGE CONFIRMED -- the RB "
@@ -6923,21 +6994,33 @@ OP2GPU8916::drawSysmem(void)
 			    "viewport says. The bug was never the pipe.\n");
 			gOP2C3Y.pagePixel = true;
 		} else if (hits != 0U) {
-			IOLog("OP2 GPU8916 C3Y: the page draw changed the "
-			    "status page at dw %u, not %u -- the RB writes "
-			    "at BUF_BASE but the mapping is not what the "
-			    "viewport implies\n",
-			    (firstOff == ~0U) ? ~0U : firstOff + pageDw,
-			    (unsigned)A306_D4_CENTRE_DW);
+			/*
+			 * b374: the offset names the encoding, so it is
+			 * decoded here rather than left to a reader with the
+			 * table in front of them.
+			 */
+			const uint32_t off = (firstOff == ~0U) ? ~0U :
+			    firstOff * 4U;
+			IOLog("OP2 GPU8916 C3Y: the RB WROTE, at +%u bytes "
+			    "from the allocation base (target was set at "
+			    "+%u): %s\n", off,
+			    (unsigned)A306_D4_WIDE_BASE_OFF,
+			    (off >= A306_D4_WIDE_BASE_OFF - 8192U &&
+			     off < A306_D4_WIDE_BASE_OFF + 16384U) ?
+			    "raw -- BUF_BASE is the address, and the target "
+			    "was being missed, not unwritten" :
+			    ((off >= (A306_D4_WIDE_BASE_OFF / 2U) - 8192U &&
+			      off < (A306_D4_WIDE_BASE_OFF / 2U) + 16384U) ?
+			     "packed -- the field is (addr>>5)<<4 after all" :
+			     "neither raw nor packed -- read the offset"));
 			gOP2C3Y.pagePixel = true;
 		} else {
-			IOLog("OP2 GPU8916 C3Y: the page draw changed "
-			    "nothing either. Four 64 KiB targets and now the "
-			    "status page are all untouched, so the RB is not "
-			    "writing anywhere we can see: the fragment never "
-			    "reaches it. That moves the question to the "
-			    "vertex path and the shader's inputs, not to "
-			    "another register.\n");
+			IOLog("OP2 GPU8916 C3Y: the RB wrote NOTHING in 4 MiB "
+			    "around a base set at +%u, with %u points of "
+			    "4092 px retired 4/4 and VBIF busy for the whole "
+			    "draw. The writes are not going to system memory "
+			    "at all.\n", (unsigned)A306_D4_WIDE_BASE_OFF,
+			    A306_D4_MANY_POINTS);
 		}
 pageDone:
 		;
