@@ -3175,8 +3175,33 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
 				 (1U << 14))
 #define A306_MRT0_BUF_INFO      (8U | (0U << 6) | (0U << 10) | \
 				    (((A306_TGT_PITCH >> 5) & 0x7fffU) << 17))
-/* RB_MRT[0].CONTROL: ROP_CODE 0 = copy, COMPONENT_ENABLE 0xf = write RGBA. */
-#define A306_MRT0_CONTROL       ((0U << 8) | (0x0fU << 24))
+/*
+ * RB_MRT[0].CONTROL -- and the ROP code was wrong for every draw this driver
+ * has ever submitted.
+ *
+ * b358: the field is ROP_CODE bits 8..11, and adreno_common.xml's rop enum is
+ *
+ *   <value name="ROP_CLEAR"         value="0"/>
+ *   <value name="ROP_COPY_INVERTED" value="3"/>
+ *   <value name="ROP_COPY"          value="12"/>
+ *   <value name="ROP_SET"           value="15"/>
+ *
+ * 0 is ROP_CLEAR, not copy. fd3 uses ROP_COPY for a rendering pass
+ * (fd3_gmem.c:579, fd3_emit.c:761) and ROP_CLEAR only for its clear pass
+ * (fd3_gmem.c:864). So this driver has been telling the RB "ignore the
+ * fragment's colour and write zero" since 2c, and the comment that stood here
+ * -- "ROP_CODE 0 = copy" -- was simply wrong.
+ *
+ * Why it went unnoticed is the same reason everything else did: ROP_CLEAR still
+ * writes, so a target that receives fragments would have shown zeros, and no
+ * target has ever received a fragment. It is fixed now because b357 made the
+ * vertex path measurable (65,536 vertices cost 131,229 ticks against 229 for
+ * one) and the RB is the only place left for the fragment to be lost -- so
+ * every field in this register has to be right before the next boot is read.
+ *
+ * COMPONENT_ENABLE 0xf = write RGBA.
+ */
+#define A306_MRT0_CONTROL       ((12U << 8) | (0x0fU << 24))
 /*
  * VGT_DRAW_INITIATOR: PRIM_TYPE 9 = DI_PT_POINTLIST, SOURCE_SELECT 2 =
  * DI_SRC_SEL_AUTO_INDEX, VIS_CULL 0 = ignore, INDEX_SIZE 0 = none,
@@ -4569,14 +4594,42 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	w = op2_c3_fence(ring, w, statusPhys, f2Dw, f2Val);
 
 	/*
-	 * The barrier, and then the fence. Without the barrier F2 is a CP-side
-	 * write that says "the draw was accepted"; with it, F3 says "the draw
-	 * retired" -- see CP_EVENT_CACHE_FLUSH above.
+	 * b357 -- CP_WAIT_FOR_IDLE, the packet that actually waits for the
+	 * pipe, and the reason b356 measured nothing.
+	 *
+	 * b356 timed F3-F2 at 1, 1,024 and 65,536 vertices and got 27/30/29
+	 * ticks -- flat. That looked like "the draw is discarded before the
+	 * pipe", but it is a null result, and the file that says so is
+	 * fd3_emit.h:94: fd3's `fd3_emit_cache_flush()` begins with
+	 * `fd_wfi(batch, ring)` and *then* writes CACHE_FLUSH. The flush is
+	 * the cache barrier; `fd_wfi` is the pipe barrier, and it is a
+	 * separate packet. b349 recorded the same thing from the other side
+	 * -- "CP_EVENT_CACHE_FLUSH does not wait for the pipe" -- and this is
+	 * the second boot to build a timing on it. Any measurement whose only
+	 * barrier is CACHE_FLUSH measures the CP and nothing else.
+	 *
+	 * CP_WAIT_FOR_IDLE is opcode 0x26 and takes one payload dword (the
+	 * value is unused; measured in b315). Placed here, between the draw
+	 * and the flush, F3 cannot land until the pipe is idle -- so F3-F2
+	 * now contains the pipe's work, which is the only way the vertex
+	 * count can show up in this driver's numbers at all.
+	 *
+	 * The risk is real and is the point: if the pipe does not go idle,
+	 * this packet does not retire and F3 never lands. That is a louder
+	 * answer than a flat tick count, and it names the pipe rather than
+	 * the CP.
+	 */
+	ring[w++] = cp_type3_packet(CP_WAIT_FOR_IDLE_OP, 1);
+	ring[w++] = 0U;
+
+	/*
+	 * The cache barrier, then the fence. It does not wait for the pipe --
+	 * CP_WAIT_FOR_IDLE above does -- it flushes what the pipe wrote.
 	 */
 	ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 1);
 	ring[w++] = CP_EVENT_CACHE_FLUSH;
 
-	/* F3 -- the draw retired. Missing here means the pipe never drained. */
+	/* F3 -- the pipe went idle after the draw. */
 	w = op2_c3_fence(ring, w, statusPhys, f3Dw, f3Val);
 
 	return w;
@@ -4700,11 +4753,17 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
  *   t(F0)  the ME executed the primer
  *   t(F1)  the state group retired
  *   t(F2)  the CP accepted CP_DRAW_INDX
- *   t(F3)  the barrier behind the draw completed -- CP_EVENT_CACHE_FLUSH
- *          waits for the pipe to drain, so this is the drain
+ *   t(F3)  CP_WAIT_FOR_IDLE behind the draw returned -- the pipe went idle
  *
- * The pair that matters is t(F3) - t(F2). It is the time the barrier spent
- * waiting for the pipe, and it is the only quantity in this driver that can
+ * b357 corrects the sentence that used to stand in the line above: it read
+ * "CP_EVENT_CACHE_FLUSH waits for the pipe to drain, so this is the drain".
+ * b349 falsified that and b356 measured it -- the flush is a cache barrier,
+ * and fd3 emits `fd_wfi` *before* it (fd3_emit.h:94). Any timing whose only
+ * barrier is the flush measures the CP and nothing else. The drain packet is
+ * CP_WAIT_FOR_IDLE, and it is now in the stream between the draw and the flush.
+ *
+ * The pair that matters is t(F3) - t(F2). With CP_WAIT_FOR_IDLE in place it
+ * contains the pipe's work, and it is the only quantity in this driver that can
  * grow with the number of vertices without the CP itself doing more work:
  * the draw packet is the same three dwords at 1 vertex and at 65,536.
  *
@@ -4713,13 +4772,13 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
  *                                             downstream -- RB write
  *                                             configuration -- and b346's
  *                                             zero is a blind instrument.
- *   identical at 1 and 65,536                 the barrier does not wait for
- *                                             anything, so either the pipe
- *                                             never sees the draw or it
- *                                             discards it in zero time.
+ *   identical at 1 and 65,536                 the pipe does no work that
+ *                                             scales with the count, so
+ *                                             either it never sees the draw
+ *                                             or it discards it in zero time.
  *                                             Either way the vertex path is
- *                                             where to look, and b346's
- *                                             zero is confirmed by a second,
+ *                                             where to look, and b346's zero
+ *                                             is confirmed by a second,
  *                                             independent method.
  *
  * Both branches are real, and that is the point: b327, b329 and b336 each
@@ -5112,7 +5171,7 @@ OP2GPU8916::drawSysmem(void)
 	 */
 	{
 		/*
-		 * b356 -- the same instrument, asking a different question.
+		 * b356/b357 -- the same instrument, asking a different question.
 		 *
 		 * b355 landed run 1 at 4/4: with CP_ME_INIT the pipe no longer
 		 * holds the first draw, so "a second draw blocks" is no longer
@@ -5123,25 +5182,39 @@ OP2GPU8916::drawSysmem(void)
 		 * BUFSTRIDE 0 -- b349's memory-safety argument, and the reason
 		 * the large count is safe here).
 		 *
+		 * b356 ran this with the CACHE_FLUSH as the only barrier and got
+		 * 27/30/29 ticks -- flat, and meaningless, because the flush does
+		 * not wait for the pipe (fd3_emit.h:94 puts `fd_wfi` *before*
+		 * it). b357 adds CP_WAIT_FOR_IDLE between the draw and the
+		 * flush, so t(F3)-t(F2) now contains the pipe's work. Same three
+		 * submissions, same state, same counts -- the only change is the
+		 * packet that makes the number mean something.
+		 *
 		 * Three submissions, all draws, identical state, only
 		 * NumIndices differing, ascending so a wedge at the largest one
 		 * cannot contaminate the two before it:
 		 *
 		 *   1 / 1,024 / 65,536 with f3-f2 flat at ~30 ticks
-		 *       the draw is discarded before the pipe. The front end
-		 *       never sees it, and the question is PC/VFD/VSC dispatch.
+		 *       the pipe does no work that scales with the count. The
+		 *       front end never executes the vertices, and the question
+		 *       is PC/VFD/VSC dispatch.
 		 *   1 / 1,024 / 65,536 with f3-f2 growing with the count
-		 *       the pipe rasterises. The vertex path is alive and the
-		 *       fault is downstream in the RB -- which makes every
-		 *       `changed 0` since b319 readable again.
+		 *       the pipe executes the vertices. The vertex path is alive
+		 *       and the fault is downstream in the RB -- which makes
+		 *       every `changed 0` since b319 readable again.
+		 *   run 0 fences 2/4 or 3/4
+		 *       CP_WAIT_FOR_IDLE itself did not retire: the pipe never
+		 *       goes idle after a draw. That is a louder answer than any
+		 *       tick count and it names the pipe, not the CP.
 		 */
 		static const uint32_t kCount[3] = { 1U, 1024U, 65536U };
 		static const uint32_t kDw0[3] = { 64U, 68U, 76U };
 		uint32_t hits, redAt, firstOff, firstVal;
 
-		IOLog("OP2 GPU8916 C3Y: b356: draw cost at 1/1024/65536 vertices, "
-		    "me_init=%u, state identical across the three\n",
-		    A306_RUN_ME_INIT);
+		IOLog("OP2 GPU8916 C3Y: b358: ROP_CODE=12 (COPY, was 0=CLEAR), draw cost at "
+		    "1/1024/65536 vertices with CP_WAIT_FOR_IDLE, me_init=%u, "
+		    "MRT0_CONTROL=0x%08x\n",
+		    A306_RUN_ME_INIT, (unsigned)A306_MRT0_CONTROL);
 
 		for (uint32_t r = 0; r < 3U; r++) {
 			uint32_t ticks[4];
@@ -5156,7 +5229,7 @@ OP2GPU8916::drawSysmem(void)
 
 			start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 			if (start == ~0U) {
-				IOLog("OP2 GPU8916 C3Y: b356 run %u: no room "
+				IOLog("OP2 GPU8916 C3Y: b358 run %u: no room "
 				    "in the ring - stopping\n", r);
 				break;
 			}
@@ -5181,7 +5254,7 @@ OP2GPU8916::drawSysmem(void)
 			 * count so a reader can see the timebase's real
 			 * resolution instead of a rounded conversion.
 			 */
-			IOLog("OP2 GPU8916 C3Y: b356 run %u (%u vertices): "
+			IOLog("OP2 GPU8916 C3Y: b358 run %u (%u vertices): "
 			    "fences %u/4 rptr %u->%u w=%u me=0x%08x\n",
 			    r, kCount[r],
 			    landed, rpBefore, rpAfter, w,
@@ -5206,7 +5279,7 @@ OP2GPU8916::drawSysmem(void)
 				int32_t d21 = (t1 < 0 || t2 < 0) ? -1 : (t2 - t1);
 				int32_t d32 = (t2 < 0 || t3 < 0) ? -1 : (t3 - t2);
 
-				IOLog("OP2 GPU8916 C3Y: b356 run %u: t(F0)=%d "
+				IOLog("OP2 GPU8916 C3Y: b358 run %u: t(F0)=%d "
 				    "t(F1)=%d t(F2)=%d t(F3)=%d ticks "
 				    "(f2-f1=%d f3-f2=%d) idle=%u\n", r,
 				    t0, t1, t2, t3, d21, d32, idle);
@@ -5234,14 +5307,14 @@ OP2GPU8916::drawSysmem(void)
 					pipeOr |= st & A306_RBBM_PIPE_BUSY;
 					cpOr |= st & A306_RBBM_CP_BUSY;
 				}
-				IOLog("OP2 GPU8916 C3Y: b356 run %u: not "
+				IOLog("OP2 GPU8916 C3Y: b358 run %u: not "
 				    "4/4 - fault=0x%08x int0=0x%08x "
 				    "ahb=0x%08x rbbm=0x%08x\n", r,
 				    op2_rd(fGPU, A3XX_CP_HW_FAULT),
 				    op2_rd(fGPU, A3XX_RBBM_INT_0_STATUS),
 				    op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS),
 				    op2_rd(fGPU, A3XX_RBBM_STATUS));
-				IOLog("OP2 GPU8916 C3Y: b356 run %u: witness "
+				IOLog("OP2 GPU8916 C3Y: b358 run %u: witness "
 				    "2000 samples, pipe_busy_or=0x%05x "
 				    "cp_busy_or=0x%05x\n", r, pipeOr >> 15,
 				    cpOr);
@@ -5257,7 +5330,7 @@ OP2GPU8916::drawSysmem(void)
 		op2_flush_dcache((vm_offset_t)lad, A306_D4_TGT_STRIDE);
 		op2_c3_sysmem_scan(lad, A306_D4_WINDOW_DW, &hits, &redAt,
 		    &firstOff, &firstVal);
-		IOLog("OP2 GPU8916 C3Y: b356 target after three draws: "
+		IOLog("OP2 GPU8916 C3Y: b358 target after three draws: "
 		    "changed %u red %d%s%u=0x%08x\n", hits,
 		    (redAt == ~0U) ? -1 : (int)redAt,
 		    (hits != 0U) ? " first " : "",
