@@ -4070,7 +4070,7 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  * The offset of the first changed dword therefore names the encoding, and
  * `changed 0` over 4 MiB means the RB writes nowhere in 4 MiB at all.
  */
-#define A306_D4_WIDE_BYTES      (4U * 1024U * 1024U)
+#define A306_D4_WIDE_BYTES      (1U * 1024U * 1024U)
 #define A306_D4_WIDE_BASE_OFF   65536U
 #define A306_D4_WIDE_DW         (A306_D4_WIDE_BYTES / 4U)
 #define A306_D4_WINDOW_DW       (A306_D4_TGT_STRIDE / 4U)
@@ -7062,7 +7062,16 @@ pageDone:
 		 * the boot gets its memory back.
 		 */
 		if (fWideVirt != NULL) {
-			IOFree(fWideVirt, A306_D4_WIDE_BYTES);
+			/*
+			 * b376 -- IOFreeContiguous, not IOFree.
+			 *
+			 * b375 used IOFree and panicked: "kfree: size 4194304 >
+			 * kalloc_largest_allocated 262145". IOMallocContiguous
+			 * does not come from kalloc, so IOFree's size check
+			 * rejects it. IOFreeContiguous is the documented
+			 * counterpart (IOLib.h:129, deprecated but present).
+			 */
+			IOFreeContiguous(fWideVirt, A306_D4_WIDE_BYTES);
 			fWideVirt = NULL;
 			fWidePhys = 0;
 		}
