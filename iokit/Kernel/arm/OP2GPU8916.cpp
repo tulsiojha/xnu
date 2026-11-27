@@ -4884,8 +4884,40 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * cover pixel 0. Keeping it means no run in this file can be
 		 * silent for the reason "the point was too small", which is a
 		 * reading this project has already paid for twice (b338, b341).
+		 *
+		 * b373 -- 4092 px -> 1.0 px, and the question is now TIMING.
+		 *
+		 * b361's reasoning was sound but it had no clock: the only
+		 * instrument was `changed`, and `changed 0` reads identically
+		 * whether the pipe rasterised 4.19 M fragments and dropped them
+		 * or never expanded a point into a pixel at all. b372 supplied
+		 * the missing instrument -- the witness now reports the sample
+		 * index at which the draw's fence landed, one sample per
+		 * millisecond, so the draw's duration is measurable.
+		 *
+		 * At 4092 px that duration is ~52 ms for 1,024 points. A 1.0 px
+		 * point makes the same 1,024 points cover 1,024 pixels instead of
+		 * 4,194,304, and nothing else changes:
+		 *
+		 *   ~52 ms again     the cost is per POINT, not per pixel. The
+		 *                    pipe is spending 51 us on each point without
+		 *                    producing a fragment, so the point is never
+		 *                    expanded -- the fault is in GRAS, upstream of
+		 *                    the RB, and every RB experiment was asking
+		 *                    the wrong block.
+		 *   ~1 ms            the cost was the fragments, so fragments ARE
+		 *                    produced. The RB receives them, is configured
+		 *                    exactly as fd3_emit_sysmem_prep configures it,
+		 *                    and writes none of them -- which moves the
+		 *                    question to the FS output path.
+		 *   a pixel          first pixel in the project's history, and the
+		 *                    4092 px point was itself the fault.
+		 *
+		 * One variable, and all three branches are actionable. The
+		 * prediction to check first is the witness sample count, because
+		 * it is printed before `changed` is even scanned.
 		 */
-		const uint32_t ptSize = 0x0000ffc0U;
+		const uint32_t ptSize = 0x00000010U;
 		const uint32_t pt[2] = { 0xffc00010U, ptSize };
 
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &out, 1);
