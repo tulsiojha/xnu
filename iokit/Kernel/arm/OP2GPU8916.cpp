@@ -1444,7 +1444,13 @@ OP2GPU8916::verifyBlock(void)
  * b365: do our writes to the 3D registers stick at all? Never checked -- not
  * one GRAS or RB register has ever been read back in this project.
  */
-#define A306_RUN_B365   1
+#define A306_RUN_B365   0
+/*
+ * b366: re-run the same probe with values that actually land in
+ * GRAS_SC_CONTROL's defined fields. b365's 5 and 0xa were all-zero in every
+ * field, so its "NO" for that register proved nothing.
+ */
+#define A306_RUN_B366   1
 
 bool
 OP2GPU8916::hwInit(void)
@@ -5599,9 +5605,9 @@ OP2GPU8916::drawSysmem(void)
 	 * Fence bands 64..67 and 68..71, inside the 96 dwords the status page
 	 * pre-fills and clear of every other band this file uses.
 	 */
-	if (A306_RUN_B365) {
+	if (A306_RUN_B366) {
 		/*
-		 * b365 -- do our writes to the 3D registers stick at all?
+		 * b366 -- do our writes to the 3D registers stick at all?
 		 *
 		 * Everything in this file assumes the GRAS/RB block is taking
 		 * the configuration. That has never been checked. This project
@@ -5648,12 +5654,27 @@ OP2GPU8916::drawSysmem(void)
 			0x21ecU,			/* PC_PRIM_VTX_CNTL */
 			0x20c6U,			/* RB_MRT0.BUF_BASE */
 		};
+		/*
+		 * b366 -- the values b366 used for GRAS_SC_CONTROL were
+		 * worthless: 5 (0b0101) and 0xa (0b1010) set only bits 0..3,
+		 * and every defined field of that register starts at bit 4
+		 * (RENDER_MODE 4..7, MSAA_SAMPLES 8..11, RASTER_MODE 12..15),
+		 * so both encode to all-zero and reading back 0 proved
+		 * nothing. These values put a bit inside a real field:
+		 *
+		 *   A 0x00000010  RENDER_MODE = 1 = RB_TILING_PASS
+		 *   B 0x00000100  RASTER_MODE = 1
+		 *
+		 * RB_MODE_CONTROL becomes a positive control that can fail:
+		 * 0x8080 and 0x8081 differ in one bit, so a masked or stuck
+		 * read cannot pass both.
+		 */
 		static const uint32_t kA[5] = {
-			0xa5a50001U, 0x00008080U, 0x00000005U,
+			0xa5a50001U, 0x00008080U, 0x00000010U,
 			0x00000240U, 0x12340000U,
 		};
 		static const uint32_t kB[5] = {
-			0xa5a50002U, 0x00000000U, 0x0000000aU,
+			0xa5a50002U, 0x00008081U, 0x00000100U,
 			0x00000000U, 0x00001234U,
 		};
 		static const char *const kN[5] = {
@@ -5673,7 +5694,7 @@ OP2GPU8916::drawSysmem(void)
 		restore[3] = A306_D4_PRIMVTX_FD3;
 		restore[4] = tgtBase;
 
-		IOLog("OP2 GPU8916 C3Y: b365: do writes to the 3D registers "
+		IOLog("OP2 GPU8916 C3Y: b366: do writes to the 3D registers "
 		    "stick? writes go through the ring (a CPU write to >=0x2000 "
 		    "resets the SoC); only the readback is a CPU read, which has "
 		    "no precedent here. Control is CP_SCRATCH_REG0, outside the "
@@ -5694,7 +5715,7 @@ OP2GPU8916::drawSysmem(void)
 
 			start = op2_gpu_ring_append(fGPU, 8U * 16U, &rpBefore);
 			if (start == ~0U) {
-				IOLog("OP2 GPU8916 C3Y: b365 pass %u: no room "
+				IOLog("OP2 GPU8916 C3Y: b366 pass %u: no room "
 				    "in the ring - stopping\n", pass);
 				break;
 			}
@@ -5715,7 +5736,7 @@ OP2GPU8916::drawSysmem(void)
 
 			landed = op2_c3_timed_run(fGPU, st32, ring, start + w,
 			    fenceDw0, fenceVal0, ticks);
-			IOLog("OP2 GPU8916 C3Y: b365 pass %u (%s): fences "
+			IOLog("OP2 GPU8916 C3Y: b366 pass %u (%s): fences "
 			    "%u/4 rptr %u w=%u me=0x%08x\n", pass,
 			    (pass == 0U) ? "probe A" :
 			    (pass == 1U) ? "probe B" : "restore",
@@ -5726,7 +5747,7 @@ OP2GPU8916::drawSysmem(void)
 				break;
 			}
 			if (landed != 4U) {
-				IOLog("OP2 GPU8916 C3Y: b365 pass %u: "
+				IOLog("OP2 GPU8916 C3Y: b366 pass %u: "
 				    "fences %u/4 -- the writes were never "
 				    "committed, so the readback would be "
 				    "meaningless and is skipped\n",
@@ -5742,7 +5763,7 @@ OP2GPU8916::drawSysmem(void)
 				} else {
 					rb[i] = v;
 				}
-				IOLog("OP2 GPU8916 C3Y: b365 %s %s (0x%04x) "
+				IOLog("OP2 GPU8916 C3Y: b366 %s %s (0x%04x) "
 				    "= 0x%08x wrote 0x%08x %s\n",
 				    (pass == 0U) ? "A" : "B", kN[i], kOff[i],
 				    v, vals[i], (v == vals[i]) ? "OK" : "NO");
@@ -5750,7 +5771,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 
 		for (uint32_t i = 0; i < 5U; i++) {
-			IOLog("OP2 GPU8916 C3Y: b365 verdict %s (0x%04x): "
+			IOLog("OP2 GPU8916 C3Y: b366 verdict %s (0x%04x): "
 			    "A 0x%08x/%s B 0x%08x/%s\n", kN[i], kOff[i],
 			    ra[i], (ra[i] == kA[i]) ? "OK" : "NO",
 			    rb[i], (rb[i] == kB[i]) ? "OK" : "NO");
