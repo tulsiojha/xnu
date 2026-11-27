@@ -3462,6 +3462,37 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  */
 #define A306_D4_RESOLVE         (~3U)
 /*
+ * b384 -- RB_COPY_CLEAR, the only write in the RB that does not need the
+ * fragment pipeline.
+ *
+ * b382 and b383 leave a clean split: the RB's sample counter lands (an RB
+ * write to memory that works), fragments are counted, the draw retires 4/4,
+ * and the colour store never fires in either sysmem bypass or resolve mode.
+ * Every operation that needs the fragment pipeline to emit output fails; the
+ * one that does not succeeds.
+ *
+ * RB_COPY_CLEAR (MODE 2, adreno_common.xml:94) clears DEST_BASE to
+ * RB_CLEAR_COLOR_DW0..3 (0x20e8..0x20eb) -- the four registers immediately
+ * before RB_COPY_CONTROL, which is what makes them this group's source. No
+ * rasterisation, no shader, no GMEM content needed. So it separates the last
+ * two possibilities in one boot:
+ *
+ *   the clear colour appears     the copy engine can write memory, and the
+ *                                fault is exactly the fragment -> colour
+ *                                stage. Next stop is GRAS/PC/SP output
+ *                                routing, not the RB
+ *   only the control dword       the copy engine cannot write memory either,
+ *                                and "the RB can write memory" needs narrowing
+ *                                -- the counter landing was something
+ *                                narrower than the counter suggested
+ *
+ * The risk, stated before the boot: fd3 never uses RB_COPY_CLEAR, so this is
+ * an fd3-untested path and a silent result is as uninformative as b378's was.
+ * Mitigated by using the same RB_COPY_CONTROL group, the same immediate
+ * rectlist that b362/b383 already retire 4/4, and the same CP control dword.
+ */
+#define A306_D4_CLEAR           (~4U)
+/*
  * b379 parks the resolve. b378 ran it and the destination stayed empty, but
  * the resolve's *trigger* is unproven: fd3 reaches its copy through a full
  * program emit and a real vertex buffer, and this driver reaches it through
@@ -5165,7 +5196,8 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t idxMax =
 		    (numIdx == A306_D4_RECT_FD3) ? 2U :
 		    (numIdx == A306_D4_RECT_FULL ||
-		     numIdx == A306_D4_RESOLVE) ? A306_TGT_W : 0U;
+		     numIdx == A306_D4_RESOLVE ||
+		     numIdx == A306_D4_CLEAR) ? A306_TGT_W : 0U;
 		const uint32_t idx[4] = { 0U, idxMax, 0U, 0U };
 		const uint32_t fet[2] = { A306_D4_VFD_FETCH, statusPhys };
 		const uint32_t dec = A306_D4_VFD_DECODE;
@@ -5358,6 +5390,35 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	}
 
 	/*
+	 * b384 -- RB_COPY_CLEAR. See A306_D4_CLEAR for what the boot decides.
+	 *
+	 * The four dwords are a pattern no buffer in this driver contains, so
+	 * a hit cannot be confused with the fill pattern (0xdeadbeef), with the
+	 * shader's red (0x00ff0000), with b348's calibration, or with the CP
+	 * control (0xdeadbe01). The scan already reports the first changed
+	 * dword's value, so one boot names both the address and the author.
+	 */
+	if (numIdx == A306_D4_CLEAR) {
+		const uint32_t cc[4] = {
+			0x11223344U, 0x55667788U, 0x99aabbccU, 0xddeeff00U,
+		};
+		const uint32_t mode = (0U << 8) | (1U << 15);
+		const uint32_t rbrc = (1U << 12) | (1U << 13) |
+		    A306_D4_BIN_WIDTH;
+		const uint32_t copy[4] = {
+			(2U << 4),                      /* MODE = RB_COPY_CLEAR  */
+			A306_BUF_BASE(tgtPhys),         /* DEST_BASE, shr=5      */
+			(A306_TGT_PITCH >> 5),          /* DEST_PITCH, bytes >> 5 */
+			(8U << 2) | (0xfU << 14),       /* LINEAR|RGBA8|enable f  */
+		};
+
+		w = op2_c3_type0(ring, w, 0x20e8U, cc, 4);
+		w = op2_c3_type0(ring, w, 0x20c0U, &mode, 1);
+		w = op2_c3_type0(ring, w, 0x20c1U, &rbrc, 1);
+		w = op2_c3_type0(ring, w, 0x20ecU, copy, 4);
+	}
+
+	/*
 	 * b380 -- arm the sample counter before the draw. COPY means "on
 	 * ZPASS_DONE, write the counters to RB_SAMPLE_COUNT_ADDR".
 	 */
@@ -5466,7 +5527,8 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	if (numIdx == A306_D4_NO_DRAW) {
 		/* no CP_DRAW_INDX -- see above */
 	} else if (numIdx == A306_D4_RECT_FD3 ||
-	    numIdx == A306_D4_RECT_FULL || numIdx == A306_D4_RESOLVE) {
+	    numIdx == A306_D4_RECT_FULL || numIdx == A306_D4_RESOLVE ||
+	    numIdx == A306_D4_CLEAR) {
 		/*
 		 * b362 -- fd3's immediate-mode rectlist, five payload dwords
 		 * (fd3_gmem.c:283-291). The vertices are the two indices; for
@@ -5482,7 +5544,7 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * wrong in a way no register comparison found.
 		 */
 		const uint32_t ext = (numIdx == A306_D4_RECT_FD3) ?
-		    1U : A306_TGT_H;
+		    1U : A306_TGT_H;   /* CLEAR resolves the whole 64x64 too */
 
 		ring[w++] = cp_type3_packet(CP_DRAW_INDX_2_OP, 5);
 		ring[w++] = 0U;                 /* viz query info      */
@@ -7359,16 +7421,16 @@ OP2GPU8916::drawSysmem(void)
 		 */
 		gOP2C3TargetProbeDw = A306_D4_WIDE_CTRL_DW;
 
-		IOLog("OP2 GPU8916 C3Y: b383 RESOLVE PASS, fd3's gmem2mem block "
-		    "complete: 15 registers + vport + VFD_INDEX(0..2) + wfi, "
-		    "64x64 immediate rectlist, DEST 0x%08x (reg 0x%08x), "
-		    "GMEM_BASE 0, scan %u KiB, control 0x%08x at +%u\n",
+		IOLog("OP2 GPU8916 C3Y: b384 RB_COPY_CLEAR: DEST 0x%08x "
+		    "(reg 0x%08x) <- 0x11223344 55667788 99aabbcc "
+		    "ddeeff00, 64x64 rectlist, no rasterisation, "
+		    "scan %u KiB, control 0x%08x at +%u\n",
 		    tgtPhys, A306_BUF_BASE(tgtPhys),
 		    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 		    A306_D4_WIDE_CTRL_VAL,
 		    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
 		w = op2_c3_sysmem_stream(ring + start, statusPhys,
-		    0U, A306_D4_RESOLVE, tgtPhys, fenceDw0, fenceVal0);
+		    0U, A306_D4_CLEAR, tgtPhys, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
