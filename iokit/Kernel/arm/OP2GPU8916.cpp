@@ -7045,6 +7045,27 @@ OP2GPU8916::drawSysmem(void)
 			    A306_D4_MANY_POINTS);
 		}
 pageDone:
+		/*
+		 * b375 -- give the 4 MiB back.
+		 *
+		 * b374b's measurement was sound but its boot was not: `boots=0`,
+		 * two cycles dying at vfsinit, no panic. The only difference from
+		 * b372/b373 was a 4 MiB IOMallocContiguous taken during the
+		 * platform-expert stage and never returned, in a 768 MB system --
+		 * a large contiguous block claimed before the root media is
+		 * mounted. That is an instrument changing the experiment it is
+		 * measuring, which this project has a rule against.
+		 *
+		 * So the buffer is freed as soon as the scan is done, and
+		 * re-allocated and re-filled next boot. The measurement is
+		 * unchanged -- the same 4 MiB, filled, drawn into, scanned -- and
+		 * the boot gets its memory back.
+		 */
+		if (fWideVirt != NULL) {
+			IOFree(fWideVirt, A306_D4_WIDE_BYTES);
+			fWideVirt = NULL;
+			fWidePhys = 0;
+		}
 		;
 	}
 
