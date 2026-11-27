@@ -3415,6 +3415,51 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  */
 #define A306_D4_RECT_FD3        (~1U)
 #define A306_D4_RECT_FULL       (~2U)
+/*
+ * b378 -- the resolve pass. Same draw as RECT_FULL (an immediate 64x64
+ * rectlist, no vertex shader), but the RB is put in RB_RESOLVE_PASS and the
+ * destination is RB_COPY_DEST_BASE instead of RB_MRT[0].BUF_BASE. See the
+ * group before F1 for why this is the one remaining question.
+ */
+#define A306_D4_RESOLVE         (~3U)
+/*
+ * b379 parks the resolve. b378 ran it and the destination stayed empty, but
+ * the resolve's *trigger* is unproven: fd3 reaches its copy through a full
+ * program emit and a real vertex buffer, and this driver reaches it through
+ * an immediate rectlist with SP_SP_CTRL_REG.RESOLVE unset. A negative from an
+ * untriggered resolve says nothing about the RB, so the code stays and the
+ * run is off until the trigger is worth building.
+ */
+#define A306_D4_RESOLVE_PASS    0
+/*
+ * b380 -- the sample counter: the only documented instrument that counts
+ * fragments at the RB.
+ *
+ * Every boot since b319 has had to infer "a fragment arrived" from timing, and
+ * timing cannot tell a fragment that reached the RB from one that died in
+ * GRAS. fd3 answers the same question for occlusion queries with hardware
+ * counters (fd3_query.c:30-60):
+ *
+ *   RB_SAMPLE_COUNT_ADDR (0x2111, 64-bit) <- a buffer
+ *   RB_SAMPLE_COUNT_CONTROL (0x2110) = COPY
+ *   draw
+ *   CP_EVENT_WRITE(ZPASS_DONE)      -- event 21, flushes the counters out
+ *
+ * and `count_samples()` sums four of the sixteen dwords left behind. A
+ * nonzero sum means fragments reached the RB and passed its depth test; zero
+ * means GRAS never handed it one, and every RB experiment in this project has
+ * been aimed one stage too far downstream.
+ *
+ * The address is written as two dwords by a type-0 packet rather than the
+ * CP_SET_CONSTANT 64-bit form fd3 uses, because type-0 writes to this window
+ * are the mechanism this driver has proved.
+ */
+#define A306_D4_SAMPLE_CNT      1
+#define A306_D4_SAMPLE_DW       384U    /* counters land at dword 384 of the
+                                         * status page; fences live at 48..76
+                                         * and the page scan at 768..1023 */
+#define A306_D4_SAMPLE_N        16U
+#define A306_CP_EVENT_ZPASS_DONE 21U
 
 
 struct op2_c3_point {
@@ -4095,7 +4140,16 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  *                                   the verdict says so instead of reporting
  *                                   a false negative
  */
-#define A306_D4_WIDE_CTRL_DW    8192U
+/*
+ * b378 -- the control moves from +32 KiB to +48 KiB, because the resolve
+ * overwrites its destination and the control has to survive it. A 64x64 bin
+ * at 4 bytes per pixel is 16 KiB, so anything past +16 KiB is out of the
+ * resolve's reach; +48 KiB leaves a 32 KiB margin and is still inside the
+ * 64 KiB window the scan covers. With the point draw (b377) the position did
+ * not matter -- it wrote nothing -- but an experiment whose control can be
+ * clobbered by its own subject is a control that reports a false negative.
+ */
+#define A306_D4_WIDE_CTRL_DW    12288U
 #define A306_D4_WIDE_CTRL_VAL   0xdeadbe01U
 /* 31.5f: fd3's translate - 0.5, i.e. the centre of pixel 31. */
 #define A306_D4_HALF            0x41fc0000U
@@ -5026,7 +5080,8 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 */
 		const uint32_t idxMax =
 		    (numIdx == A306_D4_RECT_FD3) ? 2U :
-		    (numIdx == A306_D4_RECT_FULL) ? A306_TGT_W : 0U;
+		    (numIdx == A306_D4_RECT_FULL ||
+		     numIdx == A306_D4_RESOLVE) ? A306_TGT_W : 0U;
 		const uint32_t idx[4] = { 0U, idxMax, 0U, 0U };
 		const uint32_t fet[2] = { A306_D4_VFD_FETCH, statusPhys };
 		const uint32_t dec = A306_D4_VFD_DECODE;
@@ -5092,6 +5147,76 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 
 	if (A306_D4_BIND_IN_DRAW) {
 		w = op2_c3_shader_bind(ring, w, gOP2ShaderPhys);
+	}
+
+	/*
+	 * b378 -- the resolve pass: the one RB write path that does not go
+	 * through the fragment pipeline at all.
+	 *
+	 * Everything this driver has ever tried writes through the MRT. GRAS
+	 * emits fragments, the RB applies the ROP and stores them at
+	 * BUF_BASE. Every primitive fails there -- a 4092 px point and a
+	 * full-screen immediate rectlist alike -- while a control dword in the
+	 * same submission, through the same address, proves the target is
+	 * live (b377). So the fragment is lost somewhere between GRAS and the
+	 * RB, and no register comparison has found it.
+	 *
+	 * RB_COPY_RESOLVE is a different engine. fd3 uses it as its *primary*
+	 * way of getting pixels into memory -- render into GMEM, then resolve
+	 * (fd3_gmem.c:330-350) -- so it is known to work on a3xx silicon, and
+	 * it writes RB_COPY_DEST_BASE whether or not a fragment was ever
+	 * produced. Its source is GMEM, which is uninitialised here; that does
+	 * not matter, because a copy that runs overwrites the destination with
+	 * *something*, and the destination is pattern-filled and controlled.
+	 *
+	 *   target changes      the RB's write path to system memory works,
+	 *                       and every `changed 0` in this project is a
+	 *                       statement about the fragment path only
+	 *   target unchanged    the RB cannot write to system memory in any
+	 *                       mode this driver can configure, and all the
+	 *                       fragment work has been aimed one stage too
+	 *                       far downstream
+	 *
+	 * Field notes (a3xx.xml): RB_MODE_CONTROL RENDER_MODE bits 8..10 =
+	 * RB_RESOLVE_PASS(2), no GMEM_BYPASS; RB_RENDER_CONTROL gets
+	 * DISABLE_COLOR_PIPE(12) | ENABLE_GMEM(13) | BIN_WIDTH, which is what
+	 * fd3_gmem.c:417 writes for its resolve; RB_COPY_CONTROL MODE bits 4..6
+	 * = RB_COPY_RESOLVE(1) with GMEM_BASE 0; RB_COPY_DEST_BASE takes the
+	 * raw address (same convention as BUF_BASE in bypass mode); DEST_PITCH
+	 * and DEST_INFO are pitch>>5 and LINEAR|R8G8B8A8|COMPONENT_ENABLE(0xf).
+	 */
+	if (A306_D4_RESOLVE_PASS && numIdx == A306_D4_RESOLVE) {
+		const uint32_t mode = (2U << 8) | (1U << 15);
+		const uint32_t rbrc = (1U << 12) | (1U << 13) |
+		    A306_D4_BIN_WIDTH;
+		const uint32_t sc = (2U << 4) | (1U << 12);
+		const uint32_t copy[4] = {
+			(1U << 4),                      /* MODE = RESOLVE, GMEM 0 */
+			tgtPhys,                        /* DEST_BASE, raw         */
+			(A306_TGT_PITCH >> 5),          /* DEST_PITCH, bytes >> 5 */
+			(8U << 2) | (0xfU << 14),       /* LINEAR|RGBA8|enable f  */
+		};
+
+		w = op2_c3_type0(ring, w, 0x20c0U, &mode, 1);
+		w = op2_c3_type0(ring, w, 0x20c1U, &rbrc, 1);
+		w = op2_c3_type0(ring, w, 0x2072U, &sc, 1);
+		w = op2_c3_type0(ring, w, 0x20ecU, copy, 4);
+	}
+
+	/*
+	 * b380 -- arm the sample counter before the draw. COPY means "on
+	 * ZPASS_DONE, write the counters to RB_SAMPLE_COUNT_ADDR".
+	 */
+	if (A306_D4_SAMPLE_CNT) {
+		const uint32_t cntAddr[2] = {
+			statusPhys + A306_D4_SAMPLE_DW * 4U, 0U,
+		};
+		const uint32_t copy = 2U;   /* RB_SAMPLE_COUNT_CONTROL.COPY */
+		const uint32_t perf = 1U;   /* RBBM_PERFCTR_CTL.ENABLE */
+
+		w = op2_c3_type0(ring, w, 0x2111U, cntAddr, 2);
+		w = op2_c3_type0(ring, w, 0x2110U, &copy, 1);
+		w = op2_c3_type0(ring, w, 0x0080U, &perf, 1);
 	}
 
 	/* F1 -- the state retired. If this is missing, F0 named the innocent. */
@@ -5187,7 +5312,7 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	if (numIdx == A306_D4_NO_DRAW) {
 		/* no CP_DRAW_INDX -- see above */
 	} else if (numIdx == A306_D4_RECT_FD3 ||
-	    numIdx == A306_D4_RECT_FULL) {
+	    numIdx == A306_D4_RECT_FULL || numIdx == A306_D4_RESOLVE) {
 		/*
 		 * b362 -- fd3's immediate-mode rectlist, five payload dwords
 		 * (fd3_gmem.c:283-291). The vertices are the two indices; for
@@ -5250,6 +5375,22 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 */
 	ring[w++] = cp_type3_packet(CP_WAIT_FOR_IDLE_OP, 1);
 	ring[w++] = 0U;
+
+	/*
+	 * b380 -- ZPASS_DONE, the sample-counter flush. It goes here, after
+	 * CP_WAIT_FOR_IDLE has proved the pipe is idle, so the counters it
+	 * writes describe the draw that just ran. A type-0 write to a scratch
+	 * register separates it from CACHE_FLUSH: b330/b336 showed that two
+	 * adjacent event packets wedge the CP, and the packet between them
+	 * costs two dwords.
+	 */
+	if (A306_D4_SAMPLE_CNT) {
+		const uint32_t zero = 0U;
+
+		ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 1);
+		ring[w++] = A306_CP_EVENT_ZPASS_DONE;
+		w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW, &zero, 1);
+	}
 
 	/*
 	 * The cache barrier, then the fence. It does not wait for the pipe --
@@ -5587,6 +5728,72 @@ op2_c3_page_scan(const uint32_t *buf, uint32_t dwords, uint32_t *hits,
 			*redAt = i;
 		}
 		(*hits)++;
+	}
+}
+
+/*
+ * b379 -- ask the SMMU whether the GPU faulted, after the draws rather than
+ * before them.
+ *
+ * Every write path this driver has tried comes out empty, and two completely
+ * different engines are involved: the RB's MRT store (b377, honest control)
+ * and RB_COPY_RESOLVE (b378). The CP's own CP_MEM_WRITE lands in the same
+ * buffer through the same physical address, so the address, the buffer and
+ * the CPU's view of it are all sound.
+ *
+ * A dropped SMMU transaction looks exactly like that from the CPU: the write
+ * never arrives, the AHB error register does not move (the SMMU terminates
+ * the transaction itself), and no GPU fault bit sets. C1 read CB0/CB1 FSR and
+ * FAR once, before any draw, and both were 0 -- so a fault logged now would
+ * be *this* driver's, and FAR would name the address the RB tried to touch,
+ * which is the one thing the memory scan cannot tell us.
+ *
+ * The global SMMU registers are secure and reading them resets the SoC (see
+ * the note at OP2_SMMU_CB0_PHYS), but the context banks are not, and they are
+ * already mapped by C1.
+ *
+ *   FSR nonzero   the GPU faulted. FAR is the address. If FAR is near the
+ *                 target the write path works and the address is wrong by a
+ *                 known factor; if it is nowhere near, read the fault type.
+ *   FSR zero      nothing the GPU did reached the SMMU as a fault, so the
+ *                 RB is not issuing the write at all.
+ */
+static void
+op2_smmu_cb_after_draws(void)
+{
+	volatile uint32_t *cb[2];
+
+	cb[0] = (volatile uint32_t *)ml_io_map(OP2_SMMU_CB0_PHYS,
+	    OP2_SMMU_CB_SIZE);
+	cb[1] = (volatile uint32_t *)ml_io_map(OP2_SMMU_CB1_PHYS,
+	    OP2_SMMU_CB_SIZE);
+	if (cb[0] == NULL || cb[1] == NULL) {
+		IOLog("OP2 GPU8916 C3Y: SMMU CB map failed after the draws "
+		    "(cb0=%p cb1=%p)\n", cb[0], cb[1]);
+		return;
+	}
+
+	for (uint32_t i = 0; i < 2; i++) {
+		const uint32_t sctlr = op2_rd(cb[i], OP2_CB_SCTLR);
+		const uint32_t fsr = op2_rd(cb[i], OP2_CB_FSR);
+		const uint32_t far = op2_rd(cb[i], OP2_CB_FAR);
+
+		IOLog("OP2 GPU8916 C3Y: CB%u after draws SCTLR=0x%08x M=%u "
+		    "FSR=0x%08x FAR=0x%08x (C1 saw FSR=0x%08x FAR=0x%08x)\n",
+		    i, sctlr, (sctlr & OP2_CB_SCTLR_M) ? 1 : 0, fsr, far,
+		    gOP2TZ.cbFsr[i], gOP2TZ.cbFar[i]);
+	}
+
+	if (op2_rd(cb[0], OP2_CB_FSR) != 0U ||
+	    op2_rd(cb[1], OP2_CB_FSR) != 0U) {
+		IOLog("OP2 GPU8916 C3Y: THE SMMU FAULTED DURING THE DRAWS -- "
+		    "FAR names the address the GPU tried to touch. A dropped "
+		    "transaction is invisible to AHB_ERROR_STATUS, which is why "
+		    "every scan in this project came back `changed 0`.\n");
+	} else {
+		IOLog("OP2 GPU8916 C3Y: the SMMU logged no fault across the "
+		    "draws, so nothing the GPU issued was translated and "
+		    "dropped -- the RB is not issuing the write.\n");
 	}
 }
 
@@ -6999,8 +7206,9 @@ OP2GPU8916::drawSysmem(void)
 		gOP2C3TargetProbeDw = A306_D4_WIDE_CTRL_DW;
 
 		IOLog("OP2 GPU8916 C3Y: wide draw: submitting 1 point at "
-		    "0x%08x (base+%u), scan %u KiB, control 0x%08x at "
-		    "+%u\n", tgtPhys, (unsigned)A306_D4_WIDE_BASE_OFF,
+		    "0x%08x (base+%u), scan %u KiB, "
+		    "control 0x%08x at +%u\n", tgtPhys,
+		    (unsigned)A306_D4_WIDE_BASE_OFF,
 		    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 		    A306_D4_WIDE_CTRL_VAL,
 		    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
@@ -7025,6 +7233,73 @@ OP2GPU8916::drawSysmem(void)
 		    op2_rd(fGPU, A3XX_CP_HW_FAULT),
 		    op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS));
 
+		/*
+		 * b380 -- the counters, read before the memory scan so a slow
+		 * scan cannot be mistaken for a silent ZPASS_DONE.
+		 *
+		 * fd3's count_samples() sums dwords 0, 4, 8 and 12 of the
+		 * sixteen the RB leaves behind (one group per MRT, so 0 is
+		 * MRT0). The absolute values are reported, not a delta --
+		 * this driver has no earlier sample to subtract.
+		 *
+		 *   counters still 0xdeadbeef   ZPASS_DONE never wrote; the
+		 *                               instrument failed, and nothing
+		 *                               below this line is readable
+		 *   counters written, all 0     fragments reached the RB and
+		 *                               every one was killed by depth,
+		 *                               stencil or the scissor
+		 *   counters written, nonzero   fragments reached the RB and
+		 *                               passed -- so the fault is the
+		 *                               store, not the rasteriser
+		 */
+		if (A306_D4_SAMPLE_CNT) {
+			uint32_t written = 0U, sum = 0U, firstNz = ~0U;
+			uint32_t firstNzVal = 0U;
+
+			for (uint32_t i = 0; i < A306_D4_SAMPLE_N; i++) {
+				const uint32_t v = st32[A306_D4_SAMPLE_DW + i];
+
+				if (v == A306_FILL) {
+					continue;
+				}
+				if (written == 0U) {
+					firstNz = i;
+					firstNzVal = v;
+				}
+				written++;
+			}
+			sum = st32[A306_D4_SAMPLE_DW + 0U] +
+			    st32[A306_D4_SAMPLE_DW + 4U] +
+			    st32[A306_D4_SAMPLE_DW + 8U] +
+			    st32[A306_D4_SAMPLE_DW + 12U];
+
+			IOLog("OP2 GPU8916 C3Y: SAMPLE counters: written %u/%u "
+			    "first +%u=0x%08x sum=%u\n", written,
+			    (unsigned)A306_D4_SAMPLE_N,
+			    (firstNz == ~0U) ? ~0U : firstNz, firstNzVal,
+			    sum);
+
+			if (written == 0U) {
+				IOLog("OP2 GPU8916 C3Y: ZPASS_DONE did not write "
+				    "the counters -- the sample instrument "
+				    "failed this boot, and no fragment "
+				    "conclusion can be drawn from it.\n");
+			} else if (sum == 0U) {
+				IOLog("OP2 GPU8916 C3Y: the sample counter "
+				    "ran and read ZERO -- fragments reached "
+				    "the RB and every one was killed before "
+				    "the store. The fault is depth, stencil "
+				    "or the scissor, not the write path.\n");
+			} else {
+				IOLog("OP2 GPU8916 C3Y: FRAGMENTS REACHED THE "
+				    "RB -- the sample counter read %u. The "
+				    "rasteriser and the clipper are sound, "
+				    "so the fault is the store itself.\n",
+				    sum);
+				gOP2C3Y.pagePixel = true;
+			}
+		}
+
 		op2_flush_dcache((vm_offset_t)fLadVirt, A306_D4_WIDE_BYTES);
 		/*
 		 * Two scans, and they answer different questions. The window
@@ -7043,13 +7318,13 @@ OP2GPU8916::drawSysmem(void)
 
 		IOLog("OP2 GPU8916 C3Y: WIDE draw into 0x%08x (%u KiB scan, "
 		    "base at +%u): idle=%u at=%u rptr %u->%u fences %u/4 "
-		    "window changed %u first +%u=0x%08x red %d outside %u "
+		    "window changed %u first +%u=0x%08x outside %u "
 		    "first +%u=0x%08x\n",
 		    tgtPhys, (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 		    (unsigned)A306_D4_WIDE_BASE_OFF, idle, start, rpBefore,
 		    rpAfter, landed, hits,
 		    (firstOff == ~0U) ? ~0U : firstOff * 4U, firstVal,
-		    (redAt == ~0U) ? -1 : (int)(redAt * 4U), outside,
+		    outside,
 		    (allOff == ~0U) ? ~0U : allOff * 4U, allVal);
 
 		if (lad[winDw + A306_D4_WIDE_CTRL_DW] != A306_D4_WIDE_CTRL_VAL) {
@@ -7061,21 +7336,13 @@ OP2GPU8916::drawSysmem(void)
 			    A306_D4_WIDE_CTRL_VAL,
 			    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U),
 			    lad[winDw + A306_D4_WIDE_CTRL_DW], hits);
-		} else if (redAt == A306_D4_CENTRE_DW) {
-			IOLog("OP2 GPU8916 C3Y: PAGE CONFIRMED -- the RB "
-			    "writes at BUF_BASE, raw, into a region the GPU "
-			    "is known to reach. The pixel is where the "
-			    "viewport says. The bug was never the pipe.\n");
-			gOP2C3Y.pagePixel = true;
 		} else if (hits > 1U || outside != 0U) {
-			IOLog("OP2 GPU8916 C3Y: the RB WROTE -- %u dwords in "
-			    "the window (first +%u=0x%08x, red %d) and %u "
-			    "outside it (first +%u=0x%08x). The base was "
-			    "written raw at 0x%08x, so a hit in the first "
-			    "16 KiB is the raw encoding and any other offset "
-			    "is a mapping bug worth reading.\n", hits,
-			    (firstOff == ~0U) ? ~0U : firstOff * 4U, firstVal,
-			    (redAt == ~0U) ? -1 : (int)(redAt * 4U), outside,
+			IOLog("OP2 GPU8916 C3Y: THE RB WROTE -- %u dwords in "
+			    "the window (first +%u=0x%08x) and %u outside "
+			    "it (first +%u=0x%08x), base written raw at "
+			    "0x%08x.\n",
+			    hits, (firstOff == ~0U) ? ~0U : firstOff * 4U,
+			    firstVal, outside,
 			    (allOff == ~0U) ? ~0U : allOff * 4U, allVal,
 			    tgtPhys);
 			gOP2C3Y.pagePixel = true;
@@ -7090,6 +7357,14 @@ OP2GPU8916::drawSysmem(void)
 			    (unsigned)A306_D4_WIDE_BASE_OFF,
 			    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
 		}
+
+		/*
+		 * b379 -- and then ask the SMMU, because a dropped
+		 * transaction is the one explanation that is invisible to
+		 * every instrument used so far. See
+		 * op2_smmu_cb_after_draws().
+		 */
+		op2_smmu_cb_after_draws();
 pageDone:
 		;
 	}
