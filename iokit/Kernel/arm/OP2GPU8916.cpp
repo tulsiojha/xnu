@@ -6964,15 +6964,37 @@ OP2GPU8916::drawSysmem(void)
 		 * 3055 of the target, which is 2,799 dwords past the end of
 		 * A306_D4_PAGE_SCAN_DW. That would have been a silent zero.
 		 *
-		 * b374: A306_D4_MANY_POINTS indices, not 1. b373 measured that
-		 * the RB's memory traffic scales with fragment count, so this
-		 * draw asks for the same 4.19 M fragments that lit VBIF up.
+		 * b374: ONE index, not A306_D4_MANY_POINTS. The first attempt
+		 * used 1,024 indices for maximum write pressure and the boot
+		 * died after the ladder step without ever reaching this block's
+		 * log -- i.e. the second submission wedged, exactly the shape
+		 * b367 paid for. A single 4092 px point already writes 16 KiB,
+		 * which is 4,096 times more than a 64 KiB scan needs to notice,
+		 * so the pressure was never worth the risk. One point is also
+		 * the configuration b372 proved retires 4/4 as a second
+		 * submission.
 		 */
+		IOLog("OP2 GPU8916 C3Y: wide draw: submitting 1 point at "
+		    "0x%08x (base+%u), scan %u KiB\n", tgtPhys,
+		    (unsigned)A306_D4_WIDE_BASE_OFF,
+		    (unsigned)(A306_D4_WIDE_BYTES / 1024U));
 		w = op2_c3_sysmem_stream(ring + start, statusPhys,
-		    0U, A306_D4_MANY_POINTS, tgtPhys, fenceDw0, fenceVal0);
+		    0U, 1U, tgtPhys, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+
+		/*
+		 * Log the fence before the scan, not after it. The scan walks
+		 * 1M dwords and the verdict line used to sit behind it, so a
+		 * slow scan and a wedged draw both showed up as "no line at
+		 * all" -- the same failure mode wearing two meanings, which is
+		 * the mistake this file keeps paying for. This line settles
+		 * which one it is.
+		 */
+		IOLog("OP2 GPU8916 C3Y: wide draw: fences %u/4 rptr %u->%u "
+		    "w=%u me=0x%08x\n", landed, rpBefore, rpAfter, w,
+		    op2_rd(fGPU, AXXX_CP_ME_CNTL));
 
 		op2_flush_dcache((vm_offset_t)fWideVirt, A306_D4_WIDE_BYTES);
 		op2_c3_sysmem_scan((const uint32_t *)fWideVirt,
