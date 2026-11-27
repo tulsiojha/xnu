@@ -3321,6 +3321,48 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  * pipe wedges, the guard is why a wedge can no longer cascade.
  */
 #define A306_D4_MANY_POINTS     1024U
+/*
+ * b391 -- the point count, as a variable, because it is the only thing that
+ * separates "per pixel" from "per point" at this target's size.
+ *
+ * b386 wrote 4,096 dwords with 1,024 points and b390 wrote none with 1. So the
+ * obvious reading was "1,024 x 4 dwords = 16 bytes per point". That reading
+ * has a rival that produces the identical number: a 4092-px point covers the
+ * whole 64x64 target, so ONE point should write 4,096 pixels, and 1,024 points
+ * overdraw the same 4,096. 64*64 = 4,096 and 1,024 * 16 B = 16,384 B = the
+ * target, so both models predict 4,096 and b386 could never have told them
+ * apart. b390 tried to break the tie with a single index and got a degenerate
+ * draw instead (counter 0, changed 1 -- no fragments at all), which is a fact
+ * about 1-index draws, not about the write.
+ *
+ * Halving the count does break the tie, because the two models diverge:
+ *
+ *   2,048 dwords (rows 0..31 only, 32..63 still fill)
+ *       the write is 16 bytes PER POINT, at a stride of 16 bytes from
+ *       BUF_BASE. The RB is not storing fragments, and the "colour" is a
+ *       per-vertex quantity. Rows 32..63 must be untouched fill.
+ *   4,096 dwords (whole target, same 32-byte period)
+ *       the write is PER PIXEL and the count is irrelevant past one point.
+ *       Then the whole of b386/b387/b388 is a fragment store with a wrong
+ *       value, and the remaining fault is the value alone.
+ *
+ * A half-covered target is also the first time this project would see a
+ * spatial boundary in the write, so the row dump reads row 0 AND row 40.
+ */
+#define A306_D4_POINTS_HALF     512U
+/*
+ * The point size the page draw actually writes, as one constant, because the
+ * log line and the packet must never be able to disagree.
+ *
+ * GRAS_SU_POINT_SIZE is `fixed radix=4` (a3xx.xml:815), so 0xffc0 is 4092.0 px
+ * and 0x10 would be 1.0 px. The value has been 0xffc0 since b374, which
+ * reverted b373's 1.0 px deliberately: b373 measured that the draw's cost
+ * scales with pixel area (`iter` 52 -> 2 for a 4092x reduction), so 1.0 px
+ * throws away the write pressure every scan in this file depends on. The
+ * 4092-px point is also what makes the page draw self-covering -- one point
+ * paints the whole 64x64 target from anywhere inside it.
+ */
+#define A306_D4_POINT_SIZE_VAL  0x0000ffc0U
 /* Pipe-side busy bits: VBIF, TSE, RAS, RB (RBBM_STATUS 15..18). */
 #define A306_RBBM_PIPE_BUSY     ((1U << 15) | (1U << 16) | \
 				 (1U << 17) | (1U << 18))
@@ -5202,7 +5244,7 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * maximum fragment count is what produced that traffic and the
 		 * wide scan wants the same write pressure.
 		 */
-		const uint32_t ptSize = 0x0000ffc0U;
+		const uint32_t ptSize = A306_D4_POINT_SIZE_VAL;
 		const uint32_t pt[2] = { 0xffc00010U, ptSize };
 
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &out, 1);
@@ -7479,13 +7521,27 @@ OP2GPU8916::drawSysmem(void)
 		 */
 		gOP2C3TargetProbeDw = A306_D4_WIDE_CTRL_DW;
 
-		IOLog("OP2 GPU8916 C3Y: b388 point draw, first submission: "
-		    "DEST 0x%08x (reg 0x%08x), %u auto-indexed points via "
-		    "the VS, FS const (0.25,0.5,0.75,1.0) so the stored "
-		    "dword maps every channel, ladder OFF, scan %u KiB, "
-		    "control 0x%08x at +%u\n",
+		/*
+		 * b391 -- print the point size from the same constant the
+		 * stream uses, so the log cannot disagree with the packet.
+		 * b390's own comment claimed 1.0 px while the driver wrote
+		 * 4092; that is the mistake this line exists to prevent.
+		 *
+		 * The size is `fixed radix=4`, so it is printed as
+		 * whole.frac with integer arithmetic -- kernel printf has
+		 * no %f, and a float format here would be a silent lie at
+		 * exactly the place this line is meant to stop lying.
+		 */
+		IOLog("OP2 GPU8916 C3Y: b391 %u points (not 1024, not 1), "
+		    "point size 0x%08x = %u.%u px, DEST 0x%08x (reg 0x%08x), "
+		    "same state, same shaders, same fences. Per-point "
+		    "predicts 2048 dwords in rows 0..31; per-pixel predicts "
+		    "4096. scan %u KiB, control 0x%08x at +%u\n",
+		    (unsigned)A306_D4_POINTS_HALF,
+		    (unsigned)A306_D4_POINT_SIZE_VAL,
+		    (unsigned)(A306_D4_POINT_SIZE_VAL >> 4),
+		    (unsigned)(((A306_D4_POINT_SIZE_VAL & 0xfU) * 10U) >> 4),
 		    tgtPhys, A306_BUF_BASE(tgtPhys),
-		    (unsigned)A306_D4_MANY_POINTS,
 		    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 		    A306_D4_WIDE_CTRL_VAL,
 		    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
@@ -7521,8 +7577,53 @@ OP2GPU8916::drawSysmem(void)
 		 * so 1,024 points is ~1.1 M) and, on every previous boot,
 		 * `changed 0`.
 		 */
+		/*
+		 * b391 -- 512 points. Per pixel, or per point?
+		 *
+		 * b390 ran with ONE index and the answer was not any of the
+		 * three branches it pre-registered: the sample counter read
+		 * 0 and the window changed exactly 1 dword, which was the
+		 * CP control at +49152. Zero data dwords. So a 1-index draw
+		 * produces no fragments at all -- a fact about 1-index
+		 * draws, and it cannot discriminate anything about the
+		 * write.
+		 *
+		 * Worse, b390's premise was wrong and the wrong premise was
+		 * written into its own comment: "GRAS_SU_POINT_SIZE is 1.0
+		 * px (0x10, b373)". The driver writes 0xffc0 = 4092 px
+		 * (ptSize at :5205, unconditional; GRAS_SU_POINT_MINMAX
+		 * 0xffc00010 agrees). 1.0 px was a b373 rung that b374
+		 * deliberately reverted to 0xffc0 for write pressure.
+		 *
+		 * So a single point covers the whole 64x64 target, and
+		 * b386's 4,096 dwords is exactly what ONE point should
+		 * write. The "1,024 x 4 dwords = 16 bytes per point"
+		 * arithmetic that b390 was built on is a coincidence: 64*64
+		 * = 4,096 and 1,024 * 16 B = 16,384 B = the target size.
+		 * Both models predict 4,096 at 1,024 points and no boot so
+		 * far could separate them.
+		 *
+		 * The count separates them. Halve it:
+		 *
+		 *   2,048 dwords, rows 0..31 changed and rows 32..63 still
+		 *   0xa5a5a5a5
+		 *       the write is 16 bytes PER POINT at a 16-byte stride
+		 *       from BUF_BASE. The RB is not storing fragments, and
+		 *       the "colour" is a per-vertex quantity.
+		 *
+		 *   4,096 dwords, whole target, same 32-byte period
+		 *       the write is PER PIXEL and independent of the point
+		 *       count past one. Then b386/b387/b388 are a fragment
+		 *       store whose VALUE is wrong, and the fault is the
+		 *       value alone -- coverage, addressing and pitch are
+		 *       already right.
+		 *
+		 * The row dump reads row 0 and row 40 for this one, so a
+		 * half-covered target is visible as a boundary in the log
+		 * rather than inferred from a count.
+		 */
 		w = op2_c3_sysmem_stream(ring + start, statusPhys,
-		    0U, A306_D4_MANY_POINTS, tgtPhys, fenceDw0, fenceVal0);
+		    0U, A306_D4_POINTS_HALF, tgtPhys, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
@@ -7686,37 +7787,42 @@ OP2GPU8916::drawSysmem(void)
 		    (allOff == ~0U) ? ~0U : allOff * 4U, allVal);
 
 		/*
-		 * b388 -- the whole first row, not eight dwords.
+		 * b391 -- row 0 and row 40, not four lines of row 0.
 		 *
-		 * b387 changed the fragment constant from (1,0,0,1) to
-		 * (0.25,0.5,0.75,1.0) and the stored dword did not change:
-		 * still 0x00ff0000. So the FS constant is not reaching the
-		 * store, and the question is no longer "which channel
-		 * order" but "what is being written". Eight dwords showed
-		 * dwords 0..3 = 0x00ff0000 and 4..7 = 0xff000000, which is
-		 * (0,0,1,0) and (0,0,0,1) as RGBA8 -- two basis vectors --
-		 * so there is structure at a four-dword period and eight
-		 * dwords are not enough to name it.
+		 * b388's four lines of row 0 named the period: four dwords
+		 * of 0x00ff0000, four of 0, every 32 bytes, identical in
+		 * every row. That question is answered, so row 0 no longer
+		 * needs 64 dwords.
 		 *
-		 * A full 64-dword row in four lines: the period, whether
-		 * the pattern is a gradient, and whether it repeats per row
-		 * are all visible in one boot.
+		 * What is not answered is whether the write is per pixel or
+		 * per point, and 512 points makes that visible as a
+		 * boundary: a 16-bytes-per-point write fills 8,192 bytes =
+		 * rows 0..31 and leaves rows 32..63 as fill. Row 40 is
+		 * inside the region that must still be 0xa5a5a5a5 if the
+		 * write is per point, and inside the region that must carry
+		 * the same 32-byte period if it is per pixel. One boot, and
+		 * the answer is a value in the log rather than an inference
+		 * from a total.
 		 */
-		for (uint32_t r = 0U; r < 4U; r++) {
-			const uint32_t o = r * 16U;
+		for (uint32_t r = 0U; r < 2U; r++) {
+			const uint32_t rowDw = r ? 40U * A306_TGT_W : 0U;
 
-			IOLog("OP2 GPU8916 C3Y: b388 row0[%2u..%2u]: "
-			    "%08x %08x %08x %08x %08x %08x %08x %08x "
-			    "%08x %08x %08x %08x %08x %08x %08x %08x\n",
-			    o, o + 15U,
-			    lad[winDw + o + 0U], lad[winDw + o + 1U],
-			    lad[winDw + o + 2U], lad[winDw + o + 3U],
-			    lad[winDw + o + 4U], lad[winDw + o + 5U],
-			    lad[winDw + o + 6U], lad[winDw + o + 7U],
-			    lad[winDw + o + 8U], lad[winDw + o + 9U],
-			    lad[winDw + o + 10U], lad[winDw + o + 11U],
-			    lad[winDw + o + 12U], lad[winDw + o + 13U],
-			    lad[winDw + o + 14U], lad[winDw + o + 15U]);
+			for (uint32_t q = 0U; q < 4U; q++) {
+				const uint32_t o = rowDw + q * 16U;
+
+				IOLog("OP2 GPU8916 C3Y: b391 row%2u[%2u..%2u]: "
+				    "%08x %08x %08x %08x %08x %08x %08x %08x "
+				    "%08x %08x %08x %08x %08x %08x %08x %08x\n",
+				    r ? 40U : 0U, q * 16U, q * 16U + 15U,
+				    lad[winDw + o + 0U], lad[winDw + o + 1U],
+				    lad[winDw + o + 2U], lad[winDw + o + 3U],
+				    lad[winDw + o + 4U], lad[winDw + o + 5U],
+				    lad[winDw + o + 6U], lad[winDw + o + 7U],
+				    lad[winDw + o + 8U], lad[winDw + o + 9U],
+				    lad[winDw + o + 10U], lad[winDw + o + 11U],
+				    lad[winDw + o + 12U], lad[winDw + o + 13U],
+				    lad[winDw + o + 14U], lad[winDw + o + 15U]);
+			}
 		}
 
 		if (lad[winDw + A306_D4_WIDE_CTRL_DW] != A306_D4_WIDE_CTRL_VAL) {
