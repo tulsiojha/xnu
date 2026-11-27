@@ -4070,10 +4070,33 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  * The offset of the first changed dword therefore names the encoding, and
  * `changed 0` over 4 MiB means the RB writes nowhere in 4 MiB at all.
  */
-#define A306_D4_WIDE_BYTES      (1U * 1024U * 1024U)
+#define A306_D4_WIDE_BYTES      A306_D4_ALLOC
 #define A306_D4_WIDE_BASE_OFF   65536U
 #define A306_D4_WIDE_DW         (A306_D4_WIDE_BYTES / 4U)
 #define A306_D4_WINDOW_DW       (A306_D4_TGT_STRIDE / 4U)
+/*
+ * b377 -- the control dword, and it is the whole point of this boot.
+ *
+ * Every wide scan so far has ended in `changed 0`, and `changed 0` has two
+ * readings that a scan cannot tell apart on its own: the RB wrote nothing,
+ * or the scan is walking memory the GPU never had anything to do with --
+ * wrong base, stale address, a buffer that moved. b374b's `changed 0` over
+ * 4 MiB was reported as the first of those, and nothing in that boot
+ * distinguished it from the second.
+ *
+ * So the same submission that draws also writes one dword, by CP_MEM_WRITE,
+ * to a known offset in the same target: `gOP2C3TargetProbeDw` at 5090. It
+ * lands at byte 32768 of the 64 KiB window, clear of the 16 KiB the 4092 px
+ * point can cover at the base, and it proves -- inside this boot, for this
+ * buffer, through this exact `tgtPhys` -- that the window is live.
+ *
+ *   control present, nothing else   the RB wrote nothing in 128 KiB
+ *   control missing                 the scan proves NOTHING this boot, and
+ *                                   the verdict says so instead of reporting
+ *                                   a false negative
+ */
+#define A306_D4_WIDE_CTRL_DW    8192U
+#define A306_D4_WIDE_CTRL_VAL   0xdeadbe01U
 /* 31.5f: fd3's translate - 0.5, i.e. the centre of pixel 31. */
 #define A306_D4_HALF            0x41fc0000U
 /*
@@ -5590,32 +5613,23 @@ OP2GPU8916::drawSysmem(void)
 		}
 	}
 	/*
-	 * b374 -- the 4 MiB target for the wide scan. Allocated once and
-	 * pattern-filled every boot, because the fill is the measurement: a
-	 * dword that is no longer A306_TGT_PATTERN is a dword the RB wrote,
-	 * wherever it happens to be.
+	 * b377 -- the wide scan uses the ladder buffer, not a new allocation.
+	 *
+	 * b374b/b375/b376 all measured `changed 0` and all three failed to reach
+	 * the root-media wait -- b374b died at vfsinit with 4 MiB leaked, b375
+	 * panicked on a bad free, b376 died at vfsinit with 1 MiB properly
+	 * freed. The one thing they share is an IOMallocContiguous taken during
+	 * the platform-expert stage. That is an instrument altering the system
+	 * it measures, and the measurement is worth nothing if it costs the
+	 * boot.
+	 *
+	 * It is also unnecessary. The ladder buffer is already A306_D4_ALLOC =
+	 * 128 KiB, pattern-filled, and contiguous. Putting the target at +64 KiB
+	 * covers both encodings this test claims: raw lands at +64 KiB and
+	 * packed at +32 KiB, both inside 128 KiB. So the allocation, the fill
+	 * and the free all go away, and the scan becomes a walk over memory
+	 * that already existed.
 	 */
-	if (fWideVirt == NULL) {
-		fWideVirt = IOMallocContiguous(A306_D4_WIDE_BYTES, PAGE_SIZE,
-		    &fWidePhys);
-		if (fWideVirt == NULL) {
-			IOLog("OP2 GPU8916 C3Y: wide alloc failed (%u bytes) "
-			    "- no wide scan this boot\n",
-			    (unsigned)A306_D4_WIDE_BYTES);
-		}
-	}
-	if (fWideVirt != NULL) {
-		uint32_t *wide = (uint32_t *)fWideVirt;
-
-		for (uint32_t i = 0; i < A306_D4_WIDE_DW; i++) {
-			wide[i] = A306_TGT_PATTERN;
-		}
-		op2_flush_dcache((vm_offset_t)fWideVirt, A306_D4_WIDE_BYTES);
-		IOLog("OP2 GPU8916 C3Y: wide target 0x%08x, %u KiB, base at "
-		    "+%u, filled 0x%08x\n", (uint32_t)fWidePhys,
-		    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
-		    (unsigned)A306_D4_WIDE_BASE_OFF, A306_TGT_PATTERN);
-	}
 
 	uint32_t *lad = (uint32_t *)fLadVirt;
 	for (uint32_t i = 0; i < A306_D4_ALLOC / 4U; i++) {
@@ -6932,15 +6946,16 @@ OP2GPU8916::drawSysmem(void)
 	 */
 	{
 		/*
-		 * b374: the target is the wide buffer's offset 64 KiB, not the
-		 * status page. See A306_D4_WIDE_BYTES for why every encoding
-		 * lands inside this one.
+		 * b374/b377: the target is the ladder buffer's offset 64 KiB.
+		 * See A306_D4_WIDE_BYTES for why that covers every encoding
+		 * this test claims.
 		 */
-		const uint32_t tgtPhys = (uint32_t)fWidePhys +
-		    A306_D4_WIDE_BASE_OFF;
+		const uint32_t tgtPhys = tgtBase + A306_D4_WIDE_BASE_OFF;
+		const uint32_t winDw = A306_D4_WIDE_BASE_OFF / 4U;
 		const uint32_t fenceDw0 = A306_D4_PAGE_FENCE_DW;
 		const uint32_t fenceVal0 = A306_D4_BASE + 200U;
 		uint32_t hits, redAt, firstOff, firstVal;
+		uint32_t allHits, allRed, allOff, allVal, outside;
 		uint32_t landed, w, idle, start, rpBefore, rpAfter;
 
 		op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
@@ -6974,15 +6989,27 @@ OP2GPU8916::drawSysmem(void)
 		 * the configuration b372 proved retires 4/4 as a second
 		 * submission.
 		 */
+		/*
+		 * b377: arm the control before the stream is built, because
+		 * the stream reads gOP2C3TargetProbeDw while it is being
+		 * written (5090). It was left indeterminate here before --
+		 * set only by one ladder step and reset by another -- so the
+		 * wide scan had no control at all.
+		 */
+		gOP2C3TargetProbeDw = A306_D4_WIDE_CTRL_DW;
+
 		IOLog("OP2 GPU8916 C3Y: wide draw: submitting 1 point at "
-		    "0x%08x (base+%u), scan %u KiB\n", tgtPhys,
-		    (unsigned)A306_D4_WIDE_BASE_OFF,
-		    (unsigned)(A306_D4_WIDE_BYTES / 1024U));
+		    "0x%08x (base+%u), scan %u KiB, control 0x%08x at "
+		    "+%u\n", tgtPhys, (unsigned)A306_D4_WIDE_BASE_OFF,
+		    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
+		    A306_D4_WIDE_CTRL_VAL,
+		    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
 		w = op2_c3_sysmem_stream(ring + start, statusPhys,
 		    0U, 1U, tgtPhys, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+		gOP2C3TargetProbeDw = ~0U;
 
 		/*
 		 * Log the fence before the scan, not after it. The scan walks
@@ -6993,88 +7020,77 @@ OP2GPU8916::drawSysmem(void)
 		 * which one it is.
 		 */
 		IOLog("OP2 GPU8916 C3Y: wide draw: fences %u/4 rptr %u->%u "
-		    "w=%u me=0x%08x\n", landed, rpBefore, rpAfter, w,
-		    op2_rd(fGPU, AXXX_CP_ME_CNTL));
+		    "w=%u me=0x%08x fault=0x%08x ahb=0x%08x\n", landed,
+		    rpBefore, rpAfter, w, op2_rd(fGPU, AXXX_CP_ME_CNTL),
+		    op2_rd(fGPU, A3XX_CP_HW_FAULT),
+		    op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS));
 
-		op2_flush_dcache((vm_offset_t)fWideVirt, A306_D4_WIDE_BYTES);
-		op2_c3_sysmem_scan((const uint32_t *)fWideVirt,
-		    A306_D4_WIDE_DW, &hits, &redAt, &firstOff, &firstVal);
+		op2_flush_dcache((vm_offset_t)fLadVirt, A306_D4_WIDE_BYTES);
+		/*
+		 * Two scans, and they answer different questions. The window
+		 * scan is the measurement, and its offsets stay
+		 * window-relative so `red 0` means exactly what it means in
+		 * every ladder step. The whole-buffer scan exists only to
+		 * catch a write that missed the window by a little; it is
+		 * reported as `outside` rather than folded into `changed`,
+		 * because folding them is how a stray hit becomes a verdict.
+		 */
+		op2_c3_sysmem_scan((const uint32_t *)fLadVirt + winDw,
+		    A306_D4_WINDOW_DW, &hits, &redAt, &firstOff, &firstVal);
+		op2_c3_sysmem_scan((const uint32_t *)fLadVirt,
+		    A306_D4_WIDE_DW, &allHits, &allRed, &allOff, &allVal);
+		outside = allHits - hits;
 
 		IOLog("OP2 GPU8916 C3Y: WIDE draw into 0x%08x (%u KiB scan, "
 		    "base at +%u): idle=%u at=%u rptr %u->%u fences %u/4 "
-		    "changed %u first +%u=0x%08x red %d\n",
+		    "window changed %u first +%u=0x%08x red %d outside %u "
+		    "first +%u=0x%08x\n",
 		    tgtPhys, (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 		    (unsigned)A306_D4_WIDE_BASE_OFF, idle, start, rpBefore,
 		    rpAfter, landed, hits,
 		    (firstOff == ~0U) ? ~0U : firstOff * 4U, firstVal,
-		    (redAt == ~0U) ? -1 : (int)(redAt * 4U));
+		    (redAt == ~0U) ? -1 : (int)(redAt * 4U), outside,
+		    (allOff == ~0U) ? ~0U : allOff * 4U, allVal);
 
-		if (redAt == A306_D4_CENTRE_DW) {
+		if (lad[winDw + A306_D4_WIDE_CTRL_DW] != A306_D4_WIDE_CTRL_VAL) {
+			IOLog("OP2 GPU8916 C3Y: WIDE CONTROL MISSING -- "
+			    "0x%08x is not at +%u of the window, it holds "
+			    "0x%08x. The scan is not looking at the memory "
+			    "the GPU was pointed at, so `changed %u` says "
+			    "NOTHING about the RB this boot.\n",
+			    A306_D4_WIDE_CTRL_VAL,
+			    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U),
+			    lad[winDw + A306_D4_WIDE_CTRL_DW], hits);
+		} else if (redAt == A306_D4_CENTRE_DW) {
 			IOLog("OP2 GPU8916 C3Y: PAGE CONFIRMED -- the RB "
 			    "writes at BUF_BASE, raw, into a region the GPU "
 			    "is known to reach. The pixel is where the "
 			    "viewport says. The bug was never the pipe.\n");
 			gOP2C3Y.pagePixel = true;
-		} else if (hits != 0U) {
-			/*
-			 * b374: the offset names the encoding, so it is
-			 * decoded here rather than left to a reader with the
-			 * table in front of them.
-			 */
-			const uint32_t off = (firstOff == ~0U) ? ~0U :
-			    firstOff * 4U;
-			IOLog("OP2 GPU8916 C3Y: the RB WROTE, at +%u bytes "
-			    "from the allocation base (target was set at "
-			    "+%u): %s\n", off,
-			    (unsigned)A306_D4_WIDE_BASE_OFF,
-			    (off >= A306_D4_WIDE_BASE_OFF - 8192U &&
-			     off < A306_D4_WIDE_BASE_OFF + 16384U) ?
-			    "raw -- BUF_BASE is the address, and the target "
-			    "was being missed, not unwritten" :
-			    ((off >= (A306_D4_WIDE_BASE_OFF / 2U) - 8192U &&
-			      off < (A306_D4_WIDE_BASE_OFF / 2U) + 16384U) ?
-			     "packed -- the field is (addr>>5)<<4 after all" :
-			     "neither raw nor packed -- read the offset"));
+		} else if (hits > 1U || outside != 0U) {
+			IOLog("OP2 GPU8916 C3Y: the RB WROTE -- %u dwords in "
+			    "the window (first +%u=0x%08x, red %d) and %u "
+			    "outside it (first +%u=0x%08x). The base was "
+			    "written raw at 0x%08x, so a hit in the first "
+			    "16 KiB is the raw encoding and any other offset "
+			    "is a mapping bug worth reading.\n", hits,
+			    (firstOff == ~0U) ? ~0U : firstOff * 4U, firstVal,
+			    (redAt == ~0U) ? -1 : (int)(redAt * 4U), outside,
+			    (allOff == ~0U) ? ~0U : allOff * 4U, allVal,
+			    tgtPhys);
 			gOP2C3Y.pagePixel = true;
 		} else {
-			IOLog("OP2 GPU8916 C3Y: the RB wrote NOTHING in 4 MiB "
-			    "around a base set at +%u, with %u points of "
-			    "4092 px retired 4/4 and VBIF busy for the whole "
-			    "draw. The writes are not going to system memory "
-			    "at all.\n", (unsigned)A306_D4_WIDE_BASE_OFF,
-			    A306_D4_MANY_POINTS);
+			IOLog("OP2 GPU8916 C3Y: the RB wrote NOTHING in %u "
+			    "KiB around a base set at +%u, with 1 point of "
+			    "4092 px retired 4/4 -- and the control dword "
+			    "landed at +%u, so the window is live and the "
+			    "scan is honest. The fragments are not going to "
+			    "system memory.\n",
+			    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
+			    (unsigned)A306_D4_WIDE_BASE_OFF,
+			    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
 		}
 pageDone:
-		/*
-		 * b375 -- give the 4 MiB back.
-		 *
-		 * b374b's measurement was sound but its boot was not: `boots=0`,
-		 * two cycles dying at vfsinit, no panic. The only difference from
-		 * b372/b373 was a 4 MiB IOMallocContiguous taken during the
-		 * platform-expert stage and never returned, in a 768 MB system --
-		 * a large contiguous block claimed before the root media is
-		 * mounted. That is an instrument changing the experiment it is
-		 * measuring, which this project has a rule against.
-		 *
-		 * So the buffer is freed as soon as the scan is done, and
-		 * re-allocated and re-filled next boot. The measurement is
-		 * unchanged -- the same 4 MiB, filled, drawn into, scanned -- and
-		 * the boot gets its memory back.
-		 */
-		if (fWideVirt != NULL) {
-			/*
-			 * b376 -- IOFreeContiguous, not IOFree.
-			 *
-			 * b375 used IOFree and panicked: "kfree: size 4194304 >
-			 * kalloc_largest_allocated 262145". IOMallocContiguous
-			 * does not come from kalloc, so IOFree's size check
-			 * rejects it. IOFreeContiguous is the documented
-			 * counterpart (IOLib.h:129, deprecated but present).
-			 */
-			IOFreeContiguous(fWideVirt, A306_D4_WIDE_BYTES);
-			fWideVirt = NULL;
-			fWidePhys = 0;
-		}
 		;
 	}
 

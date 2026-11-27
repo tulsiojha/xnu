@@ -122,9 +122,6 @@ private:
 	 */
 	void *fLadVirt;
 	uint64_t fLadPhys;
-	/* b374: the 4 MiB target the wide scan needs -- see A306_D4_WIDE_BYTES. */
-	void *fWideVirt;
-	uint64_t fWidePhys;
 	bool drawSysmem(void);
 };
 
