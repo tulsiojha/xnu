@@ -4137,8 +4137,43 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  * 65,536 points never drain. So the witness has nothing left to prove on this
  * rung; what the rung is for now is the *threshold*, and what the guard is
  * for is that a rung which fails can no longer take the boot down with it.
+ *
+ * b385: OFF. This is not a retreat from the ladder's result -- the ladder's
+ * result is settled -- it is the removal of a confound that has been in every
+ * page-draw boot since b374, and it is the reason the sample counter has never
+ * been readable.
+ *
+ * Two things follow from the ladder running first, and both are defects in the
+ * experiment rather than in the driver:
+ *
+ *   1. THE PAGE DRAW IS SUBMISSION TWO. The comment below the loop says so in
+ *      as many words -- "the page draw below is a *second* submission" -- and
+ *      this project has measured, repeatedly and at the cost of boots, that a
+ *      second submission is not trustworthy: b328's three identical rungs went
+ *      3/3 then 2/3, b339 sub2 read 2/4, b367's two scratch writes ahead of
+ *      the draw turned 4/4 into 0/4. The one measurement this driver is built
+ *      around -- does the RB write colour -- has therefore never once been
+ *      taken under the condition the file itself insists on.
+ *
+ *   2. THE SAMPLE COUNTER MEASURES THE LADDER. RB_SAMPLE_COUNT_CONTROL is
+ *      armed by op2_c3_sysmem_stream, which BOTH the ladder step and the page
+ *      draw call, and the counter is not reset between them. So ZPASS_DONE in
+ *      the page draw copies the *cumulative* count, and the readout at the end
+ *      describes the ladder's 1,024 points, not the page draw's fragments.
+ *      That is exactly why 0x0010c000 is byte-identical across b380 (a point
+ *      draw), b382 (a packed-base point draw) and b383 (a 64x64 resolve):
+ *      three different page draws, one number, because the number is the
+ *      ladder's. "Fragments reach the RB" was never measured for the page
+ *      draw at all -- and the page draw is the only draw whose colour is at
+ *      issue.
+ *
+ * With the ladder off, the page draw is the first and only submission of the
+ * boot, the counter measures it alone, and the readout's existing three-way
+ * branch becomes live for the first time. The ladder buffer is still
+ * pattern-filled and still scanned -- that code is outside the loop -- so the
+ * target-side evidence is unchanged.
  */
-#define A306_D4_RUN_LADDER      1
+#define A306_D4_RUN_LADDER      0
 /*
  * b349: the b348 calibration is compiled but NOT run.
  *
@@ -7421,16 +7456,35 @@ OP2GPU8916::drawSysmem(void)
 		 */
 		gOP2C3TargetProbeDw = A306_D4_WIDE_CTRL_DW;
 
-		IOLog("OP2 GPU8916 C3Y: b384 RB_COPY_CLEAR: DEST 0x%08x "
-		    "(reg 0x%08x) <- 0x11223344 55667788 99aabbcc "
-		    "ddeeff00, 64x64 rectlist, no rasterisation, "
-		    "scan %u KiB, control 0x%08x at +%u\n",
+		IOLog("OP2 GPU8916 C3Y: b385 first-submission fragment draw: "
+		    "DEST 0x%08x (reg 0x%08x), 64x64 rasterised rectlist "
+		    "(no copy engine), ladder OFF so the sample counter "
+		    "measures THIS draw alone, scan %u KiB, control 0x%08x "
+		    "at +%u\n",
 		    tgtPhys, A306_BUF_BASE(tgtPhys),
 		    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 		    A306_D4_WIDE_CTRL_VAL,
 		    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
+		/*
+		 * b385 -- A306_D4_RECT_FULL, not A306_D4_CLEAR.
+		 *
+		 * RB_COPY_CLEAR (b384) is a copy-engine operation: it
+		 * writes the destination through RB_COPY_*, and by
+		 * construction it rasterises nothing, so it produces no
+		 * samples and the counter could not have said anything
+		 * about it even without the ladder. The question this
+		 * boot asks needs a draw that goes through GRAS -> RB ->
+		 * colour unit, and DI_PT_RECTLIST with DI_SRC_SEL_IMMEDIATE
+		 * is the only draw in this driver that does that without a
+		 * vertex shader, a constant file or a VFD fetch
+		 * (fd3_gmem.c:283-291, where fd3 uses the same shape).
+		 *
+		 * 64x64 at RGBA8 is 4,096 fragments. That is the number the
+		 * counter should report, and it is large enough that a
+		 * nonzero reading cannot be a stray dword.
+		 */
 		w = op2_c3_sysmem_stream(ring + start, statusPhys,
-		    0U, A306_D4_CLEAR, tgtPhys, fenceDw0, fenceVal0);
+		    0U, A306_D4_RECT_FULL, tgtPhys, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
