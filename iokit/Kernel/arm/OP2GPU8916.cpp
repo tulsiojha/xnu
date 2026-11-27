@@ -373,6 +373,14 @@ static struct {
 #define CP_NOP_OP                   0x10U
 #define CP_MEM_WRITE_OP             0x3dU
 /*
+ * b352: adreno_pm4.xml, adreno_pm4_type3_packets --
+ *   <value name="CP_ME_INIT" value="0x48"/>
+ *   <doc>initialize CP's micro-engine</doc>
+ * 17 payload dwords on a3xx (mainline a3xx_gpu.c:91, OUT_PKT3(ring,
+ * CP_ME_INIT, 17)).
+ */
+#define CP_ME_INIT_OP               0x48U
+/*
  * adreno_pm4.xml: CP_DRAW_INDX is 0x22 and takes three payload dwords --
  * viz-query info, VGT_DRAW_INITIATOR, vertex count (freedreno_draw.h:92 emits
  * exactly that, and fd3_gmem.c:929 the same shape for its dummy draw).
@@ -612,6 +620,7 @@ static struct {
 	uint32_t vbifClkon, vbifGateOffWr, vbifArbCtl;
 	uint32_t intStatus;
 } gOP2C2;
+
 
 /*
  * Stage C3. Same shape as C2 -- a page of distinguishable values rather than
@@ -1389,6 +1398,13 @@ OP2GPU8916::verifyBlock(void)
 	    gOP2GPUResult.ahbError);
 }
 
+/*
+ * b352: the b351 register recon dump. OFF -- reading 0x0c07 resets the SoC
+ * and kills the boot before any experiment in hwInit() can report. See the
+ * note inside hwInit() before turning it back on.
+ */
+#define A306_RUN_RECON  0
+
 bool
 OP2GPU8916::hwInit(void)
 {
@@ -1431,7 +1447,27 @@ OP2GPU8916::hwInit(void)
 	 * look for is a register where aboot's value and ours disagree in a
 	 * field that gates work rather than shaping it.
 	 */
-	{
+	/*
+	 * b352: the recon dump is compiled but OFF, and it must stay off until
+	 * its range is fixed.
+	 *
+	 * b351 ran it and the SoC reset inside the *first* line: the log ends
+	 *
+	 *   b351 dump c00: deafbead 00000000 00000000 00000000 00000000 ...
+	 *   b351 dump c08: 00000000 00000000 000000P_ME_CNTL=0x50000001
+	 *
+	 * i.e. the read at 0x0c07 killed the boot. 0x0c00 is the RB/GRAS
+	 * block, which sits below the pipe window and was assumed safe on that
+	 * basis; it is not. So "the 3D register file is readable from the CPU"
+	 * is false for at least 0x0c07, and a dump that begins at 0x0c00 can
+	 * never reach the 0x2000 range it was written for.
+	 *
+	 * The experiment b352 runs is worth more than the recon: a boot that
+	 * resets in hwInit cannot report whether the ME retires CP_ME_INIT.
+	 * The range resumes at 0x0c08 -- or, better, at 0x2000 alone -- in a
+	 * boot of its own.
+	 */
+	if (A306_RUN_RECON) {
 		static const uint32_t kBase[2] = { 0x0c00U, 0x2000U };
 		static const uint32_t kDwords[2] = { 0x100U, 0x300U };
 
@@ -1501,6 +1537,151 @@ OP2GPU8916::hwInit(void)
 
 	gOP2GPUResult.hwInited = true;
 	return true;
+}
+
+/*
+ * ===========================================================================
+ * b352 -- CP_ME_INIT, the one packet mainline sends that this port never did.
+ * ===========================================================================
+ *
+ * This is the first experiment in a while that is not a variation on the
+ * draw state. It comes from reading the whole of a3xx_hw_init() instead of
+ * the parts this driver had already copied, and finding a call at the end
+ * that has no counterpart here:
+ *
+ *     gpu_write(gpu, REG_AXXX_CP_ME_CNTL, 0);      <- clear ME_HALT
+ *     return a3xx_me_init(gpu) ? 0 : -EINVAL;
+ *
+ * a3xx_me_init() appends one CP_ME_INIT packet to the ring, flushes the
+ * write pointer, and waits for a3xx_idle(). Every a3xx the Linux kernel has
+ * ever driven gets this packet on every hardware init. This port has
+ * CP_ME_INIT in its own header comment, listed as "stage C's problem"
+ * (line 6) and described at line 49 -- and it has never emitted it. The
+ * header comment says the ME is "loaded and verified with the ME left
+ * halted", and stage C unhalts it and submits without ever coming back for
+ * the init.
+ *
+ * Why this is the right thing to test now, in one paragraph. b349
+ * established the shape of the failure with a pipe-drain probe: the first
+ * draw is accepted (F2 lands, 4/4) and never leaves the pipe, and a second
+ * draw blocks at CP_DRAW_INDX (2/4) on both boots with the vertex counts
+ * swapped. A draw that is *accepted* and never *dispatched*, followed by a
+ * draw that cannot even be accepted, is what a ring-out queue that never
+ * drains looks like from the ring. The ME is the block that owns that
+ * queue, and CP_ME_INIT is the packet that initialises the ME: it is the
+ * last thing a3xx_hw_init() does, and it is the only packet in the whole
+ * init sequence that this port omits. A ME that was never initialised would
+ * still execute CP_MEM_WRITE and CP_EVENT_WRITE -- ME-local memory traffic,
+ * which is all this driver has ever proven works -- and could stall the
+ * first packet that has to be forwarded to the 3D front end. That is the
+ * shape of the observed asymmetry: the CP is demonstrably alive, and only
+ * the draw stalls.
+ *
+ * The payload is mainline's, verbatim (a3xx_gpu.c:87-112), because the
+ * point of the experiment is "does the packet a working driver sends change
+ * the outcome", not "can this port guess the payload". If the guess were
+ * wrong the experiment would answer nothing about the hypothesis.
+ *
+ * The a2xx version of this packet (a2xx_gpu.c) is 18 dwords and carries
+ * field comments -- "All fields present (bits 9:0)", "Maximum Contexts",
+ * "Write Confirm Interval", "Vertex and Pixel Shader Start Addresses in
+ * instructions". The a3xx version is 17. The comments below are prefixed
+ * "a2xx:" and name the field a2xx has at that position; the alignment is an
+ * inference from the two payloads' shapes (17 = 18 minus the shader-start
+ * field, with the tail matching field for field), it is not stated in
+ * mainline, and it changes nothing about the experiment -- the values sent
+ * are mainline's, byte for byte.
+ *
+ * The ordering follows mainline: the packet is appended after the ring is
+ * armed and after the ME is unhalted, and it is submitted on its own so the
+ * result is one unambiguous fact -- did the ME retire its own init packet.
+ *
+ * b352 RAN THIS AND IT RETIRED, on both boots:
+ *
+ *   C2: b352 me_init: 18 dwords at ring[0], rptr=18 (want 18) after 0 ms,
+ *       wptr=18 me=0x00000001 me_status=0x84aeb4b0 -> RETIRED
+ *   C2: ME unhalt 0x00000001 -> 0x00000000 (halted=0)
+ *       ME_STATUS 0xb0193250 -> 0x84aeb4b0
+ *
+ * -- and the draw question was not answered, because the experiment was
+ * confounded. Putting 18 dwords at ring[0] pushed everything after it 18
+ * dwords up the ring: C2's tail moved 5 -> 23 and the C3 indirect buffer
+ * ended at WPTR 29 instead of 11. The 2b state stage then rewinds, and the
+ * rewind does not go to 0 -- it rounds RPTR *up to the next 16-dword
+ * boundary* (b350: 11 -> 16, b352: 29 -> 32). 2b's stream carries a fixed
+ * 16-dword sacrificial head sized for that 16, so with the CP resuming at
+ * 32 it began 16 dwords into the real stream, mid-packet:
+ *
+ *   C3S: rewind: RPTR 29 -> 32 (RB_CNTL=0x0800000c), primer at 19
+ *   C3S: submitting 117 dwords at ring[19] (head 16 sacrificial, ...)
+ *   C3S: fences 0/8 ... RPTR=136 WPTR=136
+ *   C3D: 2b landed 0/8 fences - not programming draw state
+ *   C3Y: 2c landed 0/4 groups - not drawing
+ *
+ * So the ladder never ran, and b352 says nothing about the draw. The 18
+ * dwords are the confound, and they are the thing to remove.
+ *
+ * b353 keeps CP_ME_INIT and removes the confound: the packet moves into its
+ * own indirect buffer, and the ring gets a three-dword CP_INDIRECT_BUFFER
+ * pointing at it. Three dwords instead of eighteen is not cosmetic -- it is
+ * chosen so the ring's end pointer lands back on b350's numbers exactly:
+ *
+ *   b350   C2 at ring[0..4],  WPTR 5,  C3 IB at ring[5..7],  WPTR 11
+ *   b353   C2 at ring[3..7],  WPTR 8,  C3 IB at ring[8..10], WPTR 11
+ *
+ * WPTR is 11 either way, so 2b's rewind still rounds 11 -> 16 and its fixed
+ * 16-dword head is still exactly right. Every stage downstream of C2 is
+ * therefore byte-for-byte the b350 configuration, and the ladder runs.
+ *
+ * The indirect buffer also buys a better witness. RPTR >= 3 only proves the
+ * ring packet was consumed; the ME could have skipped the buffer. So the
+ * buffer ends with a CP_MEM_WRITE of its own magic, after CP_ME_INIT:
+ * the word landing is proof the ME executed the init and kept going, and it
+ * is a fact about the *packet*, not about the ring pointer.
+ *
+ *   witness lands        CP_ME_INIT executed. The ladder then answers the
+ *                        draw question with the init in place.
+ *   witness missing,
+ *   C2 magic lands       the indirect buffer was not executed. The ring
+ *                        packet was fetched (C2 continued) and the buffer
+ *                        was skipped -- an IB-at-arm problem, and the next
+ *                        experiment is where to put the IB, not the ME.
+ *   neither lands        the ring did not run at all; read the C2 lines.
+ */
+#define A306_RUN_ME_INIT        1
+#define A306_ME_INIT_DWORDS     17U
+/* Status-page dword the me_init indirect buffer writes when it executes. */
+#define A306_ME_INIT_WIT_DW     120U
+#define A306_ME_INIT_WIT       0x1e17c0deU
+
+static uint32_t
+op2_cp_me_init(volatile uint32_t *ring, uint32_t w)
+{
+	static const uint32_t kInit[A306_ME_INIT_DWORDS] = {
+		0x000003f7,     /* a2xx: "all fields present (bits 9:0)"    */
+		0x00000000,
+		0x00000000,
+		0x00000000,     /* -- a2xx has eight register-offset        */
+		0x00000080,     /*    fields here; a3xx values differ and   */
+		0x00000100,     /*    mainline does not name them, so       */
+		0x00000180,     /*    neither does this file                */
+		0x00006600,
+		0x00000150,
+		0x0000014e,
+		0x00000154,
+		0x00000001,     /* a2xx: maximum contexts                   */
+		0x00000000,     /* a2xx: write confirm interval             */
+		0x00000000,     /* a2xx: NQ / external memory swap          */
+		0x00000000,     /* a2xx: protected-mode error checking      */
+		0x00000000,     /* a2xx: header dump address                */
+		0x00000000      /* a2xx: header dump size                   */
+	};
+
+	ring[w++] = cp_type3_packet(CP_ME_INIT_OP, A306_ME_INIT_DWORDS);
+	for (uint32_t i = 0; i < A306_ME_INIT_DWORDS; i++) {
+		ring[w++] = kInit[i];
+	}
+	return w;
 }
 
 /*
@@ -1617,7 +1798,24 @@ OP2GPU8916::ringStart(void)
 	 * one, bits 15:0 = register offset in DWORDS (0x578, not 0x15e0).
 	 */
 	op2_wr(fGPU, A3XX_CP_SCRATCH_REG0, 0);
-	ring[0] = (0U << 30) | (0U << 16) | A3XX_CP_SCRATCH_REG0_DW;
+
+	/*
+	 * b355: nothing is prepended here any more.
+	 *
+	 * b352 put CP_ME_INIT inline at ring[0] (18 dwords) and b353/b354 put
+	 * an indirect buffer there (3 dwords). Both moved the ring's end
+	 * pointer before stage 2b, and b354 showed that is fatal on its own:
+	 * with the packet removed and only the three dwords of IB left, 2b
+	 * still landed 0/8 -- so the packet was never the problem, the pointer
+	 * was. 2b's 16-dword head is correct only when the ring ends at 11,
+	 * which is where b350 left it.
+	 *
+	 * So the ring goes back to b350's geometry exactly, and CP_ME_INIT
+	 * moves into stage C3's indirect buffer instead, where it costs the
+	 * ring zero dwords (see op2_c3_ib).
+	 */
+	ring[0] = (0U << 30) | (0U << 16) |
+	    A3XX_CP_SCRATCH_REG0_DW;
 	ring[1] = A306_MAGIC;
 
 	/*
@@ -1668,6 +1866,14 @@ OP2GPU8916::ringStart(void)
 	    "RB_BASE=0x%08x RB_CNTL=0x%08x\n",
 	    gOP2C2.ringPhys, A306_RB_BYTES, gOP2C2.statusPhys,
 	    gOP2C2.rbBase, gOP2C2.rbCntl);
+
+	/*
+	 * b355: no separate me_init submission any more. The packet is the
+	 * first thing inside stage C3's indirect buffer, so it executes before
+	 * the 3D reachability sweep and before 2b's state upload, and it costs
+	 * this ring nothing -- which b352/b353/b354 showed is the only way it
+	 * can be delivered without breaking 2b.
+	 */
 
 	/* Publish both packets, then let the ME run: 5 dwords. */
 	op2_wr(fGPU, AXXX_CP_RB_WPTR, 5);
@@ -4905,11 +5111,39 @@ OP2GPU8916::drawSysmem(void)
 	 * pre-fills and clear of every other band this file uses.
 	 */
 	{
-		static const uint32_t kCount[2] = { 1U, 1U };
-		static const uint32_t kDw0[2] = { 64U, 68U };
+		/*
+		 * b356 -- the same instrument, asking a different question.
+		 *
+		 * b355 landed run 1 at 4/4: with CP_ME_INIT the pipe no longer
+		 * holds the first draw, so "a second draw blocks" is no longer
+		 * available as a probe. What is available is cost. A draw that
+		 * is rasterised cannot cost the same as a draw that is dropped:
+		 * 65,536 points is 65,536 primitive-assembly and rasterisation
+		 * steps even when they all fetch the same vertex (FETCHSIZE 0,
+		 * BUFSTRIDE 0 -- b349's memory-safety argument, and the reason
+		 * the large count is safe here).
+		 *
+		 * Three submissions, all draws, identical state, only
+		 * NumIndices differing, ascending so a wedge at the largest one
+		 * cannot contaminate the two before it:
+		 *
+		 *   1 / 1,024 / 65,536 with f3-f2 flat at ~30 ticks
+		 *       the draw is discarded before the pipe. The front end
+		 *       never sees it, and the question is PC/VFD/VSC dispatch.
+		 *   1 / 1,024 / 65,536 with f3-f2 growing with the count
+		 *       the pipe rasterises. The vertex path is alive and the
+		 *       fault is downstream in the RB -- which makes every
+		 *       `changed 0` since b319 readable again.
+		 */
+		static const uint32_t kCount[3] = { 1U, 1024U, 65536U };
+		static const uint32_t kDw0[3] = { 64U, 68U, 76U };
 		uint32_t hits, redAt, firstOff, firstVal;
 
-		for (uint32_t r = 0; r < 2U; r++) {
+		IOLog("OP2 GPU8916 C3Y: b356: draw cost at 1/1024/65536 vertices, "
+		    "me_init=%u, state identical across the three\n",
+		    A306_RUN_ME_INIT);
+
+		for (uint32_t r = 0; r < 3U; r++) {
 			uint32_t ticks[4];
 			uint32_t fenceDw0 = kDw0[r];
 			uint32_t fenceVal0 = A306_D4_BASE + 400U + r * 4U;
@@ -4922,12 +5156,19 @@ OP2GPU8916::drawSysmem(void)
 
 			start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 			if (start == ~0U) {
-				IOLog("OP2 GPU8916 C3Y: b349 run %u: no room "
+				IOLog("OP2 GPU8916 C3Y: b356 run %u: no room "
 				    "in the ring - stopping\n", r);
 				break;
 			}
 
-			w = op2_c3_sysmem_stream(ring + start, statusPhys, r,
+			/*
+			 * Step 0 for all three, deliberately: `step` also
+			 * selects GRAS_SU_POINT_SIZE (step 2 gets 0.5 px,
+			 * every other step 1.0 px), and a cost comparison is
+			 * only worth a boot if the state is identical and
+			 * NumIndices is the single variable.
+			 */
+			w = op2_c3_sysmem_stream(ring + start, statusPhys, 0U,
 			    kCount[r], tgtBase, fenceDw0, fenceVal0);
 
 			landed = op2_c3_timed_run(fGPU, st32, ring, start + w,
@@ -4940,9 +5181,9 @@ OP2GPU8916::drawSysmem(void)
 			 * count so a reader can see the timebase's real
 			 * resolution instead of a rounded conversion.
 			 */
-			IOLog("OP2 GPU8916 C3Y: b350 run %u (%s): %u vertices "
+			IOLog("OP2 GPU8916 C3Y: b356 run %u (%u vertices): "
 			    "fences %u/4 rptr %u->%u w=%u me=0x%08x\n",
-			    r, (r == 0U) ? "draw" : "probe", kCount[r],
+			    r, kCount[r],
 			    landed, rpBefore, rpAfter, w,
 			    op2_rd(fGPU, AXXX_CP_ME_CNTL));
 			/*
@@ -4965,7 +5206,7 @@ OP2GPU8916::drawSysmem(void)
 				int32_t d21 = (t1 < 0 || t2 < 0) ? -1 : (t2 - t1);
 				int32_t d32 = (t2 < 0 || t3 < 0) ? -1 : (t3 - t2);
 
-				IOLog("OP2 GPU8916 C3Y: b350 run %u: t(F0)=%d "
+				IOLog("OP2 GPU8916 C3Y: b356 run %u: t(F0)=%d "
 				    "t(F1)=%d t(F2)=%d t(F3)=%d ticks "
 				    "(f2-f1=%d f3-f2=%d) idle=%u\n", r,
 				    t0, t1, t2, t3, d21, d32, idle);
@@ -4993,14 +5234,14 @@ OP2GPU8916::drawSysmem(void)
 					pipeOr |= st & A306_RBBM_PIPE_BUSY;
 					cpOr |= st & A306_RBBM_CP_BUSY;
 				}
-				IOLog("OP2 GPU8916 C3Y: b350 run %u: not "
+				IOLog("OP2 GPU8916 C3Y: b356 run %u: not "
 				    "4/4 - fault=0x%08x int0=0x%08x "
 				    "ahb=0x%08x rbbm=0x%08x\n", r,
 				    op2_rd(fGPU, A3XX_CP_HW_FAULT),
 				    op2_rd(fGPU, A3XX_RBBM_INT_0_STATUS),
 				    op2_rd(fGPU, A3XX_RBBM_AHB_ERROR_STATUS),
 				    op2_rd(fGPU, A3XX_RBBM_STATUS));
-				IOLog("OP2 GPU8916 C3Y: b350 run %u: witness "
+				IOLog("OP2 GPU8916 C3Y: b356 run %u: witness "
 				    "2000 samples, pipe_busy_or=0x%05x "
 				    "cp_busy_or=0x%05x\n", r, pipeOr >> 15,
 				    cpOr);
@@ -5016,7 +5257,7 @@ OP2GPU8916::drawSysmem(void)
 		op2_flush_dcache((vm_offset_t)lad, A306_D4_TGT_STRIDE);
 		op2_c3_sysmem_scan(lad, A306_D4_WINDOW_DW, &hits, &redAt,
 		    &firstOff, &firstVal);
-		IOLog("OP2 GPU8916 C3Y: b350 target after two draws: "
+		IOLog("OP2 GPU8916 C3Y: b356 target after three draws: "
 		    "changed %u red %d%s%u=0x%08x\n", hits,
 		    (redAt == ~0U) ? -1 : (int)redAt,
 		    (hits != 0U) ? " first " : "",
@@ -5534,6 +5775,40 @@ OP2GPU8916::drawProbe(void)
 	uint32_t sp = (uint32_t)stPhys;
 	uint32_t n = 0;
 
+	/*
+	 * b355 -- CP_ME_INIT, first in the buffer, costing the ring nothing.
+	 *
+	 * b352 delivered it inline at ring[0] (18 dwords) and it retired;
+	 * b353 delivered it through an indirect buffer at ring[0..2] (3
+	 * dwords) and it executed. Both boots then lost the 2b state stage,
+	 * and b354 -- same three-dword buffer, packet removed -- lost it too.
+	 * So the packet was never the problem: any change to the ring's end
+	 * pointer before 2b is, because 2b's fixed 16-dword sacrificial head
+	 * is only correct when the ring ends at 11.
+	 *
+	 * This buffer is already submitted by a three-dword ring packet at
+	 * ring[5..7], and its dword count is a field in that packet. Growing
+	 * it from 15 to 36 dwords therefore costs the ring exactly zero, and
+	 * the ring stays byte-for-byte b350's: C2 at ring[0..4], this buffer
+	 * at ring[5..7], end pointer 11. 2b then rewinds 11 -> 16 and its
+	 * head is correct again.
+	 *
+	 * Execution order is what the hypothesis needs: CP_ME_INIT runs
+	 * before the 3D reachability sweep and before 2b uploads any state,
+	 * so every draw in this boot happens with the ME initialised.
+	 *
+	 * The witness is the packet that follows it. A CP_MEM_WRITE of
+	 * A306_ME_INIT_WIT into the C3 status page lands only if the ME
+	 * executed CP_ME_INIT and kept going -- C3's own scratch write
+	 * ("pre") sits after it and cannot land if this does not.
+	 */
+	if (A306_RUN_ME_INIT) {
+		n = op2_cp_me_init(ib, n);
+		ib[n++] = cp_type3_packet(CP_MEM_WRITE_OP, 2);
+		ib[n++] = sp + A306_ME_INIT_WIT_DW * 4U;
+		ib[n++] = A306_ME_INIT_WIT;
+	}
+
 	/* 1. register-only: the ME executed a packet inside the IB. */
 	ib[n++] = (0U << 30) | (0U << 16) | A3XX_CP_SCRATCH_REG0_DW;
 	ib[n++] = A306_C3_SCRATCH;
@@ -5642,6 +5917,21 @@ OP2GPU8916::drawProbe(void)
 	    "post=0x%08x alive=0x%08x ringtail=0x%08x (fill=0x%08x)\n",
 	    gOP2C3.scratch, gOP2C3.pre, gOP2C3.flush, gOP2C3.post,
 	    gOP2C3.alive, gOP2C3.ringTailWord, A306_C3_FILL);
+	/*
+	 * b355: the word CP_ME_INIT's own witness packet writes, first in
+	 * the same indirect buffer. It landing means the ME executed the init
+	 * and carried on into C3's own probe; it missing while `pre` lands is
+	 * impossible (pre comes after), and both missing means the init
+	 * stopped the ME where nothing had stopped it before.
+	 */
+	if (A306_RUN_ME_INIT) {
+		op2_flush_dcache((vm_offset_t)fC3Virt, PAGE_SIZE);
+		IOLog("OP2 GPU8916 C3: b355 me_init witness %u = 0x%08x "
+		    "(want 0x%08x) -> %s\n", A306_ME_INIT_WIT_DW,
+		    st[A306_ME_INIT_WIT_DW], A306_ME_INIT_WIT,
+		    (st[A306_ME_INIT_WIT_DW] == A306_ME_INIT_WIT) ?
+		    "CP_ME_INIT EXECUTED" : "CP_ME_INIT DID NOT EXECUTE");
+	}
 	IOLog("OP2 GPU8916 C3: RPTR=%u WPTR=%u HW_FAULT=0x%08x INT0=0x%08x "
 	    "AHB_ERR=0x%08x\n",
 	    gOP2C3.rptr, gOP2C3.wptr, gOP2C3.hwFault, gOP2C3.intStatus,
