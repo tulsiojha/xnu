@@ -2647,12 +2647,25 @@ static const uint32_t kIr3MovOne[10] = {
  * 0x00000000 and DST swizzle 3 in the high dword's low byte gives 0x20244003.
  * `mov-const` requires pattern 11:31 = 0, bits 53:54 = 01, OPC 57:58 = 00 --
  * all satisfied. Five instructions, so no length register moves.
+ *
+ * b421 -- TWO FIELDS OF THAT ENCODING HAVE BEEN ZERO FOR EVERY BOOT.
+ *
+ * SWIZ (0:1) has only ever been 0 and CONST (2:10) has only ever been 0,
+ * so every constant read this driver has made is c0.x. ir3-common.xml:77-86
+ * defines `CONST = src->num >> 2` and `SWIZ = src->num & 3`, so:
+ *
+ *   c0.x   CONST 0, SWIZ 0   low 0x00000000   (b396-b420)
+ *   c0.z   CONST 0, SWIZ 2   low 0x00000002   <- b421, byte 2
+ *   c1.x   CONST 1, SWIZ 0   low 0x00000004   <- b421, byte 3
+ *
+ * The two reads land on different channels, so one stored dword reports
+ * both fields independently: 0x80bfffff means both are right.
  */
 static const uint32_t kIr3FsProbe[10] = {
 	0x3f800000U, 0x20444000U,   /* mov.f32f32 r0.x, 1.0                  */
 	0x3f800000U, 0x20444001U,   /* mov.f32f32 r0.y, 1.0                  */
-	0x3f800000U, 0x20444002U,   /* mov.f32f32 r0.z, 1.0                  */
-	0x00000000U, 0x20244003U,   /* mov.f32f32 r0.w, c0.x  (const, last)  */
+	0x00000002U, 0x20244002U,   /* mov.f32f32 r0.z, c0.z  (SWIZ 2)       */
+	0x00000004U, 0x20244003U,   /* mov.f32f32 r0.w, c1.x  (CONST 1)      */
 	0x00000000U, 0x03000000U,   /* end                                   */
 };
 
@@ -2727,7 +2740,14 @@ static const uint32_t kFsConst[16] = {
 	 * larger finding than a swap.
 	 */
 	0x3e800000U, 0x3f000000U, 0x3f400000U, 0x3f800000U,
-	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+	/*
+	 * b421: c1.x was 0, and a zero read is indistinguishable from an
+	 * empty constant file -- the same reason b387 replaced (1,0,0,1)
+	 * with four distinct channels. 0.5 here makes the second vec4
+	 * measurable: it stores as byte 0x80, distinct from 0xbf (c0.z),
+	 * 0x40 (c0.x) and 0x00 (nothing landed).
+	 */
+	0x3f000000U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
 };
 
 struct op2_c3_state {
@@ -8393,10 +8413,10 @@ OP2GPU8916::drawSysmem(void)
 		 * load; the banner is short, and the field dump is its own call
 		 * so that a long argument can never again eat the diagnostics.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b420 SS_INDIRECT -- THE CONSTANT LOAD "
-		    "NAMES ITS DATA INSTEAD OF CARRYING IT. w=138 predicted; "
-		    "the argument is in the comment above the load.\n");
-		IOLog("OP2 GPU8916 C3Y: b420 fields: DST_OFF %u, base %u vec4, "
+		IOLog("OP2 GPU8916 C3Y: b421 THE CONSTANT BLOCK BEYOND ENTRY 0 "
+		    "-- the FS reads c0.z (SWIZ 2) and c1.x (CONST 1), the two "
+		    "fields never varied. w=138, expected 0x80bfffff.\n");
+		IOLog("OP2 GPU8916 C3Y: b421 fields: DST_OFF %u, base %u vec4, "
 		    "const page 0x%08x, FS page 0x%08x, CONSTFOOTPRINT %u, "
 		    "MRT[0].REGID=%u (r%u.%u), point size 0x%08x, %u points, "
 		    "DEST 0x%08x (reg 0x%08x). scan %u KiB, control 0x%08x "
@@ -8691,7 +8711,7 @@ OP2GPU8916::drawSysmem(void)
 			for (uint32_t q = 0U; q < 4U; q++) {
 				const uint32_t o = rowDw + q * 16U;
 
-				IOLog("OP2 GPU8916 C3Y: b420 row%2u[%2u..%2u]: "
+				IOLog("OP2 GPU8916 C3Y: b421 row%2u[%2u..%2u]: "
 				    "%08x %08x %08x %08x %08x %08x %08x %08x "
 				    "%08x %08x %08x %08x %08x %08x %08x %08x\n",
 				    r ? 40U : 0U, q * 16U, q * 16U + 15U,
@@ -8806,54 +8826,53 @@ OP2GPU8916::drawSysmem(void)
 				}
 			}
 			if (same == tgtDw && v0 == 0xa5a5a5a5U) {
-				IOLog("OP2 GPU8916 C3Y: b420 THE DRAW DID NOT "
+				IOLog("OP2 GPU8916 C3Y: b421 THE DRAW DID NOT "
 				    "RUN -- the whole %u-dword target is still the "
 				    "0xa5a5a5a5 fill, so the store never happened "
 				    "and NO verdict about constants can be read "
 				    "from this boot. Whatever sits in front of "
 				    "CP_DRAW_INDX stopped it. Read w in the "
 				    "wide-draw line above before blaming the "
-				    "packet: this boot pre-registered w=138 for the "
-				    "indirect load and w=154 if the direct fallback ran "
-				    "instead. Read the wide-draw line, not this "
-				    "sentence.\n", same);
-			} else if (same == tgtDw && v0 == 0x40ffffffU) {
-				IOLog("OP2 GPU8916 C3Y: b420 c0.x ARRIVED -- "
-				    "uniform 0x%08x over %u dwords. Byte 3 is "
-				    "r0.w = c0.x = 0.25 = 0x40, the value this "
-				    "driver uploaded in the drawing submission, "
-				    "by SS_INDIRECT from a page of its own. "
-				    "The direct form never delivered these "
-				    "bytes and the indirect one did, so the "
-				    "transport was the fault and the constant "
-				    "path is closed.\n",
-				    v0, same);
-			} else if (same == tgtDw && v0 == 0x00ffffffU) {
-				IOLog("OP2 GPU8916 C3Y: b420 STILL ZERO -- "
-				    "uniform 0x%08x over %u dwords with the "
-				    "constant block fetched by SS_INDIRECT from "
-				    "page 0x%08x, DST_OFF %u, base %u vec4. The "
-				    "draw ran and the ME finished, so the "
-				    "indirect load retires -- and the FS's "
-				    "const-source move still commits and returns "
-				    "zero. Both transports now fail the same "
-				    "way, so the fault is not how the bytes "
-				    "reach HLSQ: it is what the SP reads after "
-				    "them, i.e. STATE_BLOCK, DST_OFF's base or "
-				    "CONSTLEN -- not the upload.\n",
-				    v0, same, (unsigned)gOP2ConstPhys,
-				    (unsigned)A306_FS_CONST_DSTOFF,
-				    (unsigned)A306_FS_CONST_BASE_VEC4);
+				    "packet: w=138 is this boot's pre-registered length. "
+				    "Read the wide-draw line, not this sentence.\n", same);
 			} else if (same == tgtDw) {
-				IOLog("OP2 GPU8916 C3Y: b420 A CONSTANT ARRIVED, "
-				    "NOT c0.x -- uniform 0x%08x over %u dwords. "
-				    "The constant read returns a non-zero value "
-				    "that is neither the fill nor the page "
-				    "program, so the upload reaches the draw "
-				    "and only the entry it landed on is wrong. "
-				    "Byte 3 names that entry.\n", v0, same);
+				/*
+				 * b421 -- DECOMPOSED, not matched against one remembered
+				 * dword. Three of these branches used to test `v0` against
+				 * a value from a previous experiment, so changing the
+				 * program silently moved the boot into a branch describing
+				 * something else. The bytes are read instead:
+				 *
+				 *   byte 2 (B) = r0.z = c0.z   want 0xbf (0.75, SWIZ 2)
+				 *   byte 3 (A) = r0.w = c1.x   want 0x80 (0.5,  CONST 1)
+				 *
+				 * 0xff in a byte means that lane still holds its
+				 * immediate 1.0 -- the const move did not execute. 0x00
+				 * means it executed and read zero. Those are different
+				 * faults and this line keeps them apart.
+				 */
+				const uint32_t bz = (v0 >> 16) & 0xffU;
+				const uint32_t ba = (v0 >> 24) & 0xffU;
+
+				IOLog("OP2 GPU8916 C3Y: b421 CONSTANTS DECOMPOSED -- "
+				    "uniform 0x%08x over %u dwords. c0.z -> byte2 "
+				    "0x%02x (want 0xbf, SWIZ=2); c1.x -> byte3 0x%02x "
+				    "(want 0x80, CONST=1). %s\n",
+				    v0, same, bz, ba,
+				    (bz == 0xbfU && ba == 0x80U) ?
+				    "BOTH FIELDS CORRECT -- the block is addressable "
+				    "beyond entry 0 and the transport is general." :
+				    (bz == 0xbfU) ?
+				    "c0.z landed and c1.x did NOT -- SWIZ is right and "
+				    "CONST (the vec4 stride) is wrong." :
+				    (ba == 0x80U) ?
+				    "c1.x landed and c0.z did NOT -- CONST is right and "
+				    "SWIZ is wrong." :
+				    "NEITHER field landed -- read the two bytes: 0xff "
+				    "means the move did not run, 0x00 means it read "
+				    "zero.");
 			} else {
-				IOLog("OP2 GPU8916 C3Y: b420 NOT UNIFORM -- only "
+				IOLog("OP2 GPU8916 C3Y: b421 NOT UNIFORM -- only "
 				    "%u of %u dwords equal the first (0x%08x, "
 				    "at +%u=0x%08x). The stale register-file "
 				    "shape, i.e. the FS did not execute.\n",
