@@ -2712,7 +2712,42 @@ static const uint32_t kIr3FsProbe[10] = {
  * not depend on the clear-pass run's arithmetic.
  */
 static const uint32_t kVsConst[16] = {
-	0x3f000000U, 0x3f000000U, 0x00000000U, 0x3f800000U,
+	/*
+	 * b427 -- (240.5, 427.5), THE CENTRE OF THE PANEL.
+	 *
+	 * It was (0.5, 0.5) from b360 to b426, and b422 read the vertex at
+	 * `dw 0` and concluded the VS was not reading this block. **That
+	 * conclusion was wrong, and the arithmetic behind it was already
+	 * stale when it was written.**
+	 *
+	 * The live stream writes the viewport as
+	 *
+	 *     XOFFSET 0.0, XSCALE 1.0, YOFFSET 0.0, YSCALE 1.0
+	 *
+	 * (vpOne in op2_c3_sysmem_stream -- b361 replaced the 31.5/32
+	 * viewport with 1:1), and GRAS_CL_CLIP_CNTL = 0x003b0000 sets
+	 * VP_XFORM_DISABLE and PERSP_DIVISION_DISABLE. So the shader's
+	 * output is the window coordinate directly:
+	 *
+	 *     window = c0.xy * 1.0 + 0.0 = c0.xy
+	 *
+	 * (0.5, 0.5) is therefore pixel (0,0) -- dword 0 of the target,
+	 * which is exactly where b422 measured the vertex. **`dw 0` was not
+	 * evidence of a fault; it was the correct prediction.** The
+	 * reasoning that called it a fault carried the 31.5/32 arithmetic
+	 * (32 * 0.5 + 31.5 = 47.5, i.e. dw 1007/3055) forward from a
+	 * viewport that no longer existed -- the same class of mistake as
+	 * reading A306_D4_CENTRE_DW's comment instead of its array.
+	 *
+	 * So b427 does not test the VS output register. It tests the only
+	 * thing left: does the vertex MOVE when the constant moves?
+	 *
+	 *   240.5, 427.5  ->  pixel (240, 427)  ->  dw 205,200
+	 *   0.5, 0.5      ->  pixel (0, 0)      ->  dw 0        (b422's)
+	 *
+	 * Two outcomes, 205,200 dwords apart, and neither is subtle.
+	 */
+	0x43708000U, 0x43d5c000U, 0x00000000U, 0x3f800000U,
 	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
 };
 static const uint32_t kFsConst[16] = {
@@ -4054,12 +4089,20 @@ static const op2_c3_geom *gOP2C3Geom = &kGeom64;
  */
 #define A306_D4_POINT_SIZE_VAL  0x00000010U   /* fixed radix 4 => 1.0 px */
 /*
- * b424 -- 4092 px, the value b361 used and b374 reverted to for write
- * pressure. Fixed radix 4, so 4092 << 4 = 0xffc0. Needed only when the target
- * is the panel: the vertex lands at the corner (b422), and 4092 px from the
- * corner is the smallest single point that covers 480x854.
+ * b424/b427 -- the panel's point size, and why it moved twice.
+ *
+ * b424: 4092 px (0xffc0). The vertex was at the target's corner (b422) and
+ * 4092 px from the corner is the smallest single point that covers 480x854.
+ * That was the right choice for "can the RB write the panel at all" -- the
+ * answer was a solid fill of all 409,920 dwords.
+ *
+ * b427: 256 px (0x1000). 4092 px covers the target from ANYWHERE inside it,
+ * so the fill is identical whether the vertex is at the centre or the corner.
+ * It cannot answer "where is the vertex", which is now the question. 256 px
+ * is a 256x256 square that is either in the middle of the screen or in its
+ * top-left corner, and large enough to see across a room.
  */
-#define A306_D4_POINT_SIZE_PANEL 0x0000ffc0U
+#define A306_D4_POINT_SIZE_PANEL 0x00001000U
 /*
  * b426 -- HOW MANY OVERSIZED POINTS IS ONE TOO MANY.
  *
@@ -7180,6 +7223,72 @@ op2_smmu_cb_after_draws(void)
 	}
 }
 
+/*
+ * b427 -- WHERE, not just HOW MANY.
+ *
+ * Every panel reading from b424 to b426 was a count of dwords equal to the
+ * fragment shader's colour. That was the right instrument while the question
+ * was "did the fill happen at all" and it is useless for "where is the
+ * vertex": a 256 px square in the middle of the panel and the same square in
+ * its top-left corner produce the SAME count, 65,536 either way.
+ *
+ * So the scan returns a bounding box as well. Row and column are tracked
+ * incrementally rather than by division -- 410,000 integer divides three
+ * times over is tens of milliseconds of kernel time for nothing.
+ *
+ * The box is over dwords equal to `fill` only. It is not a diff against a
+ * baseline: LK's image is the baseline and it contains 4,120 white dwords of
+ * its own, which is why `count` alone could never be read as "the square".
+ * `count` is therefore always reported as a DELTA from the before-scan, and
+ * the box is reported with the before-box beside it so a scattered baseline
+ * cannot be mistaken for a tight draw.
+ */
+struct op2_c3_panelstat {
+	uint32_t count;
+	uint32_t first;         /* dword offset of the first match, ~0 none  */
+	uint32_t minRow, maxRow;
+	uint32_t minCol, maxCol;
+};
+
+static void
+op2_c3_panel_scan(volatile uint32_t *p, uint32_t dw, uint32_t fill,
+    uint32_t w, op2_c3_panelstat *s)
+{
+	uint32_t i, row = 0U, col = 0U;
+
+	s->count = 0U;
+	s->first = ~0U;
+	s->minRow = ~0U;
+	s->maxRow = 0U;
+	s->minCol = ~0U;
+	s->maxCol = 0U;
+
+	for (i = 0U; i < dw; i++) {
+		if (p[i] == fill) {
+			if (s->first == ~0U) {
+				s->first = i;
+			}
+			if (row < s->minRow) {
+				s->minRow = row;
+			}
+			if (row > s->maxRow) {
+				s->maxRow = row;
+			}
+			if (col < s->minCol) {
+				s->minCol = col;
+			}
+			if (col > s->maxCol) {
+				s->maxCol = col;
+			}
+			s->count++;
+		}
+		if (++col == w) {
+			col = 0U;
+			row++;
+		}
+	}
+}
+
 bool
 OP2GPU8916::drawSysmem(void)
 {
@@ -7472,7 +7581,7 @@ OP2GPU8916::drawSysmem(void)
 			A306_PANEL_DW - 480U, A306_PANEL_DW - 1U,
 		};
 		uint32_t before[8], after[8], later[8];
-		uint32_t beforeFill = 0U, afterFill = 0U, laterFill = 0U;
+		op2_c3_panelstat beforeSt, afterSt, laterSt;
 		uint32_t landed, w, idle, start, rpBefore, rpAfter;
 		uint32_t i;
 		volatile uint32_t *panel;
@@ -7484,11 +7593,11 @@ OP2GPU8916::drawSysmem(void)
 		 * at A306_D4_PANEL_TGT. This line is the identifier and the
 		 * two numbers a reader needs to interpret the four readings.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b426 TRACK A -- the panel is the "
-		    "target. 4092 px x %u points at the corner, 480x854 "
-		    "pitch 1920 at 0x%08x. Expect all %u dwords 0x%08x.\n",
-		    (unsigned)A306_D4_POINTS_PANEL, A306_PANEL_PHYS,
-		    (unsigned)A306_PANEL_DW, A306_PANEL_FILL);
+		IOLog("OP2 GPU8916 C3Y: b427 THE VERTEX MOVES -- c0 is now "
+		    "(240.5, 427.5), the panel centre. 256 px x %u points. "
+		    "Predicted dw %u; b422's corner was dw 0.\n",
+		    (unsigned)A306_D4_POINTS_PANEL,
+		    (unsigned)(427U * A306_PANEL_W + 240U));
 
 		/*
 		 * The indirection's own control, printed before anything is
@@ -7503,13 +7612,13 @@ OP2GPU8916::drawSysmem(void)
 		 * b423. The panel's four are printed beside them so the pitch
 		 * and the scissor can be read off rather than trusted.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b426 geom64 fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b427 geom64 fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeom64.w | (kGeom64.h << 14)),
 		    (8U | (((kGeom64.pitch >> 5) & 0x7fffU) << 17)),
 		    ((kGeom64.w >> 5) & 0xffU) << 4,
 		    (kGeom64.w - 1U) | ((kGeom64.h - 1U) << 16));
-		IOLog("OP2 GPU8916 C3Y: b426 geompan fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b427 geompan fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeomPanel.w | (kGeomPanel.h << 14)),
 		    (8U | (((kGeomPanel.pitch >> 5) & 0x7fffU) << 17)),
@@ -7519,7 +7628,7 @@ OP2GPU8916::drawSysmem(void)
 		panel = (volatile uint32_t *)
 		    ml_io_map(A306_PANEL_PHYS, A306_PANEL_BYTES);
 		if (panel == NULL) {
-			IOLog("OP2 GPU8916 C3Y: b426 the panel will not map "
+			IOLog("OP2 GPU8916 C3Y: b427 the panel will not map "
 			    "- not drawing\n");
 			return false;
 		}
@@ -7527,15 +7636,13 @@ OP2GPU8916::drawSysmem(void)
 		for (i = 0U; i < 8U; i++) {
 			before[i] = panel[sampleDw[i]];
 		}
-		for (i = 0U; i < A306_PANEL_DW; i++) {
-			if (panel[i] == A306_PANEL_FILL) {
-				beforeFill++;
-			}
-		}
-		IOLog("OP2 GPU8916 C3Y: b426 before: %u of %u dwords are "
-		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
-		    beforeFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
-		    before[0], before[1], before[2]);
+		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
+		    A306_PANEL_W, &beforeSt);
+		IOLog("OP2 GPU8916 C3Y: b427 before: %u dwords 0x%08x, box "
+		    "r%u-%u c%u-%u; dw0=0x%08x\n",
+		    beforeSt.count, A306_PANEL_FILL,
+		    beforeSt.minRow, beforeSt.maxRow,
+		    beforeSt.minCol, beforeSt.maxCol, before[0]);
 
 		gOP2C3Geom = &kGeomPanel;
 		/*
@@ -7557,13 +7664,13 @@ OP2GPU8916::drawSysmem(void)
 		idle = op2_gpu_idle(fGPU, 100);
 		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 		if (start == ~0U) {
-			IOLog("OP2 GPU8916 C3Y: b426 no room in the ring - "
+			IOLog("OP2 GPU8916 C3Y: b427 no room in the ring - "
 			    "not drawing\n");
 			gOP2C3Geom = &kGeom64;
 			return false;
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b426 panel draw: idle=%u at=%u "
+		IOLog("OP2 GPU8916 C3Y: b427 panel draw: idle=%u at=%u "
 		    "tgt=0x%08x %ux%u pitch=%u\n", idle, start,
 		    A306_PANEL_PHYS, (unsigned)A306_PANEL_W,
 		    (unsigned)A306_PANEL_H, (unsigned)A306_PANEL_PITCH);
@@ -7615,11 +7722,11 @@ OP2GPU8916::drawSysmem(void)
 					landed++;
 				}
 			}
-			IOLog("OP2 GPU8916 C3Y: b426 extended wait %u ms -> "
+			IOLog("OP2 GPU8916 C3Y: b427 extended wait %u ms -> "
 			    "fences %u/4\n", extra, landed);
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b426 fences %u/4 rptr %u->%u w=%u "
+		IOLog("OP2 GPU8916 C3Y: b427 fences %u/4 rptr %u->%u w=%u "
 		    "me=0x%08x fault=0x%08x\n", landed, rpBefore, rpAfter, w,
 		    op2_rd(fGPU, AXXX_CP_ME_CNTL),
 		    op2_rd(fGPU, A3XX_CP_HW_FAULT));
@@ -7648,7 +7755,7 @@ OP2GPU8916::drawSysmem(void)
 				sum += v;
 				written++;
 			}
-			IOLog("OP2 GPU8916 C3Y: b426 samples written %u/%u "
+			IOLog("OP2 GPU8916 C3Y: b427 samples written %u/%u "
 			    "first +%d=0x%08x sum=%u\n", written,
 			    (unsigned)A306_D4_SAMPLE_N,
 			    (firstNz == ~0U) ? -1 : (int)firstNz,
@@ -7658,15 +7765,13 @@ OP2GPU8916::drawSysmem(void)
 		for (i = 0U; i < 8U; i++) {
 			after[i] = panel[sampleDw[i]];
 		}
-		for (i = 0U; i < A306_PANEL_DW; i++) {
-			if (panel[i] == A306_PANEL_FILL) {
-				afterFill++;
-			}
-		}
-		IOLog("OP2 GPU8916 C3Y: b426 after: %u of %u dwords are "
-		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
-		    afterFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
-		    after[0], after[1], after[2]);
+		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
+		    A306_PANEL_W, &afterSt);
+		IOLog("OP2 GPU8916 C3Y: b427 after: %u dwords 0x%08x, box "
+		    "r%u-%u c%u-%u, first dw %u; dw0=0x%08x\n",
+		    afterSt.count, A306_PANEL_FILL,
+		    afterSt.minRow, afterSt.maxRow,
+		    afterSt.minCol, afterSt.maxCol, afterSt.first, after[0]);
 
 		/*
 		 * The repaint question, asked with the only instrument that
@@ -7679,69 +7784,129 @@ OP2GPU8916::drawSysmem(void)
 		for (i = 0U; i < 8U; i++) {
 			later[i] = panel[sampleDw[i]];
 		}
-		for (i = 0U; i < A306_PANEL_DW; i++) {
-			if (panel[i] == A306_PANEL_FILL) {
-				laterFill++;
-			}
-		}
-		IOLog("OP2 GPU8916 C3Y: b426 later: %u of %u dwords are "
-		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
-		    laterFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
-		    later[0], later[1], later[2]);
+		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
+		    A306_PANEL_W, &laterSt);
+		IOLog("OP2 GPU8916 C3Y: b427 later: %u dwords 0x%08x, box "
+		    "r%u-%u c%u-%u; dw0=0x%08x\n",
+		    laterSt.count, A306_PANEL_FILL,
+		    laterSt.minRow, laterSt.maxRow,
+		    laterSt.minCol, laterSt.maxCol, later[0]);
 
 		/*
-		 * THE VERDICT, and each branch interprets a measured value
-		 * rather than narrating the setup. `full` is 99% of the panel,
-		 * not 100%, because the point is centred off the top-left
-		 * corner and a handful of edge pixels may be clipped by the
-		 * guard band; a fill that misses a few is still a fill.
+		 * THE VERDICT, and it is about LOCATION this time.
+		 *
+		 * b424-b426 asked "did the fill happen" and answered it with a
+		 * count. A count cannot separate a square in the middle of the
+		 * panel from the same square in its corner -- both are 65,536
+		 * dwords -- so the question "did the vertex move" needs the
+		 * box. The prediction, written before the boot:
+		 *
+		 *   c0 = (240.5, 427.5), viewport 1:1, VP_XFORM_DISABLE
+		 *   -> window (240.5, 427.5) -> pixel (240, 427)
+		 *   -> dw 205,200, and a 256 px point spans roughly
+		 *      rows 299..555, columns 112..368
+		 *
+		 * The three branches are separated by where the box is, not by
+		 * how big it is. `grew` is 1,000 dwords because the baseline
+		 * already contains 4,120 white dwords of LK's own and a draw
+		 * that adds 65,536 is not a subtle change against that.
 		 */
 		{
-			const uint32_t full = A306_PANEL_DW -
-			    (A306_PANEL_DW / 100U);
+			const uint32_t grew = afterSt.count >
+			    beforeSt.count + 1000U;
+			const uint32_t predDw = 427U * A306_PANEL_W + 240U;
+			const uint32_t centreDw = (afterSt.minRow +
+			    afterSt.maxRow) / 2U * A306_PANEL_W +
+			    (afterSt.minCol + afterSt.maxCol) / 2U;
+			uint32_t d;
 
 			if (landed != A306_D3_FENCES) {
-				IOLog("OP2 GPU8916 C3Y: b426 NO VERDICT -- "
+				IOLog("OP2 GPU8916 C3Y: b427 NO VERDICT -- "
 				    "%u of 4 fences landed, so the stream "
 				    "itself stopped and the panel says "
-				    "nothing about the RB.\n", landed);
-			} else if (afterFill >= full) {
-				IOLog("OP2 GPU8916 C3Y: b426 THE PANEL "
-				    "ACCEPTED THE DRAW -- %u of %u dwords "
-				    "are the shader's colour, up from %u.\n",
-				    afterFill, (unsigned)A306_PANEL_DW,
-				    beforeFill);
-				if (laterFill >= full) {
-					IOLog("OP2 GPU8916 C3Y: b426 AND IT "
-					    "STAYED -- 400 ms later %u "
-					    "dwords still hold it, so "
-					    "nothing repaints the panel in "
-					    "this window.\n", laterFill);
-				} else {
-					IOLog("OP2 GPU8916 C3Y: b426 BUT IT "
-					    "WAS REPAINTED -- 400 ms later "
-					    "only %u dwords hold it. "
-					    "Something writes the panel "
-					    "after the draw and a "
-					    "one-shot fill cannot be "
-					    "seen.\n", laterFill);
-				}
-			} else if (afterFill > beforeFill + 1000U) {
-				IOLog("OP2 GPU8916 C3Y: b426 PARTIAL -- %u "
-				    "dwords changed (before %u, after "
-				    "%u). The RB wrote, and the extent "
-				    "is not the panel: check the scissor "
-				    "and the pitch.\n", afterFill -
-				    beforeFill, beforeFill, afterFill);
+				    "nothing about the vertex.\n", landed);
+			} else if (!grew) {
+				IOLog("OP2 GPU8916 C3Y: b427 NOTHING DREW -- "
+				    "%u dwords before, %u after, 4/4 "
+				    "fences. The 256 px point produced no "
+				    "pixel, so this boot cannot say where "
+				    "the vertex is.\n", beforeSt.count,
+				    afterSt.count);
 			} else {
-				IOLog("OP2 GPU8916 C3Y: b426 THE PANEL DID "
-				    "NOT CHANGE -- %u dwords before, %u "
-				    "after, with 4/4 fences and the "
-				    "sample counter above. The RB does "
-				    "not reach 0x%08x, so the fault is "
-				    "the address and not the "
-				    "pipeline.\n", beforeFill, afterFill,
-				    A306_PANEL_PHYS);
+				/*
+				 * Distance from the box centre to the
+				 * prediction, in dwords, for the record.
+				 */
+				d = (centreDw > predDw) ?
+				    centreDw - predDw : predDw - centreDw;
+
+				/*
+				 * The branch is chosen by WHERE THE BOX
+				 * STARTS, not by the centre, because this
+				 * boot cannot know whether a point sprite
+				 * is centred on its vertex or extends
+				 * right-and-down from it. Both conventions
+				 * put the square in the middle of the
+				 * panel; only one puts its centre on
+				 * dw 205,200. The corner is unambiguous
+				 * under either, so the corner is the test.
+				 *
+				 *   corner    b422's (0.5,0.5) -> rows and
+				 *             columns from 0
+				 *   middle    (240.5,427.5) -> no row
+				 *             before 299 and no column
+				 *             before 112, whichever way the
+				 *             sprite is aligned
+				 */
+				if (afterSt.minRow < 64U &&
+				    afterSt.minCol < 64U) {
+					IOLog("OP2 GPU8916 C3Y: b427 STILL "
+					    "AT THE CORNER -- the box "
+					    "starts at r%uc%u (centre dw "
+					    "%u, predicted %u), so the "
+					    "vertex did not follow c0. "
+					    "The VS is not reading the "
+					    "block, and b422's reading "
+					    "stands after all.\n",
+					    afterSt.minRow, afterSt.minCol,
+					    centreDw, predDw);
+				} else if (afterSt.minRow >= 200U &&
+				    afterSt.minCol >= 100U) {
+					IOLog("OP2 GPU8916 C3Y: b427 THE "
+					    "VERTEX MOVED -- box r%u-%u "
+					    "c%u-%u, centre dw %u, "
+					    "predicted %u (off by %u). "
+					    "The VS reads c0 and the "
+					    "viewport is 1:1, so b422's "
+					    "`dw 0` was the CORRECT "
+					    "prediction for (0.5,0.5) "
+					    "and never a fault.\n",
+					    afterSt.minRow, afterSt.maxRow,
+					    afterSt.minCol, afterSt.maxCol,
+					    centreDw, predDw, d);
+				} else {
+					IOLog("OP2 GPU8916 C3Y: b427 "
+					    "ELSEWHERE -- box r%u-%u "
+					    "c%u-%u, centre dw %u, "
+					    "predicted %u. The vertex "
+					    "moved but not to the "
+					    "constant: check the "
+					    "viewport and the clip "
+					    "control.\n",
+					    afterSt.minRow, afterSt.maxRow,
+					    afterSt.minCol, afterSt.maxCol,
+					    centreDw, predDw);
+				}
+				if (laterSt.count + 1000U < afterSt.count) {
+					IOLog("OP2 GPU8916 C3Y: b427 AND "
+					    "IT WAS PAINTED OVER -- %u "
+					    "dwords at 400 ms against "
+					    "%u at 0. The boot's own "
+					    "render path reached the "
+					    "square inside this "
+					    "window.\n", laterSt.count,
+					    afterSt.count);
+				}
 			}
 		}
 
