@@ -3332,7 +3332,7 @@ OP2GPU8916::stateProbe(void)
 		memcpy(gOP2VbVirt, kVbVertices, sizeof(kVbVertices));
 		op2_flush_dcache((vm_offset_t)gOP2VbVirt, PAGE_SIZE);
 	}
-	IOLog("OP2 GPU8916 C3S: b429 vb page 0x%08x, 3 vertices at "
+	IOLog("OP2 GPU8916 C3S: b430 vb page 0x%08x, 3 vertices at "
 	    "(100.5,500.5) (400.5,500.5) (100.5,800.5) stride 8\n",
 	    gOP2C3VbPhys);
 
@@ -7650,14 +7650,28 @@ op2_c3_panel_scan(volatile uint32_t *p, uint32_t dw, uint32_t fill,
  * two places in the same boot.
  */
 static uint32_t
-op2_c3_panel_count_rect(volatile uint32_t *p, uint32_t pitch,
-    uint32_t row0, uint32_t row1, uint32_t col0, uint32_t col1, uint32_t fill)
+op2_c3_panel_count_rect(volatile uint32_t *p, uint32_t pitchDw,
+    uint32_t row0, uint32_t row1, uint32_t col0, uint32_t col1,
+    uint32_t dw, uint32_t fill)
 {
-	uint32_t r, c, n = 0U;
+	uint32_t r, c, n = 0U, i;
 
+	/*
+	 * b429's own bug, kept as a guard because it cost a boot: the pitch
+	 * here is in DWORDS, and A306_PANEL_PITCH is in BYTES. Passing the
+	 * byte pitch made row 683 land at dword 1,311,759 in a 409,920-dword
+	 * mapping -- 3.2x past the end -- and the read faulted the kernel
+	 * after the draw had already succeeded, so the boot measured a
+	 * triangle and then panicked before it could say so.
+	 *
+	 * The bound is not a substitute for getting the units right; it is
+	 * there so that the next time they are wrong, the boot prints a
+	 * number instead of a backtrace.
+	 */
 	for (r = row0; r <= row1; r++) {
 		for (c = col0; c <= col1; c++) {
-			if (p[r * pitch + c] == fill) {
+			i = r * pitchDw + c;
+			if (i < dw && p[i] == fill) {
 				n++;
 			}
 		}
@@ -7969,13 +7983,13 @@ OP2GPU8916::drawSysmem(void)
 		 * at A306_D4_PANEL_TGT. This line is the identifier and the
 		 * three numbers a reader needs to interpret the readings.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b429 TRIANGLE -- %u verts "
+		IOLog("OP2 GPU8916 C3Y: b430 TRIANGLE -- %u verts "
 		    "(100.5,500.5)(400.5,500.5)(100.5,800.5) PRIM_TYPE %u. "
 		    "Predicted triangle r500-799 c100-399, 45150 dwords; "
 		    "panel box r360-799 c100-399 with the splash.\n",
 		    (unsigned)A306_D4_VERTS_PANEL,
 		    A306_D4_TRIS ? 4U : 9U);
-		IOLog("OP2 GPU8916 C3Y: b429 vb 0x%08x fetch 0x%08x decode "
+		IOLog("OP2 GPU8916 C3Y: b430 vb 0x%08x fetch 0x%08x decode "
 		    "0x%08x ctl0 0x%08x total_in %u\n",
 		    gOP2C3VbPhys,
 		    A306_D4_VS_FETCH ? A306_D4_VFD_FETCH_ATTR :
@@ -7993,7 +8007,7 @@ OP2GPU8916::drawSysmem(void)
 		 * a box in the corner that means "the VFD read nothing".
 		 */
 		if (A306_D4_VS_FETCH && gOP2C3VbPhys == 0U) {
-			IOLog("OP2 GPU8916 C3Y: b429 NO VERDICT -- the vertex "
+			IOLog("OP2 GPU8916 C3Y: b430 NO VERDICT -- the vertex "
 			    "page was never allocated, so there is no address "
 			    "to fetch from and nothing was drawn.\n");
 			return false;
@@ -8012,13 +8026,13 @@ OP2GPU8916::drawSysmem(void)
 		 * b423. The panel's four are printed beside them so the pitch
 		 * and the scissor can be read off rather than trusted.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b429 geom64 fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b430 geom64 fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeom64.w | (kGeom64.h << 14)),
 		    (8U | (((kGeom64.pitch >> 5) & 0x7fffU) << 17)),
 		    ((kGeom64.w >> 5) & 0xffU) << 4,
 		    (kGeom64.w - 1U) | ((kGeom64.h - 1U) << 16));
-		IOLog("OP2 GPU8916 C3Y: b429 geompan fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b430 geompan fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeomPanel.w | (kGeomPanel.h << 14)),
 		    (8U | (((kGeomPanel.pitch >> 5) & 0x7fffU) << 17)),
@@ -8028,7 +8042,7 @@ OP2GPU8916::drawSysmem(void)
 		panel = (volatile uint32_t *)
 		    ml_io_map(A306_PANEL_PHYS, A306_PANEL_BYTES);
 		if (panel == NULL) {
-			IOLog("OP2 GPU8916 C3Y: b429 the panel will not map "
+			IOLog("OP2 GPU8916 C3Y: b430 the panel will not map "
 			    "- not drawing\n");
 			return false;
 		}
@@ -8038,7 +8052,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &beforeSt);
-		IOLog("OP2 GPU8916 C3Y: b429 before: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b430 before: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u; dw0=0x%08x\n",
 		    beforeSt.count, A306_PANEL_FILL,
 		    beforeSt.minRow, beforeSt.maxRow,
@@ -8064,13 +8078,13 @@ OP2GPU8916::drawSysmem(void)
 		idle = op2_gpu_idle(fGPU, 100);
 		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 		if (start == ~0U) {
-			IOLog("OP2 GPU8916 C3Y: b429 no room in the ring - "
+			IOLog("OP2 GPU8916 C3Y: b430 no room in the ring - "
 			    "not drawing\n");
 			gOP2C3Geom = &kGeom64;
 			return false;
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b429 panel draw: idle=%u at=%u "
+		IOLog("OP2 GPU8916 C3Y: b430 panel draw: idle=%u at=%u "
 		    "tgt=0x%08x %ux%u pitch=%u\n", idle, start,
 		    A306_PANEL_PHYS, (unsigned)A306_PANEL_W,
 		    (unsigned)A306_PANEL_H, (unsigned)A306_PANEL_PITCH);
@@ -8122,11 +8136,11 @@ OP2GPU8916::drawSysmem(void)
 					landed++;
 				}
 			}
-			IOLog("OP2 GPU8916 C3Y: b429 extended wait %u ms -> "
+			IOLog("OP2 GPU8916 C3Y: b430 extended wait %u ms -> "
 			    "fences %u/4\n", extra, landed);
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b429 fences %u/4 rptr %u->%u w=%u "
+		IOLog("OP2 GPU8916 C3Y: b430 fences %u/4 rptr %u->%u w=%u "
 		    "me=0x%08x fault=0x%08x\n", landed, rpBefore, rpAfter, w,
 		    op2_rd(fGPU, AXXX_CP_ME_CNTL),
 		    op2_rd(fGPU, A3XX_CP_HW_FAULT));
@@ -8155,7 +8169,7 @@ OP2GPU8916::drawSysmem(void)
 				sum += v;
 				written++;
 			}
-			IOLog("OP2 GPU8916 C3Y: b429 samples written %u/%u "
+			IOLog("OP2 GPU8916 C3Y: b430 samples written %u/%u "
 			    "first +%d=0x%08x sum=%u\n", written,
 			    (unsigned)A306_D4_SAMPLE_N,
 			    (firstNz == ~0U) ? -1 : (int)firstNz,
@@ -8167,7 +8181,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &afterSt);
-		IOLog("OP2 GPU8916 C3Y: b429 after: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b430 after: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u, first dw %u; dw0=0x%08x\n",
 		    afterSt.count, A306_PANEL_FILL,
 		    afterSt.minRow, afterSt.maxRow,
@@ -8186,7 +8200,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &laterSt);
-		IOLog("OP2 GPU8916 C3Y: b429 later: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b430 later: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u; dw0=0x%08x\n",
 		    laterSt.count, A306_PANEL_FILL,
 		    laterSt.minRow, laterSt.maxRow,
@@ -8228,12 +8242,20 @@ OP2GPU8916::drawSysmem(void)
 		 */
 		{
 			const uint32_t drew = afterSt.count - beforeSt.count;
+			/*
+			 * A306_PANEL_W is the pitch in DWORDS: the panel is 480
+			 * pixels wide, so consecutive rows are 480 dwords apart and
+			 * A306_PANEL_PITCH (1920) is the same number in BYTES. The
+			 * scan helper walks the buffer linearly and never needs a
+			 * pitch at all, which is why this unit had never been used
+			 * before and got written wrong the first time.
+			 */
 			const uint32_t filled = op2_c3_panel_count_rect(panel,
-			    A306_PANEL_PITCH, 500U, 563U, 100U, 163U,
-			    A306_PANEL_FILL);
+			    A306_PANEL_W, 500U, 563U, 100U, 163U,
+			    A306_PANEL_DW, A306_PANEL_FILL);
 			const uint32_t empty = op2_c3_panel_count_rect(panel,
-			    A306_PANEL_PITCH, 620U, 683U, 336U, 399U,
-			    A306_PANEL_FILL);
+			    A306_PANEL_W, 620U, 683U, 336U, 399U,
+			    A306_PANEL_DW, A306_PANEL_FILL);
 			/*
 			 * The measured box is the UNION of the triangle with LK's
 			 * splash, which sits at r360-479 c143-276 and is the only
@@ -8247,23 +8269,23 @@ OP2GPU8916::drawSysmem(void)
 			    afterSt.minCol >= 97U && afterSt.minCol <= 103U &&
 			    afterSt.maxCol >= 397U && afterSt.maxCol <= 403U);
 
-			IOLog("OP2 GPU8916 C3Y: b429 probes: filled %u of 4096, "
+			IOLog("OP2 GPU8916 C3Y: b430 probes: filled %u of 4096, "
 			    "empty %u of 4096\n", filled, empty);
 
 			if (landed != A306_D3_FENCES) {
-				IOLog("OP2 GPU8916 C3Y: b429 NO VERDICT -- "
+				IOLog("OP2 GPU8916 C3Y: b430 NO VERDICT -- "
 				    "%u of 4 fences landed, so the stream "
 				    "stopped and the panel says nothing "
 				    "about the shape.\n", landed);
 			} else if (drew < 1000U) {
-				IOLog("OP2 GPU8916 C3Y: b429 NOTHING DREW -- "
+				IOLog("OP2 GPU8916 C3Y: b430 NOTHING DREW -- "
 				    "%u dwords before, %u after, 4/4 "
 				    "fences. Three vertices and PRIM_TYPE "
 				    "4 produced no pixel.\n",
 				    beforeSt.count, afterSt.count);
 			} else if (near && drew >= 42000U && drew <= 48000U &&
 			    filled > 4000U && empty < 64U) {
-				IOLog("OP2 GPU8916 C3Y: b429 A TRIANGLE -- "
+				IOLog("OP2 GPU8916 C3Y: b430 A TRIANGLE -- "
 				    "box r%u-%u c%u-%u, %u new dwords, "
 				    "probes %u/%u. Half of the box is "
 				    "empty and the empty corner is the "
@@ -8274,7 +8296,7 @@ OP2GPU8916::drawSysmem(void)
 				    afterSt.minCol, afterSt.maxCol,
 				    drew, filled, empty);
 			} else if (filled > 4000U && empty > 4000U) {
-				IOLog("OP2 GPU8916 C3Y: b429 A FULL "
+				IOLog("OP2 GPU8916 C3Y: b430 A FULL "
 				    "RECTANGLE -- box r%u-%u c%u-%u, %u "
 				    "new dwords, probes %u/%u. Both "
 				    "probes are full, so the pipe filled "
@@ -8285,7 +8307,7 @@ OP2GPU8916::drawSysmem(void)
 				    drew, filled, empty);
 			} else if (drew >= 44000U && drew <= 54000U &&
 			    filled > 4000U && empty < 64U) {
-				IOLog("OP2 GPU8916 C3Y: b429 POINTS, NOT A "
+				IOLog("OP2 GPU8916 C3Y: b430 POINTS, NOT A "
 				    "SHAPE -- box r%u-%u c%u-%u, %u new "
 				    "dwords, probes %u/%u. The vertices "
 				    "were fetched but rasterised as "
@@ -8295,7 +8317,7 @@ OP2GPU8916::drawSysmem(void)
 				    afterSt.minCol, afterSt.maxCol,
 				    drew, filled, empty);
 			} else {
-				IOLog("OP2 GPU8916 C3Y: b429 ELSEWHERE -- "
+				IOLog("OP2 GPU8916 C3Y: b430 ELSEWHERE -- "
 				    "box r%u-%u c%u-%u, %u new dwords, "
 				    "probes %u/%u. Neither the predicted "
 				    "triangle nor a filled box: check "
@@ -8306,7 +8328,7 @@ OP2GPU8916::drawSysmem(void)
 				    drew, filled, empty);
 			}
 			if (laterSt.count + 1000U < afterSt.count) {
-				IOLog("OP2 GPU8916 C3Y: b429 AND IT WAS "
+				IOLog("OP2 GPU8916 C3Y: b430 AND IT WAS "
 				    "PAINTED OVER -- %u dwords at 400 ms "
 				    "against %u at 0.\n", laterSt.count,
 				    afterSt.count);
