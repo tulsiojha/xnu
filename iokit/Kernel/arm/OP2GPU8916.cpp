@@ -4061,6 +4061,39 @@ static const op2_c3_geom *gOP2C3Geom = &kGeom64;
  */
 #define A306_D4_POINT_SIZE_PANEL 0x0000ffc0U
 /*
+ * b426 -- HOW MANY OVERSIZED POINTS IS ONE TOO MANY.
+ *
+ * b425 waited 8 s for `CP_WAIT_FOR_IDLE` with 512 points of 4092 px on the
+ * panel and it never retired -- but the panel was already fully white when
+ * the wait gave up. That is not a contradiction, and reading it as "the
+ * draw finished, the wait is broken" is the trap:
+ *
+ *   all 512 points land on the SAME corner (b422) and each covers the whole
+ *   panel, so the FIRST point fills it. "The panel is full" proves one point
+ *   completed. It says nothing about the other 511.
+ *
+ * So the draw was still working at 8 s, and the arithmetic says why:
+ *
+ *   512 x 410K px = 210 M fragments
+ *   210 M / 8 s    < 26 M/s, against the 81 M/s b373 measured on a private
+ *                  buffer -- writing memory the display pipe is reading
+ *                  concurrently is roughly 3x slower.
+ *
+ * 512 oversized points on a 480x854 target is 512x redundant work. The count
+ * is the fragment budget and it should be the smallest value known to produce
+ * fragments at all. b390 measured that ONE index produces NO fragments, so 1
+ * is out; b422 measured exactly one fragment per point at 512, so the
+ * mechanism is per point and 8 is comfortably above the degenerate case.
+ *
+ *   8 x 410K = 3.3 M fragments = ~41 ms at 81 M/s, ~125 ms at 26 M/s
+ *
+ * Both fit inside the 300 ms the shared helper allows, so this boot should
+ * not need the extended wait at all -- and the extended wait is left in place
+ * precisely so that "it did not need it" is a printed fact rather than an
+ * assumption.
+ */
+#define A306_D4_POINTS_PANEL     8U
+/*
  * b392 -- which register SP_FS_MRT[0] tells the RB to read for render target 0.
  *
  * `regid(n, c) = (n << 2) | c` (instr-a3xx.h). The fragment shader writes r0,
@@ -7451,11 +7484,11 @@ OP2GPU8916::drawSysmem(void)
 		 * at A306_D4_PANEL_TGT. This line is the identifier and the
 		 * two numbers a reader needs to interpret the four readings.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b425 TRACK A -- the panel is the "
-		    "target. 4092 px at the corner, 480x854 pitch 1920 at "
-		    "0x%08x. Expect ~all %u dwords 0x%08x.\n",
-		    A306_PANEL_PHYS, (unsigned)A306_PANEL_DW,
-		    A306_PANEL_FILL);
+		IOLog("OP2 GPU8916 C3Y: b426 TRACK A -- the panel is the "
+		    "target. 4092 px x %u points at the corner, 480x854 "
+		    "pitch 1920 at 0x%08x. Expect all %u dwords 0x%08x.\n",
+		    (unsigned)A306_D4_POINTS_PANEL, A306_PANEL_PHYS,
+		    (unsigned)A306_PANEL_DW, A306_PANEL_FILL);
 
 		/*
 		 * The indirection's own control, printed before anything is
@@ -7470,13 +7503,13 @@ OP2GPU8916::drawSysmem(void)
 		 * b423. The panel's four are printed beside them so the pitch
 		 * and the scissor can be read off rather than trusted.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b425 geom64 fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b426 geom64 fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeom64.w | (kGeom64.h << 14)),
 		    (8U | (((kGeom64.pitch >> 5) & 0x7fffU) << 17)),
 		    ((kGeom64.w >> 5) & 0xffU) << 4,
 		    (kGeom64.w - 1U) | ((kGeom64.h - 1U) << 16));
-		IOLog("OP2 GPU8916 C3Y: b425 geompan fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b426 geompan fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeomPanel.w | (kGeomPanel.h << 14)),
 		    (8U | (((kGeomPanel.pitch >> 5) & 0x7fffU) << 17)),
@@ -7486,7 +7519,7 @@ OP2GPU8916::drawSysmem(void)
 		panel = (volatile uint32_t *)
 		    ml_io_map(A306_PANEL_PHYS, A306_PANEL_BYTES);
 		if (panel == NULL) {
-			IOLog("OP2 GPU8916 C3Y: b425 the panel will not map "
+			IOLog("OP2 GPU8916 C3Y: b426 the panel will not map "
 			    "- not drawing\n");
 			return false;
 		}
@@ -7499,7 +7532,7 @@ OP2GPU8916::drawSysmem(void)
 				beforeFill++;
 			}
 		}
-		IOLog("OP2 GPU8916 C3Y: b425 before: %u of %u dwords are "
+		IOLog("OP2 GPU8916 C3Y: b426 before: %u of %u dwords are "
 		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
 		    beforeFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
 		    before[0], before[1], before[2]);
@@ -7524,19 +7557,19 @@ OP2GPU8916::drawSysmem(void)
 		idle = op2_gpu_idle(fGPU, 100);
 		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 		if (start == ~0U) {
-			IOLog("OP2 GPU8916 C3Y: b425 no room in the ring - "
+			IOLog("OP2 GPU8916 C3Y: b426 no room in the ring - "
 			    "not drawing\n");
 			gOP2C3Geom = &kGeom64;
 			return false;
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b425 panel draw: idle=%u at=%u "
+		IOLog("OP2 GPU8916 C3Y: b426 panel draw: idle=%u at=%u "
 		    "tgt=0x%08x %ux%u pitch=%u\n", idle, start,
 		    A306_PANEL_PHYS, (unsigned)A306_PANEL_W,
 		    (unsigned)A306_PANEL_H, (unsigned)A306_PANEL_PITCH);
 
 		w = op2_c3_sysmem_stream(ring + start, statusPhys, 0U,
-		    A306_D4_POINTS_HALF, A306_PANEL_PHYS, fenceDw0, fenceVal0);
+		    A306_D4_POINTS_PANEL, A306_PANEL_PHYS, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
@@ -7582,11 +7615,11 @@ OP2GPU8916::drawSysmem(void)
 					landed++;
 				}
 			}
-			IOLog("OP2 GPU8916 C3Y: b425 extended wait %u ms -> "
+			IOLog("OP2 GPU8916 C3Y: b426 extended wait %u ms -> "
 			    "fences %u/4\n", extra, landed);
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b425 fences %u/4 rptr %u->%u w=%u "
+		IOLog("OP2 GPU8916 C3Y: b426 fences %u/4 rptr %u->%u w=%u "
 		    "me=0x%08x fault=0x%08x\n", landed, rpBefore, rpAfter, w,
 		    op2_rd(fGPU, AXXX_CP_ME_CNTL),
 		    op2_rd(fGPU, A3XX_CP_HW_FAULT));
@@ -7615,7 +7648,7 @@ OP2GPU8916::drawSysmem(void)
 				sum += v;
 				written++;
 			}
-			IOLog("OP2 GPU8916 C3Y: b425 samples written %u/%u "
+			IOLog("OP2 GPU8916 C3Y: b426 samples written %u/%u "
 			    "first +%d=0x%08x sum=%u\n", written,
 			    (unsigned)A306_D4_SAMPLE_N,
 			    (firstNz == ~0U) ? -1 : (int)firstNz,
@@ -7630,7 +7663,7 @@ OP2GPU8916::drawSysmem(void)
 				afterFill++;
 			}
 		}
-		IOLog("OP2 GPU8916 C3Y: b425 after: %u of %u dwords are "
+		IOLog("OP2 GPU8916 C3Y: b426 after: %u of %u dwords are "
 		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
 		    afterFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
 		    after[0], after[1], after[2]);
@@ -7651,7 +7684,7 @@ OP2GPU8916::drawSysmem(void)
 				laterFill++;
 			}
 		}
-		IOLog("OP2 GPU8916 C3Y: b425 later: %u of %u dwords are "
+		IOLog("OP2 GPU8916 C3Y: b426 later: %u of %u dwords are "
 		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
 		    laterFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
 		    later[0], later[1], later[2]);
@@ -7668,24 +7701,24 @@ OP2GPU8916::drawSysmem(void)
 			    (A306_PANEL_DW / 100U);
 
 			if (landed != A306_D3_FENCES) {
-				IOLog("OP2 GPU8916 C3Y: b425 NO VERDICT -- "
+				IOLog("OP2 GPU8916 C3Y: b426 NO VERDICT -- "
 				    "%u of 4 fences landed, so the stream "
 				    "itself stopped and the panel says "
 				    "nothing about the RB.\n", landed);
 			} else if (afterFill >= full) {
-				IOLog("OP2 GPU8916 C3Y: b425 THE PANEL "
+				IOLog("OP2 GPU8916 C3Y: b426 THE PANEL "
 				    "ACCEPTED THE DRAW -- %u of %u dwords "
 				    "are the shader's colour, up from %u.\n",
 				    afterFill, (unsigned)A306_PANEL_DW,
 				    beforeFill);
 				if (laterFill >= full) {
-					IOLog("OP2 GPU8916 C3Y: b425 AND IT "
+					IOLog("OP2 GPU8916 C3Y: b426 AND IT "
 					    "STAYED -- 400 ms later %u "
 					    "dwords still hold it, so "
 					    "nothing repaints the panel in "
 					    "this window.\n", laterFill);
 				} else {
-					IOLog("OP2 GPU8916 C3Y: b425 BUT IT "
+					IOLog("OP2 GPU8916 C3Y: b426 BUT IT "
 					    "WAS REPAINTED -- 400 ms later "
 					    "only %u dwords hold it. "
 					    "Something writes the panel "
@@ -7694,14 +7727,14 @@ OP2GPU8916::drawSysmem(void)
 					    "seen.\n", laterFill);
 				}
 			} else if (afterFill > beforeFill + 1000U) {
-				IOLog("OP2 GPU8916 C3Y: b425 PARTIAL -- %u "
+				IOLog("OP2 GPU8916 C3Y: b426 PARTIAL -- %u "
 				    "dwords changed (before %u, after "
 				    "%u). The RB wrote, and the extent "
 				    "is not the panel: check the scissor "
 				    "and the pitch.\n", afterFill -
 				    beforeFill, beforeFill, afterFill);
 			} else {
-				IOLog("OP2 GPU8916 C3Y: b425 THE PANEL DID "
+				IOLog("OP2 GPU8916 C3Y: b426 THE PANEL DID "
 				    "NOT CHANGE -- %u dwords before, %u "
 				    "after, with 4/4 fences and the "
 				    "sample counter above. The RB does "
