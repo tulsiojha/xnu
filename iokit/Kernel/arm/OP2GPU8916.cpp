@@ -2739,15 +2739,33 @@ static const uint32_t kFsConst[16] = {
 	 * the stored dword is not the fragment colour, which is a much
 	 * larger finding than a swap.
 	 */
-	0x3e800000U, 0x3f000000U, 0x3f400000U, 0x3f800000U,
+	/*
+	 * b425 -- c0.z and c1.x both 1.0, so the FS produces (1,1,1,1).
+	 *
+	 * b424's fill was 0x80bfffff, i.e. (1, 1, 0.75, 0.5), and the user
+	 * saw it as "a lighter tint of green/blue". That is the right reading
+	 * and it was not deliberate: 0.75 blue and 0.5 alpha were b387/b421's
+	 * probe values, chosen so four DIFFERENT channels would prove the
+	 * constant file. Those probes are closed.
+	 *
+	 * (1,1,1,1) stores as 0xffffffff and displays as pure white, opaque.
+	 * Three properties make it the right colour for this boot:
+	 *
+	 *   it cannot be mistaken for the bootloader's image, which is dark
+	 *   it cannot be mistaken for b424's cyan
+	 *   alpha 1.0 removes the one thing that could still hide the fill --
+	 *   a 50% alpha over an unknown background is a blend, and a blend
+	 *   that comes out looking like the background is a false negative
+	 */
+	0x3e800000U, 0x3f000000U, 0x3f800000U, 0x3f800000U,
 	/*
 	 * b421: c1.x was 0, and a zero read is indistinguishable from an
 	 * empty constant file -- the same reason b387 replaced (1,0,0,1)
-	 * with four distinct channels. 0.5 here makes the second vec4
-	 * measurable: it stores as byte 0x80, distinct from 0xbf (c0.z),
-	 * 0x40 (c0.x) and 0x00 (nothing landed).
+	 * with four distinct channels. b425 takes it to 1.0 for the reason
+	 * above; the b421 readback (0x80bfffff) already proved entry 1 is
+	 * addressable, so this is a value change, not a probe.
 	 */
-	0x3f000000U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+	0x3f800000U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
 };
 
 struct op2_c3_state {
@@ -3862,13 +3880,16 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
 
 /*
  * The colour the fragment shader stores, measured rather than predicted:
- * b421 read 0x80bfffff out of the 64x64 target, and b423 read it again at
- * the same dword. kIr3FsProbe writes r0 = (1.0, 1.0, c0.z, c1.x) with c0.z =
- * 0.75 and c1.x = 0.5, which as RGBA8 is ff ff bf 80 -- little-endian
- * 0x80bfffff. If this boot stores anything else, the FS is not what produced
- * it and the count below says so instead of silently reporting a fill.
+ * b421 read 0x80bfffff out of the 64x64 target, and b424 read it again at
+ * every one of the panel's 409,920 dwords.
+ *
+ * b425 changes it to 0xffffffff by setting c0.z and c1.x to 1.0, so the FS
+ * produces (1,1,1,1) -- pure white, fully opaque. The b424 value is kept
+ * here in the comment because it is the one that proved the path: 0x80bfffff
+ * as BGRA is R191 G255 B255, exactly the "lighter tint of green/blue" the
+ * panel showed.
  */
-#define A306_PANEL_FILL         0x80bfffffU
+#define A306_PANEL_FILL         0xffffffffU
 /*
  * Fences 88..91. Clear of the steps' 48..59, the confirmation's 60..63, the
  * canary's 72, the page draw's 73..76, the calibration's 80..83 and the
@@ -7430,7 +7451,7 @@ OP2GPU8916::drawSysmem(void)
 		 * at A306_D4_PANEL_TGT. This line is the identifier and the
 		 * two numbers a reader needs to interpret the four readings.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b424 TRACK A -- the panel is the "
+		IOLog("OP2 GPU8916 C3Y: b425 TRACK A -- the panel is the "
 		    "target. 4092 px at the corner, 480x854 pitch 1920 at "
 		    "0x%08x. Expect ~all %u dwords 0x%08x.\n",
 		    A306_PANEL_PHYS, (unsigned)A306_PANEL_DW,
@@ -7449,13 +7470,13 @@ OP2GPU8916::drawSysmem(void)
 		 * b423. The panel's four are printed beside them so the pitch
 		 * and the scissor can be read off rather than trusted.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b424 geom64 fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b425 geom64 fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeom64.w | (kGeom64.h << 14)),
 		    (8U | (((kGeom64.pitch >> 5) & 0x7fffU) << 17)),
 		    ((kGeom64.w >> 5) & 0xffU) << 4,
 		    (kGeom64.w - 1U) | ((kGeom64.h - 1U) << 16));
-		IOLog("OP2 GPU8916 C3Y: b424 geompan fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b425 geompan fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeomPanel.w | (kGeomPanel.h << 14)),
 		    (8U | (((kGeomPanel.pitch >> 5) & 0x7fffU) << 17)),
@@ -7465,7 +7486,7 @@ OP2GPU8916::drawSysmem(void)
 		panel = (volatile uint32_t *)
 		    ml_io_map(A306_PANEL_PHYS, A306_PANEL_BYTES);
 		if (panel == NULL) {
-			IOLog("OP2 GPU8916 C3Y: b424 the panel will not map "
+			IOLog("OP2 GPU8916 C3Y: b425 the panel will not map "
 			    "- not drawing\n");
 			return false;
 		}
@@ -7478,7 +7499,7 @@ OP2GPU8916::drawSysmem(void)
 				beforeFill++;
 			}
 		}
-		IOLog("OP2 GPU8916 C3Y: b424 before: %u of %u dwords are "
+		IOLog("OP2 GPU8916 C3Y: b425 before: %u of %u dwords are "
 		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
 		    beforeFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
 		    before[0], before[1], before[2]);
@@ -7503,13 +7524,13 @@ OP2GPU8916::drawSysmem(void)
 		idle = op2_gpu_idle(fGPU, 100);
 		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 		if (start == ~0U) {
-			IOLog("OP2 GPU8916 C3Y: b424 no room in the ring - "
+			IOLog("OP2 GPU8916 C3Y: b425 no room in the ring - "
 			    "not drawing\n");
 			gOP2C3Geom = &kGeom64;
 			return false;
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b424 panel draw: idle=%u at=%u "
+		IOLog("OP2 GPU8916 C3Y: b425 panel draw: idle=%u at=%u "
 		    "tgt=0x%08x %ux%u pitch=%u\n", idle, start,
 		    A306_PANEL_PHYS, (unsigned)A306_PANEL_W,
 		    (unsigned)A306_PANEL_H, (unsigned)A306_PANEL_PITCH);
@@ -7521,7 +7542,51 @@ OP2GPU8916::drawSysmem(void)
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
 		gOP2C3Geom = &kGeom64;
 
-		IOLog("OP2 GPU8916 C3Y: b424 fences %u/4 rptr %u->%u w=%u "
+		/*
+		 * b424's MEASUREMENT ERROR, CORRECTED HERE.
+		 *
+		 * op2_c3_sysmem_run gives the last fence 300 samples x 1 ms.
+		 * On a 64x64 target that is generous -- the draw is ~26 ms --
+		 * but the RB clips each point to the TARGET, so the same 512
+		 * points at 4092 px cost 512 x 4096 = 2.1 M fragments on 64x64
+		 * and 512 x 410K = 210 M on the panel. At the ~81 M/s b373
+		 * measured that is 2.6 s, and b424 duly reported `fences 3/4`
+		 * with `samples 0/16` -- the stream had not reached ZPASS_DONE
+		 * yet when the helper gave up.
+		 *
+		 * The count was still right (the `after` scan already read
+		 * 409,920 of 409,920), but the verdict line was silenced, and
+		 * a boot that cannot state its own verdict is a boot that has
+		 * to be argued about later. So the wait is extended here rather
+		 * than in the shared helper: this is the only target in the
+		 * file whose draw does not fit in 300 ms, and changing the
+		 * helper would move the budget under eight other callers.
+		 *
+		 * 8 s against a predicted 2.6 s -- the margin is deliberate,
+		 * because a timeout that fires just short is indistinguishable
+		 * from a wedge and costs another boot to tell apart.
+		 */
+		if (landed != A306_D3_FENCES) {
+			uint32_t extra = 0U;
+
+			for (extra = 0U; extra < 8000U; extra++) {
+				op2_flush_dcache((vm_offset_t)st32, 512);
+				if (st32[fenceDw0 + 3U] == fenceVal0 + 3U) {
+					break;
+				}
+				IODelay(1000);
+			}
+			landed = 0;
+			for (i = 0U; i < A306_D3_FENCES; i++) {
+				if (st32[fenceDw0 + i] == fenceVal0 + i) {
+					landed++;
+				}
+			}
+			IOLog("OP2 GPU8916 C3Y: b425 extended wait %u ms -> "
+			    "fences %u/4\n", extra, landed);
+		}
+
+		IOLog("OP2 GPU8916 C3Y: b425 fences %u/4 rptr %u->%u w=%u "
 		    "me=0x%08x fault=0x%08x\n", landed, rpBefore, rpAfter, w,
 		    op2_rd(fGPU, AXXX_CP_ME_CNTL),
 		    op2_rd(fGPU, A3XX_CP_HW_FAULT));
@@ -7550,7 +7615,7 @@ OP2GPU8916::drawSysmem(void)
 				sum += v;
 				written++;
 			}
-			IOLog("OP2 GPU8916 C3Y: b424 samples written %u/%u "
+			IOLog("OP2 GPU8916 C3Y: b425 samples written %u/%u "
 			    "first +%d=0x%08x sum=%u\n", written,
 			    (unsigned)A306_D4_SAMPLE_N,
 			    (firstNz == ~0U) ? -1 : (int)firstNz,
@@ -7565,7 +7630,7 @@ OP2GPU8916::drawSysmem(void)
 				afterFill++;
 			}
 		}
-		IOLog("OP2 GPU8916 C3Y: b424 after: %u of %u dwords are "
+		IOLog("OP2 GPU8916 C3Y: b425 after: %u of %u dwords are "
 		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
 		    afterFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
 		    after[0], after[1], after[2]);
@@ -7586,7 +7651,7 @@ OP2GPU8916::drawSysmem(void)
 				laterFill++;
 			}
 		}
-		IOLog("OP2 GPU8916 C3Y: b424 later: %u of %u dwords are "
+		IOLog("OP2 GPU8916 C3Y: b425 later: %u of %u dwords are "
 		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
 		    laterFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
 		    later[0], later[1], later[2]);
@@ -7603,24 +7668,24 @@ OP2GPU8916::drawSysmem(void)
 			    (A306_PANEL_DW / 100U);
 
 			if (landed != A306_D3_FENCES) {
-				IOLog("OP2 GPU8916 C3Y: b424 NO VERDICT -- "
+				IOLog("OP2 GPU8916 C3Y: b425 NO VERDICT -- "
 				    "%u of 4 fences landed, so the stream "
 				    "itself stopped and the panel says "
 				    "nothing about the RB.\n", landed);
 			} else if (afterFill >= full) {
-				IOLog("OP2 GPU8916 C3Y: b424 THE PANEL "
+				IOLog("OP2 GPU8916 C3Y: b425 THE PANEL "
 				    "ACCEPTED THE DRAW -- %u of %u dwords "
 				    "are the shader's colour, up from %u.\n",
 				    afterFill, (unsigned)A306_PANEL_DW,
 				    beforeFill);
 				if (laterFill >= full) {
-					IOLog("OP2 GPU8916 C3Y: b424 AND IT "
+					IOLog("OP2 GPU8916 C3Y: b425 AND IT "
 					    "STAYED -- 400 ms later %u "
 					    "dwords still hold it, so "
 					    "nothing repaints the panel in "
 					    "this window.\n", laterFill);
 				} else {
-					IOLog("OP2 GPU8916 C3Y: b424 BUT IT "
+					IOLog("OP2 GPU8916 C3Y: b425 BUT IT "
 					    "WAS REPAINTED -- 400 ms later "
 					    "only %u dwords hold it. "
 					    "Something writes the panel "
@@ -7629,14 +7694,14 @@ OP2GPU8916::drawSysmem(void)
 					    "seen.\n", laterFill);
 				}
 			} else if (afterFill > beforeFill + 1000U) {
-				IOLog("OP2 GPU8916 C3Y: b424 PARTIAL -- %u "
+				IOLog("OP2 GPU8916 C3Y: b425 PARTIAL -- %u "
 				    "dwords changed (before %u, after "
 				    "%u). The RB wrote, and the extent "
 				    "is not the panel: check the scissor "
 				    "and the pitch.\n", afterFill -
 				    beforeFill, beforeFill, afterFill);
 			} else {
-				IOLog("OP2 GPU8916 C3Y: b424 THE PANEL DID "
+				IOLog("OP2 GPU8916 C3Y: b425 THE PANEL DID "
 				    "NOT CHANGE -- %u dwords before, %u "
 				    "after, with 4/4 fences and the "
 				    "sample counter above. The RB does "
