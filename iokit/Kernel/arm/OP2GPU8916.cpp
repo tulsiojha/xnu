@@ -3106,6 +3106,15 @@ OP2GPU8916::stateProbe(void)
 		gOP2ConstPhys = (uint32_t)constPhys;
 	}
 	memcpy(gOP2ConstVirt, kFsConst, 16U * 4U);
+	/*
+	 * b423 -- the VS block at offset 64 of the same page. Two blocks in
+	 * one page rather than a second allocation: the FS's 16 dwords are
+	 * bytes 0..63, so 64 is the next free dword and the page is already
+	 * proved reachable by HLSQ (b420). The VS block is kVsConst, the
+	 * same 16 dwords the state submission has been uploading by
+	 * SS_DIRECT -- which b422 showed the VS is not reading.
+	 */
+	memcpy((void *)((uintptr_t)gOP2ConstVirt + 64U), kVsConst, 16U * 4U);
 	op2_flush_dcache((vm_offset_t)gOP2ConstVirt, PAGE_SIZE);
 
 	/*
@@ -6406,10 +6415,27 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * identify this boot; the banner and the fence pattern do.
 	 */
 	if (gOP2ConstPhys != 0U) {
+		/*
+		 * b423 -- THE SAME TRANSPORT FOR THE VERTEX STAGE.
+		 *
+		 * b422 put the vertex at the target's corner while kVsConst
+		 * says (0.5,0.5), which lands at dw 1007 or 3055. So the VS
+		 * is not reading the block the state submission uploads, and
+		 * that upload is op2_c3_load_state -- SS_DIRECT, the transport
+		 * b420 proved does not deliver in the submission that draws.
+		 *
+		 * This is b420's fix applied to the VS: the same 16 dwords of
+		 * kVsConst, the same NUM_UNIT 8 and DST_OFF 0, moved into a
+		 * page and named instead of carried. Three dwords.
+		 */
+		w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_VS,
+		    CP_STATE_TYPE_CONSTANTS, 0, 8, gOP2ConstPhys + 64U);
 		w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS,
 		    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8,
 		    gOP2ConstPhys);
 	} else {
+		w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS,
+		    CP_STATE_TYPE_CONSTANTS, 0, 8, kVsConst, 16);
 		/*
 		 * The page was never set up, so the indirect form would name
 		 * address 0. Fall back to the direct load rather than measure a
@@ -8427,10 +8453,10 @@ OP2GPU8916::drawSysmem(void)
 		 * load; the banner is short, and the field dump is its own call
 		 * so that a long argument can never again eat the diagnostics.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b422 POINT SIZE 4092 -> 1.0 px -- the "
-		    "vertex position becomes observable. w=138 unchanged; a few "
-		    "changed dwords, not 4097.\n");
-		IOLog("OP2 GPU8916 C3Y: b422 fields: DST_OFF %u, base %u vec4, "
+		IOLog("OP2 GPU8916 C3Y: b423 THE VS CONSTANT BLOCK BY SS_INDIRECT "
+		    "-- b420's fix applied to the vertex stage. w=141, expected "
+		    "the pixel to move from dw 0 to dw 1007 or 3055.\n");
+		IOLog("OP2 GPU8916 C3Y: b423 fields: DST_OFF %u, base %u vec4, "
 		    "const page 0x%08x, FS page 0x%08x, CONSTFOOTPRINT %u, "
 		    "MRT[0].REGID=%u (r%u.%u), point size 0x%08x, %u points, "
 		    "DEST 0x%08x (reg 0x%08x). scan %u KiB, control 0x%08x "
@@ -8725,7 +8751,7 @@ OP2GPU8916::drawSysmem(void)
 			for (uint32_t q = 0U; q < 4U; q++) {
 				const uint32_t o = rowDw + q * 16U;
 
-				IOLog("OP2 GPU8916 C3Y: b422 row%2u[%2u..%2u]: "
+				IOLog("OP2 GPU8916 C3Y: b423 row%2u[%2u..%2u]: "
 				    "%08x %08x %08x %08x %08x %08x %08x %08x "
 				    "%08x %08x %08x %08x %08x %08x %08x %08x\n",
 				    r ? 40U : 0U, q * 16U, q * 16U + 15U,
@@ -8848,7 +8874,7 @@ OP2GPU8916::drawSysmem(void)
 				}
 			}
 			if (same == tgtDw && v0 == 0xa5a5a5a5U) {
-				IOLog("OP2 GPU8916 C3Y: b422 THE DRAW DID NOT "
+				IOLog("OP2 GPU8916 C3Y: b423 THE DRAW DID NOT "
 				    "RUN -- the whole %u-dword target is still the "
 				    "0xa5a5a5a5 fill, so the store never happened "
 				    "and NO verdict about constants can be read "
@@ -8876,7 +8902,7 @@ OP2GPU8916::drawSysmem(void)
 				const uint32_t bz = (v0 >> 16) & 0xffU;
 				const uint32_t ba = (v0 >> 24) & 0xffU;
 
-				IOLog("OP2 GPU8916 C3Y: b422 STILL UNIFORM -- "
+				IOLog("OP2 GPU8916 C3Y: b423 STILL UNIFORM -- "
 				    "0x%08x over all %u dwords, so the point "
 				    "size did NOT take and one 4092-px point "
 				    "still covers the target. No position can "
@@ -8930,26 +8956,32 @@ OP2GPU8916::drawSysmem(void)
 						spHits++;
 					}
 				}
-				IOLog("OP2 GPU8916 C3Y: b422 SPATIAL -- %u of %u "
+				IOLog("OP2 GPU8916 C3Y: b423 SPATIAL -- %u of %u "
 				    "dwords written. first dw %u (row %u, col %u) "
 				    "= 0x%08x, last dw %u. %s\n",
 				    spHits, tgtDw, spFirst, spFirst / A306_TGT_W,
 				    spFirst % A306_TGT_W, spVal, spLast,
 				    (spFirst == 1007U) ?
-				    "NDC (0.5,0.5) with YSCALE -32: the VS read "
-				    "kVsConst." :
+				    "MOVED to NDC (0.5,0.5) with YSCALE -32: the VS "
+				    "read kVsConst by SS_INDIRECT. The VS constant "
+				    "path is the FS's, and SS_DIRECT was its fault "
+				    "too." :
 				    (spFirst == 3055U) ?
-				    "NDC (0.5,0.5) with YSCALE +32: the VS read "
-				    "kVsConst." :
+				    "MOVED to NDC (0.5,0.5) with YSCALE +32: the VS "
+				    "read kVsConst by SS_INDIRECT. The VS constant "
+				    "path is the FS's, and SS_DIRECT was its fault "
+				    "too." :
+				    (spFirst == 0U) ?
+				    "STILL AT THE CORNER. The indirect load did not "
+				    "move the vertex, so the VS has a fault the FS "
+				    "never had: read w first (141 = both loads in "
+				    "the stream), then the VS block's DST_OFF, its "
+				    "CONSTLEN, and whether the VS program reads c0." :
 				    (spFirst == 2015U) ?
-				    "NDC (0,0): the VS c0 read as ZERO -- the FS's "
-				    "old fault in the VS." :
+				    "NDC (0,0): the VS c0 read as ZERO." :
 				    (spFirst == 3968U) ?
 				    "NDC (-31/32,-31/32) with YSCALE -32: a stale "
 				    "constant." :
-				    (spFirst == 0U) ?
-				    "dw 0: NDC (-31/32,-31/32) with YSCALE +32, or "
-				    "a clip-space corner." :
 				    "not a pre-registered position -- read row and "
 				    "col above.");
 			}
