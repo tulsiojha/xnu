@@ -2512,7 +2512,23 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * One component, because the VFD decode writes WRITEMASK 1 (r0.x) -- the same
  * number the fetch control register already carries.
  */
-#define A306_VS_TOTAL_IN 1U
+/*
+ * b428 -- two components, because the decode now writes r1.x AND r1.y.
+ *
+ * This number is written in two registers and they must agree: the SP's
+ * outstanding-input count (SP_VS_CTRL_REG1.INITIALOUTSTANDING, fd3_program.c:
+ * 226 `INITIALOUTSTANDING(vp->total_in)`) and the VFD's promise
+ * (VFD_CONTROL_0.TOTALATTRTOVS, fd3_emit.c:472). b350 found this register at
+ * 0 while the VFD promised 1, and a pipe with a value to deliver and no
+ * outstanding slot to deliver it into is the shape of "accepted, 4/4, no
+ * fragment" that this project has spent dozens of boots on.
+ *
+ * So the two are derived from one define. A const-fill decode delivers one
+ * component and says 1; a real float32x2 fetch delivers two and says 2.
+ */
+#define A306_D4_VS_FETCH 1
+#define A306_VS_TOTAL_IN (A306_D4_VS_FETCH ? 2U : 1U)
+
 
 /*
  * A type-0 packet writes consecutive registers: bits 31:30 = 0, bits 29:16 =
@@ -2538,6 +2554,42 @@ op2_c3_type0(uint32_t *ring, uint32_t w, uint32_t regDw,
 static const uint32_t kIr3CopyConst[10] = {
 	0x00000000U, 0x20244000U,   /* mov.f32f32 r0.x, c0.x */
 	0x00000001U, 0x20244001U,   /* mov.f32f32 r0.y, c0.y */
+	0x00000002U, 0x20244002U,   /* mov.f32f32 r0.z, c0.z */
+	0x00000003U, 0x20244003U,   /* mov.f32f32 r0.w, c0.w */
+	0x00000000U, 0x03000000U,   /* end                   */
+};
+
+/*
+ * b428 -- the same program with the position taken from the VERTEX instead of
+ * the constant. Ten dwords, five instructions, exactly kIr3CopyConst's length,
+ * so every length and offset register in the submission is untouched and the
+ * program is the only variable.
+ *
+ *   mov.f32f32 r0.x, r1.x      <- the fetched vertex
+ *   mov.f32f32 r0.y, r1.y      <- the fetched vertex
+ *   mov.f32f32 r0.z, c0.z      depth, still from the constant (0.0)
+ *   mov.f32f32 r0.w, c0.w      1/w, still from the constant (1.0)
+ *   end
+ *
+ * r1 is where VFD_DECODE(0).REGID says the attribute goes: regid(1,0) = 4, so
+ * the decode writes r1.x and r1.y and the fetch control promises the SP two
+ * components (A306_VS_TOTAL_IN). r0.z and r0.w stay on c0 because nothing has
+ * ever varied them and a depth or w taken from an 8-byte fetch would be
+ * reading past the attribute -- that would be two changes, not one.
+ *
+ * The encoding is the cat1 GPR source form, not a new one:
+ *
+ *   #reg-gpr        SWIZ 0:1, GPR 2:7   (ir3-common.xml)
+ *   mov-gpr         SRC 0:7, bits 8:9 = 00, bits 53:54 = 00  (ir3-cat1.xml)
+ *
+ * so the low dword is the source register -- (1 << 2) | component -- and the
+ * high dword is 0x20044000 for the x component, which is kIr3CopyConst's
+ * 0x20244000 with the mov-const selector (bit 53, 0x00200000) cleared. The
+ * z and w instructions are kIr3CopyConst's own, byte for byte.
+ */
+static const uint32_t kIr3FetchVertex[10] = {
+	0x00000004U, 0x20044000U,   /* mov.f32f32 r0.x, r1.x */
+	0x00000005U, 0x20044001U,   /* mov.f32f32 r0.y, r1.y */
 	0x00000002U, 0x20244002U,   /* mov.f32f32 r0.z, c0.z */
 	0x00000003U, 0x20244003U,   /* mov.f32f32 r0.w, c0.w */
 	0x00000000U, 0x03000000U,   /* end                   */
@@ -2848,6 +2900,42 @@ static uint32_t gOP2ShaderPhys;
 static void *gOP2ConstVirt;
 static uint32_t gOP2ConstPhys;
 
+/*
+ * b428 -- the vertex buffer's physical address, and the page behind it.
+ *
+ * Every vertex this project has ever drawn came from a CONSTANT: the VFD was
+ * configured as fd3's zero-attribute group, CONSTFILL on, FETCHSIZE 0, and the
+ * decode delivered one filled component to r0 -- so the VS never read memory
+ * and `mov r0, c0` was the whole of the geometry. b427 proved that path works
+ * and that the position is exact, which leaves the VFD's *other* job untested:
+ * fetching a vertex out of a buffer and delivering it to a register.
+ *
+ * One page, two vertices, tightly packed float32x2 at stride 8. Both the
+ * address the fetch register names and the register the decode writes are
+ * named in this file, so the only new thing is that the bytes come from
+ * memory the GPU reads rather than from a constant the CP carried.
+ */
+static void *gOP2VbVirt;
+static uint32_t gOP2C3VbPhys;
+
+/*
+ * The two vertices, as float32x2: (120.5, 200.5) and (360.5, 650.5).
+ *
+ * Chosen so that the two 128 px point sprites do not touch, do not overlap the
+ * splash the boot paints, and give three mutually exclusive boxes:
+ *
+ *   both vertices fetched   r137-714 c57-424   (2 x 16,384 px)
+ *   index stuck at 0        r137-264 c57-184   (1 x 16,384 px)
+ *   fetch did not happen    r0-127   c0-127    (1 x 16,384 px, the corner)
+ *
+ * A count cannot separate the last two -- same area, different place -- which
+ * is why the box is the measurement and the count is the control.
+ */
+static const uint32_t kVbVertices[4] = {
+	0x42f10000U, 0x43488000U,   /* 120.5, 200.5 */
+	0x43b44000U, 0x4422a000U,   /* 360.5, 650.5 */
+};
+
 
 /*
  * A fence is a CP_MEM_WRITE to a distinct word of the pre-filled status page.
@@ -3135,7 +3223,21 @@ OP2GPU8916::stateProbe(void)
 			return false;
 		}
 	}
-	memcpy(fShaderVirt, kIr3CopyConst, A306_INSTRLEN * 8U);
+	/*
+	 * b428 -- which five instructions the VERTEX stage runs. kIr3CopyConst
+	 * takes the position from c0; kIr3FetchVertex takes x and y from r1,
+	 * where VFD_DECODE(0).REGID now points. Both are ten dwords, so the
+	 * SP_VS_LENGTH_REG, the OBJ_OFFSET and the HLSQ footprint written
+	 * below are the same numbers either way -- the program is the only
+	 * thing this switch moves.
+	 *
+	 * The FS is deliberately NOT switched: it keeps kIr3FsProbe on its
+	 * own page (b400), so the colour path stays exactly as b427 measured
+	 * it and the fill is still 0xffffffff.
+	 */
+	memcpy(fShaderVirt,
+	    A306_D4_VS_FETCH ? kIr3FetchVertex : kIr3CopyConst,
+	    A306_INSTRLEN * 8U);
 	memcpy((void *)((uintptr_t)fShaderVirt +
 	    (128U - A306_INSTRLEN) * 8U), kIr3MovOne, A306_INSTRLEN * 8U);
 	op2_flush_dcache((vm_offset_t)fShaderVirt, PAGE_SIZE);
@@ -3169,6 +3271,38 @@ OP2GPU8916::stateProbe(void)
 	 */
 	memcpy((void *)((uintptr_t)gOP2ConstVirt + 64U), kVsConst, 16U * 4U);
 	op2_flush_dcache((vm_offset_t)gOP2ConstVirt, PAGE_SIZE);
+
+	/*
+	 * b428 -- the vertex buffer, in a page the VFD can fetch from.
+	 *
+	 * A page for sixteen bytes, for the same reason the constants got one:
+	 * kVbVertices is kernel data and its physical address is not something
+	 * this driver can name, while VFD_FETCH(0) takes an address. The page
+	 * is allocated once and re-filled on every call, so the positions stay
+	 * a boot-time input like kVsConst.
+	 *
+	 * The whole page is flushed, not the sixteen bytes: the VFD reads at
+	 * the granularity of its own fetch, and a line that is half-written is
+	 * a fetch that depends on what happened to be in the cache.
+	 *
+	 * Allocation failure is not fatal here -- the caller checks
+	 * gOP2C3VbPhys and refuses to draw, because a fetch from address 0
+	 * would measure a fault this boot did not intend to ask about.
+	 */
+	if (gOP2VbVirt == NULL) {
+		uint64_t vbPhys = 0;
+
+		gOP2VbVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE, &vbPhys);
+		if (gOP2VbVirt != NULL) {
+			gOP2C3VbPhys = (uint32_t)vbPhys;
+		}
+	}
+	if (gOP2VbVirt != NULL) {
+		memcpy(gOP2VbVirt, kVbVertices, sizeof(kVbVertices));
+		op2_flush_dcache((vm_offset_t)gOP2VbVirt, PAGE_SIZE);
+	}
+	IOLog("OP2 GPU8916 C3S: b428 vb page 0x%08x, 2 vertices at "
+	    "(120.5,200.5) (360.5,650.5) stride 8\n", gOP2C3VbPhys);
 
 	/*
 	 * b396 -- the fragment program at offset 0 of its OWN page.
@@ -4101,8 +4235,15 @@ static const op2_c3_geom *gOP2C3Geom = &kGeom64;
  * It cannot answer "where is the vertex", which is now the question. 256 px
  * is a 256x256 square that is either in the middle of the screen or in its
  * top-left corner, and large enough to see across a room.
+ *
+ * b428: 128 px (0x800). The size is not the variable any more; the COUNT is,
+ * because there are now two vertices to tell apart. 128 px keeps two sprites
+ * of 16,384 px each from touching at the positions in kVbVertices, so the
+ * bounding box of the union is only one box if BOTH vertices were fetched.
+ * The radix is 4: 128 * 16 = 2048 = 0x800, the same arithmetic that makes
+ * 0xffc0 4092 px and 0x1000 256 px.
  */
-#define A306_D4_POINT_SIZE_PANEL 0x00001000U
+#define A306_D4_POINT_SIZE_PANEL 0x00000800U
 /*
  * b426 -- HOW MANY OVERSIZED POINTS IS ONE TOO MANY.
  *
@@ -4134,8 +4275,14 @@ static const op2_c3_geom *gOP2C3Geom = &kGeom64;
  * not need the extended wait at all -- and the extended wait is left in place
  * precisely so that "it did not need it" is a printed fact rather than an
  * assumption.
+ *
+ * b428: TWO, because two vertices is the whole question. The count is no
+ * longer a budget -- 2 x 16,384 px is 65,536 fragments, a fifth of what b427
+ * drew -- it is the number of vertices whose positions must come from the
+ * buffer. Eight identical points could not distinguish one fetched vertex
+ * from eight.
  */
-#define A306_D4_POINTS_PANEL     8U
+#define A306_D4_POINTS_PANEL     2U
 /*
  * b392 -- which register SP_FS_MRT[0] tells the RB to read for render target 0.
  *
@@ -5120,6 +5267,45 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  * left exactly as OP2Framebuffer configured it, so "the panel changed" has
  * one possible author: the draw.
  */
+/*
+ * b428 -- THE VERTEX FROM MEMORY. PRE-REGISTRATION, WRITTEN BEFORE THE BOOT.
+ *
+ * b427 closed the constant path to the pixel: (240.5,427.5) produced a box at
+ * r300-555 c113-368, centre dw 205,200, predicted 205,200. Every draw this
+ * project has issued has a vertex whose position came from a CONSTANT, because
+ * the VFD has only ever been configured as fd3's zero-attribute group --
+ * CONSTFILL on, FETCHSIZE 0, one filled component into r0. So the VFD's other
+ * job, fetching a vertex from a buffer, has never run, and no geometry beyond
+ * a full-screen quad is possible without it.
+ *
+ * ONE VARIABLE: the VFD group and the vertex program. Two vertices in one
+ * buffer at stride 8, float32x2, at (120.5,200.5) and (360.5,650.5); 128 px
+ * point sprites; A306_VS_TOTAL_IN 2 so the SP is promised the two components
+ * the decode writes. The fragment stage, the target, the viewport, the clip
+ * control and the fence layout are b427's, unchanged.
+ *
+ *   box r137-714 c57-424, ~36,888 white dwords
+ *       BOTH VERTICES FETCHED. v0's square (r137-264 c57-184) and v1's
+ *       (r587-714 c297-424) are both there, which only the second vertex can
+ *       prove. Geometry is data from here on.
+ *
+ *   box r137-479 c57-276, ~20,504 dwords
+ *       ONE VERTEX, INDEX STUCK. The fetch works and the index does not
+ *       advance: STEPRATE, INDEXCODE or VFD_INDEX_MAX. One register.
+ *
+ *   box r0-479 c0-276, ~20,504 dwords
+ *       AT THE CORNER. r1 arrived as zero, so the decode delivered nothing:
+ *       CONSTFILL still set, or FETCHSIZE 0, or the address wrong. Note this
+ *       is NOT "the constant again" -- the VS no longer reads c0 for x/y.
+ *
+ *   any other box
+ *       The position came from somewhere. FORMAT, SHIFTCNT or BUFSTRIDE is
+ *       not what the hardware expects, and the box says by how much.
+ *
+ *   fences < 4/4
+ *       Nothing follows. The stream stopped and the box describes the
+ *       splash, not the draw.
+ */
 #define A306_D4_PANEL_TGT       1
 /*
  * b336: NumIndices is passed explicitly rather than derived from `step`,
@@ -5355,6 +5541,44 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_D4_VFD_FETCH           0x01000000U
 #define A306_D4_VFD_DECODE          0x21000b11U
 #define A306_D4_VFD_THRESH          0x0000fc0fU
+
+/*
+ * b428 -- the same three registers configured for a REAL fetch, derived from
+ * fd3_emit_vertex_bufs() (fd3_emit.c:411-431) rather than adjusted by hand.
+ *
+ * The zero-attribute group above is fd3's fallback for "the shader declares no
+ * inputs": CONSTFILL on, FETCHSIZE 0, FORMAT 8_UNORM, REGID 0, SHIFTCNT 1,
+ * TOTALATTRTOVS 1. Every draw in this project has used it, which is why every
+ * vertex came from a constant.
+ *
+ * fd3's real path, for one float32x2 attribute in r1:
+ *
+ *   FETCH    FETCHSIZE(fs - 1) = 7     fs is the BLOCK SIZE IN BYTES (8)
+ *            BUFSTRIDE(elem->src_stride) = 8
+ *            INDEXCODE(j) = 0          STEPRATE(1) = 1
+ *   DECODE   CONSTFILL OFF            <- the one bit that selects fetch
+ *            WRITEMASK(compmask) = 3   x and y
+ *            FORMAT(VFMT_32_32_FLOAT) = 1
+ *            REGID(regid(1,0)) = 4
+ *            SHIFTCNT(fs) = 8          the doc says it is the byte size:
+ *                                      FLOAT_32_32_32 is 12, BYTE_8 is 1
+ *            LASTCOMPVALID
+ *   CTL0     TOTALATTRTOVS(total_in) = 2, PACKETSIZE 2, DECCNT 1, FETCHCNT 1
+ *
+ * The two things worth stating because they are easy to get wrong and were:
+ *
+ *   - FETCHSIZE is bytes-1 and SHIFTCNT is bytes. The first is "how much to
+ *     read minus one", the second is "how big it is" -- same quantity, two
+ *     conventions, adjacent fields.
+ *   - DECODE.CONSTFILL must be CLEAR. It is bit 4, and with it set the fetch
+ *     never happens no matter what FETCHSIZE says.
+ *
+ * SWAP stays 0 and INT stays 0: the attribute is f32 and there is no channel
+ * permutation to express, so a guessed enum value would be a second variable.
+ */
+#define A306_D4_VFD_CTL0_FETCH      0x08480002U
+#define A306_D4_VFD_FETCH_ATTR      0x01000407U
+#define A306_D4_VFD_DECODE_ATTR     0x28004043U
 
 /*
  * PC_PRIM_VTX_CNTL (0x21ec) is not a primtype register, and 2c's 9 is not a
@@ -6243,7 +6467,6 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * spent four boots misreading.
 	 */
 	{
-		const uint32_t ctl[2] = { A306_D4_VFD_CTL0, A306_D4_VFD_CTL1 };
 		/*
 		 * b331/b332 -- VFD_INDEX_MAX stays at the true bounds of a
 		 * one-vertex auto-indexed draw: (0, 0).
@@ -6269,15 +6492,40 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * draw's own vertex count -- it is the largest index the
 		 * immediate payload names. A one-vertex auto-indexed point
 		 * uses index 0, so 0 stays right for every other run.
+		 *
+		 * b428 -- and a TWO-vertex auto-indexed draw names index 1, so
+		 * the bound is numIdx - 1. This is not cosmetic: the whole
+		 * question is whether the second vertex is fetched at all, and
+		 * a bound that stops at 0 answers "no" before the fetch is
+		 * asked. The rule from b331/b362 read off the reference is
+		 * simply "the largest index this draw names", so it is derived
+		 * here rather than written as a number.
 		 */
 		const uint32_t idxMax =
 		    (numIdx == A306_D4_RECT_FD3) ? 2U :
 		    (numIdx == A306_D4_RECT_FULL ||
 		     numIdx == A306_D4_RESOLVE ||
-		     numIdx == A306_D4_CLEAR) ? A306_TGT_W : 0U;
+		     numIdx == A306_D4_CLEAR) ? A306_TGT_W :
+		    A306_D4_VS_FETCH ? (numIdx - 1U) : 0U;
 		const uint32_t idx[4] = { 0U, idxMax, 0U, 0U };
-		const uint32_t fet[2] = { A306_D4_VFD_FETCH, statusPhys };
-		const uint32_t dec = A306_D4_VFD_DECODE;
+		/*
+		 * b428 -- the fetch group. With A306_D4_VS_FETCH the address is
+		 * the vertex page and the decode is a real float32x2 read; with
+		 * it clear this is b427's zero-attribute group, byte for byte.
+		 * The fallback to statusPhys when the page is missing keeps the
+		 * stream legal rather than pointing the VFD at address 0.
+		 */
+		const uint32_t ctl0 = A306_D4_VS_FETCH ?
+		    A306_D4_VFD_CTL0_FETCH : A306_D4_VFD_CTL0;
+		const uint32_t ctl[2] = { ctl0, A306_D4_VFD_CTL1 };
+		const uint32_t fet[2] = {
+			A306_D4_VS_FETCH ?
+			    A306_D4_VFD_FETCH_ATTR : A306_D4_VFD_FETCH,
+			(A306_D4_VS_FETCH && gOP2C3VbPhys != 0U) ?
+			    gOP2C3VbPhys : statusPhys,
+		};
+		const uint32_t dec = A306_D4_VS_FETCH ?
+		    A306_D4_VFD_DECODE_ATTR : A306_D4_VFD_DECODE;
 		const uint32_t thr = A306_D4_VFD_THRESH;
 
 		IOLog("OP2 GPU8916 C3Y: step %u VFD_INDEX_MAX=0x%08x "
@@ -7591,13 +7839,35 @@ OP2GPU8916::drawSysmem(void)
 		 * IOLog cut it at ~250, so none of its predictions printed;
 		 * b423's ran to the same wall. The argument is in the comment
 		 * at A306_D4_PANEL_TGT. This line is the identifier and the
-		 * two numbers a reader needs to interpret the four readings.
+		 * three numbers a reader needs to interpret the readings.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b427 THE VERTEX MOVES -- c0 is now "
-		    "(240.5, 427.5), the panel centre. 256 px x %u points. "
-		    "Predicted dw %u; b422's corner was dw 0.\n",
-		    (unsigned)A306_D4_POINTS_PANEL,
-		    (unsigned)(427U * A306_PANEL_W + 240U));
+		IOLog("OP2 GPU8916 C3Y: b428 VERTEX FROM A BUFFER -- %u points, "
+		    "128 px, v0 (120.5,200.5) v1 (360.5,650.5). Predicted box "
+		    "r137-714 c57-424; v0 alone r137-264 c57-184.\n",
+		    (unsigned)A306_D4_POINTS_PANEL);
+		IOLog("OP2 GPU8916 C3Y: b428 vb 0x%08x fetch 0x%08x decode "
+		    "0x%08x ctl0 0x%08x total_in %u\n",
+		    gOP2C3VbPhys,
+		    A306_D4_VS_FETCH ? A306_D4_VFD_FETCH_ATTR :
+			A306_D4_VFD_FETCH,
+		    A306_D4_VS_FETCH ? A306_D4_VFD_DECODE_ATTR :
+			A306_D4_VFD_DECODE,
+		    A306_D4_VS_FETCH ? A306_D4_VFD_CTL0_FETCH :
+			A306_D4_VFD_CTL0,
+		    (unsigned)A306_VS_TOTAL_IN);
+
+		/*
+		 * b428 -- a fetch from address 0 would measure a fault this
+		 * boot did not ask about. If the page is missing, say so and
+		 * draw nothing: the log then contains the reason rather than
+		 * a box in the corner that means "the VFD read nothing".
+		 */
+		if (A306_D4_VS_FETCH && gOP2C3VbPhys == 0U) {
+			IOLog("OP2 GPU8916 C3Y: b428 NO VERDICT -- the vertex "
+			    "page was never allocated, so there is no address "
+			    "to fetch from and nothing was drawn.\n");
+			return false;
+		}
 
 		/*
 		 * The indirection's own control, printed before anything is
@@ -7612,13 +7882,13 @@ OP2GPU8916::drawSysmem(void)
 		 * b423. The panel's four are printed beside them so the pitch
 		 * and the scissor can be read off rather than trusted.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b427 geom64 fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b428 geom64 fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeom64.w | (kGeom64.h << 14)),
 		    (8U | (((kGeom64.pitch >> 5) & 0x7fffU) << 17)),
 		    ((kGeom64.w >> 5) & 0xffU) << 4,
 		    (kGeom64.w - 1U) | ((kGeom64.h - 1U) << 16));
-		IOLog("OP2 GPU8916 C3Y: b427 geompan fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b428 geompan fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeomPanel.w | (kGeomPanel.h << 14)),
 		    (8U | (((kGeomPanel.pitch >> 5) & 0x7fffU) << 17)),
@@ -7628,7 +7898,7 @@ OP2GPU8916::drawSysmem(void)
 		panel = (volatile uint32_t *)
 		    ml_io_map(A306_PANEL_PHYS, A306_PANEL_BYTES);
 		if (panel == NULL) {
-			IOLog("OP2 GPU8916 C3Y: b427 the panel will not map "
+			IOLog("OP2 GPU8916 C3Y: b428 the panel will not map "
 			    "- not drawing\n");
 			return false;
 		}
@@ -7638,7 +7908,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &beforeSt);
-		IOLog("OP2 GPU8916 C3Y: b427 before: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b428 before: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u; dw0=0x%08x\n",
 		    beforeSt.count, A306_PANEL_FILL,
 		    beforeSt.minRow, beforeSt.maxRow,
@@ -7664,13 +7934,13 @@ OP2GPU8916::drawSysmem(void)
 		idle = op2_gpu_idle(fGPU, 100);
 		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 		if (start == ~0U) {
-			IOLog("OP2 GPU8916 C3Y: b427 no room in the ring - "
+			IOLog("OP2 GPU8916 C3Y: b428 no room in the ring - "
 			    "not drawing\n");
 			gOP2C3Geom = &kGeom64;
 			return false;
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b427 panel draw: idle=%u at=%u "
+		IOLog("OP2 GPU8916 C3Y: b428 panel draw: idle=%u at=%u "
 		    "tgt=0x%08x %ux%u pitch=%u\n", idle, start,
 		    A306_PANEL_PHYS, (unsigned)A306_PANEL_W,
 		    (unsigned)A306_PANEL_H, (unsigned)A306_PANEL_PITCH);
@@ -7722,11 +7992,11 @@ OP2GPU8916::drawSysmem(void)
 					landed++;
 				}
 			}
-			IOLog("OP2 GPU8916 C3Y: b427 extended wait %u ms -> "
+			IOLog("OP2 GPU8916 C3Y: b428 extended wait %u ms -> "
 			    "fences %u/4\n", extra, landed);
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b427 fences %u/4 rptr %u->%u w=%u "
+		IOLog("OP2 GPU8916 C3Y: b428 fences %u/4 rptr %u->%u w=%u "
 		    "me=0x%08x fault=0x%08x\n", landed, rpBefore, rpAfter, w,
 		    op2_rd(fGPU, AXXX_CP_ME_CNTL),
 		    op2_rd(fGPU, A3XX_CP_HW_FAULT));
@@ -7755,7 +8025,7 @@ OP2GPU8916::drawSysmem(void)
 				sum += v;
 				written++;
 			}
-			IOLog("OP2 GPU8916 C3Y: b427 samples written %u/%u "
+			IOLog("OP2 GPU8916 C3Y: b428 samples written %u/%u "
 			    "first +%d=0x%08x sum=%u\n", written,
 			    (unsigned)A306_D4_SAMPLE_N,
 			    (firstNz == ~0U) ? -1 : (int)firstNz,
@@ -7767,7 +8037,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &afterSt);
-		IOLog("OP2 GPU8916 C3Y: b427 after: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b428 after: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u, first dw %u; dw0=0x%08x\n",
 		    afterSt.count, A306_PANEL_FILL,
 		    afterSt.minRow, afterSt.maxRow,
@@ -7786,127 +8056,133 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &laterSt);
-		IOLog("OP2 GPU8916 C3Y: b427 later: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b428 later: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u; dw0=0x%08x\n",
 		    laterSt.count, A306_PANEL_FILL,
 		    laterSt.minRow, laterSt.maxRow,
 		    laterSt.minCol, laterSt.maxCol, later[0]);
 
 		/*
-		 * THE VERDICT, and it is about LOCATION this time.
+		 * THE VERDICT, and it is about the SECOND vertex this time.
 		 *
-		 * b424-b426 asked "did the fill happen" and answered it with a
-		 * count. A count cannot separate a square in the middle of the
-		 * panel from the same square in its corner -- both are 65,536
-		 * dwords -- so the question "did the vertex move" needs the
-		 * box. The prediction, written before the boot:
+		 * b427 closed "where is the vertex" -- the box landed on the
+		 * constant to the pixel. What no boot has ever shown is a
+		 * vertex that came out of MEMORY, so the question is now
+		 * whether two different vertices produce two different
+		 * squares. One vertex cannot answer it: a fetch that always
+		 * returns the same bytes looks exactly like a constant.
 		 *
-		 *   c0 = (240.5, 427.5), viewport 1:1, VP_XFORM_DISABLE
-		 *   -> window (240.5, 427.5) -> pixel (240, 427)
-		 *   -> dw 205,200, and a 256 px point spans roughly
-		 *      rows 299..555, columns 112..368
+		 * The prediction, written before the boot, for a 128 px point
+		 * sprite centred on the vertex (b427's alignment: x-63..x+64):
 		 *
-		 * The three branches are separated by where the box is, not by
-		 * how big it is. `grew` is 1,000 dwords because the baseline
-		 * already contains 4,120 white dwords of LK's own and a draw
-		 * that adds 65,536 is not a subtle change against that.
+		 *   v0 (120.5,200.5) -> pixel (120,200) -> r137-264 c57-184
+		 *   v1 (360.5,650.5) -> pixel (360,650) -> r587-714 c297-424
+		 *   union                                r137-714 c57-424
+		 *
+		 * The baseline is not empty -- LK's splash contributes 4,120
+		 * white dwords in box r360-479 c143-276 -- so the measured box
+		 * is the union of the squares with the splash. The splash sits
+		 * inside the union above, which is why the predicted box is the
+		 * union unchanged. For the one-vertex case it does not:
+		 *
+		 *   v0 only + splash                     r137-479 c57-276
+		 *   no fetch, r1 = 0 + splash            r0-479   c0-276
+		 *
+		 * So the four numbers separate all three outcomes, and the
+		 * counts separate them a second time: 4,120 + 32,768 = 36,888
+		 * for both vertices, 4,120 + 16,384 = 20,504 for one.
 		 */
 		{
 			const uint32_t grew = afterSt.count >
 			    beforeSt.count + 1000U;
-			const uint32_t predDw = 427U * A306_PANEL_W + 240U;
-			const uint32_t centreDw = (afterSt.minRow +
-			    afterSt.maxRow) / 2U * A306_PANEL_W +
-			    (afterSt.minCol + afterSt.maxCol) / 2U;
-			uint32_t d;
 
 			if (landed != A306_D3_FENCES) {
-				IOLog("OP2 GPU8916 C3Y: b427 NO VERDICT -- "
+				IOLog("OP2 GPU8916 C3Y: b428 NO VERDICT -- "
 				    "%u of 4 fences landed, so the stream "
 				    "itself stopped and the panel says "
-				    "nothing about the vertex.\n", landed);
+				    "nothing about the vertex buffer.\n",
+				    landed);
 			} else if (!grew) {
-				IOLog("OP2 GPU8916 C3Y: b427 NOTHING DREW -- "
+				IOLog("OP2 GPU8916 C3Y: b428 NOTHING DREW -- "
 				    "%u dwords before, %u after, 4/4 "
-				    "fences. The 256 px point produced no "
-				    "pixel, so this boot cannot say where "
-				    "the vertex is.\n", beforeSt.count,
+				    "fences. A 128 px point produced no "
+				    "pixel, so the fetch produced no "
+				    "vertex at all.\n", beforeSt.count,
 				    afterSt.count);
+			} else if (afterSt.minRow <= 8U &&
+			    afterSt.minCol <= 8U) {
+				/*
+				 * The corner is what a zero r1 looks like:
+				 * window (0,0), pixel (0,0), sprite from
+				 * (0,0). It is also what b422 measured
+				 * with a constant of (0.5,0.5), so a
+				 * corner here is NOT "the constant again"
+				 * -- the VS no longer reads c0 for x and
+				 * y at all.
+				 */
+				IOLog("OP2 GPU8916 C3Y: b428 AT THE "
+				    "CORNER -- box r%u-%u c%u-%u, %u "
+				    "dwords against %u before. Both "
+				    "vertices collapsed onto pixel "
+				    "(0,0), so r1 arrived as zero: the "
+				    "VFD did not deliver the fetch. "
+				    "Check DECODE.CONSTFILL is clear, "
+				    "FETCHSIZE 7 and the fetch "
+				    "address.\n",
+				    afterSt.minRow, afterSt.maxRow,
+				    afterSt.minCol, afterSt.maxCol,
+				    afterSt.count, beforeSt.count);
+			} else if (afterSt.maxRow >= 700U &&
+			    afterSt.maxCol >= 410U) {
+				IOLog("OP2 GPU8916 C3Y: b428 BOTH "
+				    "VERTICES FETCHED -- box r%u-%u "
+				    "c%u-%u, %u dwords against %u "
+				    "before. The box reaches v1's "
+				    "square (r587-714 c297-424) as "
+				    "well as v0's (r137-264 c57-184), "
+				    "so the VFD read two vertices at "
+				    "stride 8 from the buffer and the "
+				    "VS took its position from r1. "
+				    "Geometry is data now.\n",
+				    afterSt.minRow, afterSt.maxRow,
+				    afterSt.minCol, afterSt.maxCol,
+				    afterSt.count, beforeSt.count);
+			} else if (afterSt.minRow >= 130U &&
+			    afterSt.minCol >= 50U) {
+				IOLog("OP2 GPU8916 C3Y: b428 ONE "
+				    "VERTEX, INDEX STUCK -- box "
+				    "r%u-%u c%u-%u, %u dwords against "
+				    "%u before. v0's square is there "
+				    "(r137-264 c57-184) and v1's is "
+				    "not, so the fetch works and the "
+				    "index did not advance: check "
+				    "STEPRATE, INDEXCODE and "
+				    "VFD_INDEX_MAX.\n",
+				    afterSt.minRow, afterSt.maxRow,
+				    afterSt.minCol, afterSt.maxCol,
+				    afterSt.count, beforeSt.count);
 			} else {
-				/*
-				 * Distance from the box centre to the
-				 * prediction, in dwords, for the record.
-				 */
-				d = (centreDw > predDw) ?
-				    centreDw - predDw : predDw - centreDw;
-
-				/*
-				 * The branch is chosen by WHERE THE BOX
-				 * STARTS, not by the centre, because this
-				 * boot cannot know whether a point sprite
-				 * is centred on its vertex or extends
-				 * right-and-down from it. Both conventions
-				 * put the square in the middle of the
-				 * panel; only one puts its centre on
-				 * dw 205,200. The corner is unambiguous
-				 * under either, so the corner is the test.
-				 *
-				 *   corner    b422's (0.5,0.5) -> rows and
-				 *             columns from 0
-				 *   middle    (240.5,427.5) -> no row
-				 *             before 299 and no column
-				 *             before 112, whichever way the
-				 *             sprite is aligned
-				 */
-				if (afterSt.minRow < 64U &&
-				    afterSt.minCol < 64U) {
-					IOLog("OP2 GPU8916 C3Y: b427 STILL "
-					    "AT THE CORNER -- the box "
-					    "starts at r%uc%u (centre dw "
-					    "%u, predicted %u), so the "
-					    "vertex did not follow c0. "
-					    "The VS is not reading the "
-					    "block, and b422's reading "
-					    "stands after all.\n",
-					    afterSt.minRow, afterSt.minCol,
-					    centreDw, predDw);
-				} else if (afterSt.minRow >= 200U &&
-				    afterSt.minCol >= 100U) {
-					IOLog("OP2 GPU8916 C3Y: b427 THE "
-					    "VERTEX MOVED -- box r%u-%u "
-					    "c%u-%u, centre dw %u, "
-					    "predicted %u (off by %u). "
-					    "The VS reads c0 and the "
-					    "viewport is 1:1, so b422's "
-					    "`dw 0` was the CORRECT "
-					    "prediction for (0.5,0.5) "
-					    "and never a fault.\n",
-					    afterSt.minRow, afterSt.maxRow,
-					    afterSt.minCol, afterSt.maxCol,
-					    centreDw, predDw, d);
-				} else {
-					IOLog("OP2 GPU8916 C3Y: b427 "
-					    "ELSEWHERE -- box r%u-%u "
-					    "c%u-%u, centre dw %u, "
-					    "predicted %u. The vertex "
-					    "moved but not to the "
-					    "constant: check the "
-					    "viewport and the clip "
-					    "control.\n",
-					    afterSt.minRow, afterSt.maxRow,
-					    afterSt.minCol, afterSt.maxCol,
-					    centreDw, predDw);
-				}
-				if (laterSt.count + 1000U < afterSt.count) {
-					IOLog("OP2 GPU8916 C3Y: b427 AND "
-					    "IT WAS PAINTED OVER -- %u "
-					    "dwords at 400 ms against "
-					    "%u at 0. The boot's own "
-					    "render path reached the "
-					    "square inside this "
-					    "window.\n", laterSt.count,
-					    afterSt.count);
-				}
+				IOLog("OP2 GPU8916 C3Y: b428 "
+				    "ELSEWHERE -- box r%u-%u c%u-%u, "
+				    "%u dwords against %u before, "
+				    "which is neither v0's square, "
+				    "nor v1's, nor the corner. The "
+				    "position came from somewhere "
+				    "other than the buffer: check "
+				    "FORMAT, SHIFTCNT and BUFSTRIDE.\n",
+				    afterSt.minRow, afterSt.maxRow,
+				    afterSt.minCol, afterSt.maxCol,
+				    afterSt.count, beforeSt.count);
+			}
+			if (laterSt.count + 1000U < afterSt.count) {
+				IOLog("OP2 GPU8916 C3Y: b428 AND "
+				    "IT WAS PAINTED OVER -- %u "
+				    "dwords at 400 ms against "
+				    "%u at 0. The boot's own "
+				    "render path reached the "
+				    "squares inside this "
+				    "window.\n", laterSt.count,
+				    afterSt.count);
 			}
 		}
 
@@ -8737,8 +9013,13 @@ OP2GPU8916::drawSysmem(void)
 	 */
 	IOLog("OP2 GPU8916 C3Y: VFD group in every step: ctl 0x%08x/0x%08x "
 	    "fetch 0x%08x@0x%08x decode 0x%08x thresh 0x%08x\n",
-	    A306_D4_VFD_CTL0, A306_D4_VFD_CTL1, A306_D4_VFD_FETCH,
-	    statusPhys, A306_D4_VFD_DECODE, A306_D4_VFD_THRESH);
+	    A306_D4_VS_FETCH ? A306_D4_VFD_CTL0_FETCH : A306_D4_VFD_CTL0,
+	    A306_D4_VFD_CTL1,
+	    A306_D4_VS_FETCH ? A306_D4_VFD_FETCH_ATTR : A306_D4_VFD_FETCH,
+	    (A306_D4_VS_FETCH && gOP2C3VbPhys != 0U) ?
+		gOP2C3VbPhys : statusPhys,
+	    A306_D4_VS_FETCH ? A306_D4_VFD_DECODE_ATTR : A306_D4_VFD_DECODE,
+	    A306_D4_VFD_THRESH);
 	/*
 	 * b337: no timestamps. b336 put a CP_MEM_WRITE behind a CACHE_FLUSH_TS
 	 * and it wedged the CP with no draw in the stream at all, so the probe
