@@ -3920,7 +3920,21 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  * 4092-px point is also what makes the page draw self-covering -- one point
  * paints the whole 64x64 target from anywhere inside it.
  */
-#define A306_D4_POINT_SIZE_VAL  0x0000ffc0U
+/*
+ * b422 -- 1.0 px, and the reason is not the fragment count.
+ *
+ * A 4092-px point at the vertex paints the WHOLE 64x64 target, so every
+ * readback this driver has ever taken is one uniform dword and the vertex
+ * position has never been observable at all. b410's counter shift hinted it
+ * was not a fixed value; nothing could see it. At 1.0 px the changed dwords
+ * ARE the position, which is the instrument the geometry work needs and the
+ * cheapest way to get it: one define, and w does not move.
+ *
+ * b373 used 1.0 px and measured that the draw still produces fragments
+ * (`iter` 52 -> 2) while VBIF_BUSY went 1 -> 0, so a 1-px point rasterises;
+ * b374 went back to 4092 only because the wide scan wanted write pressure.
+ */
+#define A306_D4_POINT_SIZE_VAL  0x00000010U   /* fixed radix 4 => 1.0 px */
 /*
  * b392 -- which register SP_FS_MRT[0] tells the RB to read for render target 0.
  *
@@ -8413,10 +8427,10 @@ OP2GPU8916::drawSysmem(void)
 		 * load; the banner is short, and the field dump is its own call
 		 * so that a long argument can never again eat the diagnostics.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b421 THE CONSTANT BLOCK BEYOND ENTRY 0 "
-		    "-- the FS reads c0.z (SWIZ 2) and c1.x (CONST 1), the two "
-		    "fields never varied. w=138, expected 0x80bfffff.\n");
-		IOLog("OP2 GPU8916 C3Y: b421 fields: DST_OFF %u, base %u vec4, "
+		IOLog("OP2 GPU8916 C3Y: b422 POINT SIZE 4092 -> 1.0 px -- the "
+		    "vertex position becomes observable. w=138 unchanged; a few "
+		    "changed dwords, not 4097.\n");
+		IOLog("OP2 GPU8916 C3Y: b422 fields: DST_OFF %u, base %u vec4, "
 		    "const page 0x%08x, FS page 0x%08x, CONSTFOOTPRINT %u, "
 		    "MRT[0].REGID=%u (r%u.%u), point size 0x%08x, %u points, "
 		    "DEST 0x%08x (reg 0x%08x). scan %u KiB, control 0x%08x "
@@ -8711,7 +8725,7 @@ OP2GPU8916::drawSysmem(void)
 			for (uint32_t q = 0U; q < 4U; q++) {
 				const uint32_t o = rowDw + q * 16U;
 
-				IOLog("OP2 GPU8916 C3Y: b421 row%2u[%2u..%2u]: "
+				IOLog("OP2 GPU8916 C3Y: b422 row%2u[%2u..%2u]: "
 				    "%08x %08x %08x %08x %08x %08x %08x %08x "
 				    "%08x %08x %08x %08x %08x %08x %08x %08x\n",
 				    r ? 40U : 0U, q * 16U, q * 16U + 15U,
@@ -8757,6 +8771,14 @@ OP2GPU8916::drawSysmem(void)
 
 		/*
 		 * THE CONSTANT PATH, IN ONE PLACE.
+		 *
+		 * SUPERSEDED BY b420 -- READ THE CONCLUSION BELOW AS HISTORY, NOT
+		 * AS CURRENT STATE. Every boot in this table used SS_DIRECT, so
+		 * the table explains why the transport was excluded, and its final
+		 * entry (b410) credits SPCONSTFULLUPDATE with a closure that b419
+		 * then disproved. The answer was SS_INDIRECT (b420), and b421
+		 * verified SWIZ and CONST. The table is kept because it is the
+		 * record of how the wrong path was eliminated.
 		 *
 		 * Measured, in order, each boot changing one thing:
 		 *
@@ -8826,7 +8848,7 @@ OP2GPU8916::drawSysmem(void)
 				}
 			}
 			if (same == tgtDw && v0 == 0xa5a5a5a5U) {
-				IOLog("OP2 GPU8916 C3Y: b421 THE DRAW DID NOT "
+				IOLog("OP2 GPU8916 C3Y: b422 THE DRAW DID NOT "
 				    "RUN -- the whole %u-dword target is still the "
 				    "0xa5a5a5a5 fill, so the store never happened "
 				    "and NO verdict about constants can be read "
@@ -8854,8 +8876,11 @@ OP2GPU8916::drawSysmem(void)
 				const uint32_t bz = (v0 >> 16) & 0xffU;
 				const uint32_t ba = (v0 >> 24) & 0xffU;
 
-				IOLog("OP2 GPU8916 C3Y: b421 CONSTANTS DECOMPOSED -- "
-				    "uniform 0x%08x over %u dwords. c0.z -> byte2 "
+				IOLog("OP2 GPU8916 C3Y: b422 STILL UNIFORM -- "
+				    "0x%08x over all %u dwords, so the point "
+				    "size did NOT take and one 4092-px point "
+				    "still covers the target. No position can "
+				    "be read from this boot. c0.z -> byte2 "
 				    "0x%02x (want 0xbf, SWIZ=2); c1.x -> byte3 0x%02x "
 				    "(want 0x80, CONST=1). %s\n",
 				    v0, same, bz, ba,
@@ -8872,13 +8897,61 @@ OP2GPU8916::drawSysmem(void)
 				    "means the move did not run, 0x00 means it read "
 				    "zero.");
 			} else {
-				IOLog("OP2 GPU8916 C3Y: b421 NOT UNIFORM -- only "
-				    "%u of %u dwords equal the first (0x%08x, "
-				    "at +%u=0x%08x). The stale register-file "
-				    "shape, i.e. the FS did not execute.\n",
-				    same, tgtDw, v0,
-				    (firstOff == ~0U) ? ~0U : firstOff * 4U,
-				    firstVal);
+				/*
+				 * b422 -- SPATIAL. The point is 1.0 px, so the target no
+				 * longer carries one uniform value and WHERE the changed
+				 * dwords are IS the measurement: it is the first readout
+				 * this driver has ever had of the vertex position the VS
+				 * actually produced.
+				 *
+				 * Viewport translate 31.5, scale +/-32, dword = row*64+col:
+				 *
+				 *   NDC ( 0.5,    0.5)   -> (47,15) = dw 1007  YSCALE -32
+				 *   NDC ( 0.5,    0.5)   -> (47,47) = dw 3055  YSCALE +32
+				 *   NDC ( 0.0,    0.0)   -> (31,31) = dw 2015  either
+				 *   NDC (-.96875,-.96875) -> ( 0,62) = dw 3968  YSCALE -32
+				 *   NDC (-.96875,-.96875) -> ( 0, 0) = dw    0  YSCALE +32
+				 *
+				 * 1007/3055 mean the VS read kVsConst, which is (0.5,0.5).
+				 * 2015 means its c0 read as ZERO -- the FS's b396-b419 fault
+				 * in the other stage, which the 4092-px point could never
+				 * have shown. 3968/0 mean a stale constant.
+				 */
+				uint32_t spHits = 0U, spFirst = 0U, spLast = 0U;
+				uint32_t spVal = 0U;
+
+				for (i = 0U; i < tgtDw; i++) {
+					if (lad[winDw + i] != 0xa5a5a5a5U) {
+						if (spHits == 0U) {
+							spFirst = i;
+							spVal = lad[winDw + i];
+						}
+						spLast = i;
+						spHits++;
+					}
+				}
+				IOLog("OP2 GPU8916 C3Y: b422 SPATIAL -- %u of %u "
+				    "dwords written. first dw %u (row %u, col %u) "
+				    "= 0x%08x, last dw %u. %s\n",
+				    spHits, tgtDw, spFirst, spFirst / A306_TGT_W,
+				    spFirst % A306_TGT_W, spVal, spLast,
+				    (spFirst == 1007U) ?
+				    "NDC (0.5,0.5) with YSCALE -32: the VS read "
+				    "kVsConst." :
+				    (spFirst == 3055U) ?
+				    "NDC (0.5,0.5) with YSCALE +32: the VS read "
+				    "kVsConst." :
+				    (spFirst == 2015U) ?
+				    "NDC (0,0): the VS c0 read as ZERO -- the FS's "
+				    "old fault in the VS." :
+				    (spFirst == 3968U) ?
+				    "NDC (-31/32,-31/32) with YSCALE -32: a stale "
+				    "constant." :
+				    (spFirst == 0U) ?
+				    "dw 0: NDC (-31/32,-31/32) with YSCALE +32, or "
+				    "a clip-space corner." :
+				    "not a pre-registered position -- read row and "
+				    "col above.");
 			}
 		}
 
