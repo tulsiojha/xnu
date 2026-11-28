@@ -2152,6 +2152,14 @@ OP2GPU8916::ringStart(void)
  * fd3_emit_restore() is fd3_emit.c:900-1010.
  */
 #define A306_D4_RESTORE_SET     1
+/*
+ * b395 -- CP_INVALIDATE_STATE 0x7fff, fd3's first packet in every batch
+ * (fd3_emit.c:821). Kept as its own switch because it is the one packet in the
+ * restore set that can discard the program: fd3 re-emits the program after it
+ * in the same batch, this driver emits the program in stage 2b and then
+ * invalidates here. See the note at the emit site.
+ */
+#define A306_D4_INVALIDATE_STATE 0
 #define A3XX_GRAS_TSE_DEBUG_ECO (0x0c81U)
 #define A3XX_UNKNOWN_0EE0       (0x0ee0U)
 #define A3XX_UNKNOWN_0E43       (0x0e43U)
@@ -2167,13 +2175,22 @@ OP2GPU8916::ringStart(void)
  * F2 sit the bind, the HLSQ flush, the wait and the draw, and a stall at any
  * of them loses F2 identically.
  *
- * It is gated off rather than deleted so b345 keeps b343's well-measured
- * submission as its control -- b343 retired 4/4 on both boots -- and moves
- * exactly one variable: the restore set. The persistence question is still
- * open and comes back once something rasterizes at all.
+ * It was gated off rather than deleted so b345 kept b343's well-measured
+ * submission as its control -- b343 retired 4/4 on both boots.
+ *
+ * b394 TURNED IT BACK ON AND IT WEDGED, SO b344's 2/4 WAS NEVER THE ME_INIT.
+ * The reasoning for re-testing it was that b344 ran before CP_ME_INIT (b355),
+ * so its 2/4 looked like a pipe that never drained. b394 re-ran the same flag
+ * with ME_INIT present and got `fences 2/4` again -- and the witness names the
+ * place: `pipe_busy_or=0x00000`, `front19_29=0x400`, i.e. HLSQ is the only
+ * block set and no pipe block ever asserted. So the bind block wedges HLSQ by
+ * itself, independently of ME_INIT, and the program cannot be moved into the
+ * drawing submission this way. The flag stays 0 and the question moves to the
+ * invalidate that sits in front of the draw (A306_D4_INVALIDATE_STATE).
  */
 #define A306_D4_BIND_IN_DRAW    0
 #define CP_STATE_SRC_DIRECT         0U
+#define CP_STATE_SRC_INDIRECT       4U   /* SS_INDIRECT */
 #define CP_STATE_TYPE_SHADER        0U
 #define CP_STATE_TYPE_CONSTANTS     1U
 #define CP_STATE_BLOCK_VS           4U   /* SB_VERT_SHADER */
@@ -2248,11 +2265,227 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  *   regid 63    the "no register" sentinel ir3 uses (regid(63, 0))
  */
 #define A306_HLSQ0  ((1U << 4) | (1U << 6) | (1U << 9) | (1U << 29))
+/*
+ * b409 -- THE SAME REGISTER WITHOUT THE TWO "I JUST CHANGED IT" BITS.
+ *
+ * SPSHADERRESTART (9) and SPCONSTFULLUPDATE (29) are not configuration. Per
+ * fd3_program.c:230-234 they flush the SP's caches and are only needed when a
+ * program or a constant block has just been written -- which is why fd3 puts
+ * this register write FIRST in fd3_program_emit and the uploads immediately
+ * after it, in one batch.
+ *
+ * This driver's order is the reverse, and always has been:
+ *
+ *   stateProbe()   HLSQ_CONTROL_0 with both bits, then 4x CP_LOAD_STATE
+ *   drawState()    HLSQ_CONTROL_0 with both bits  <-- flush AFTER the upload
+ *   drawPoint()    HLSQ_CONTROL_0 with both bits  <-- flush AFTER the upload
+ *   CP_DRAW_INDX
+ *
+ * So every boot since b343 has loaded the constant blocks and the shader into
+ * on-chip memory and then asked the SP to throw its caches away before the
+ * draw. That is why nothing uploaded is ever visible:
+ *
+ *   - the FS executes the program from OBJ_START/GMEM and never the uploaded
+ *     copy, in BUFFER mode or CACHE mode (b405, b408);
+ *   - the constant read returns zero at base 0 AND base 128, with DST_OFF 0
+ *     and 256, after the footprint was corrected (b401, b404, b406, b407);
+ *   - the VS's constants at entry 0 are empty too, so the geometry is the
+ *     stale register file and not a read position (b407);
+ *   - and the shader upload has never been *needed*, because b396 made the FS
+ *     fetch from GMEM -- which is why the upload path was never caught.
+ *
+ * stateProbe() keeps A306_HLSQ0: there the bits are correct, because the
+ * uploads follow them in the same submission. The two writes that come after
+ * the uploads use this value instead.
+ */
+#define A306_HLSQ0_STEADY ((1U << 4) | (1U << 6))
+/*
+ * b410 -- KEEP THE KICK, DROP THE CONSTANT RELOAD.
+ *
+ * b409 RESULT: clearing BOTH bits from drawState() and drawPoint() WEDGED the
+ * draw -- `fences 2/4`, the sample counter never written (0/16, all fill), and
+ * the target untouched at 0xa5a5a5a5. So the bits are not decoration: the SP
+ * needs them at draw time to start. b409's own verdict line then printed "A
+ * CONSTANT ARRIVED" for 0xa5a5a5a5, because the `same == tgtDw` catch-all
+ * fires on an untouched target -- that check is fixed above and the fill is
+ * now reported as "the draw did not run".
+ *
+ * The two bits do different things, and b409 removed them together:
+ *
+ *   SPSHADERRESTART   (9)  "the program was just written"  -> kicks the SP
+ *   SPCONSTFULLUPDATE (29) "the constants were just written" -> reloads them
+ *
+ * Only the second can be what empties constant RAM. So this boot keeps bit 9
+ * and drops bit 29 in the two post-upload writes. If the draw runs and c0.x
+ * arrives, the flush was SPCONSTFULLUPDATE and the constant path is closed.
+ */
+#define A306_HLSQ0_KICK  ((1U << 4) | (1U << 6) | (1U << 9))
 #define A306_HLSQ1  ((1U << 8) | (63U << 16) | (63U << 24))
 #define A306_HLSQ2  ((63U << 2) | (31U << 26))
 #define A306_HLSQ3  (63U | (63U << 8) | (63U << 16) | (63U << 24))
 #define A306_INSTRLEN   5U      /* instructions in kIr3CopyConst          */
 #define A306_CONSTLEN   4U      /* vec4 constants uploaded per stage      */
+/*
+ * b404 -- CONSTFOOTPRINT IS constlen + 1, WHICH IS WHAT fd3 WRITES.
+ *
+ * fd3_program.c writes, for both stages:
+ *
+ *     A3XX_SP_FS_CTRL_REG1_CONSTFOOTPRINT(MAX2(fp->constlen + 1, 0))
+ *
+ * and this driver has written constlen - 1 since b343 -- 3 for a four-vec4
+ * program, where fd3 would write 5. It is the last field in the constant path
+ * that differs from fd3 at all, and every other explanation has been measured
+ * away:
+ *
+ *   the instruction encoding   re-derived three times from ir3-cat1.xml and
+ *                              ir3-common.xml #reg-const (SWIZ 0:1, CONST 2:10)
+ *   the upload's placement     DST_OFF 0, 64 and 256 all measured (b397-b399)
+ *   the constant base          base 128 and base 0 measured (b401, b402)
+ *   the read committing        b401: byte 3 goes 0xff -> 0x00, so it writes
+ *   the FS aborting            b400: the immediates after the read execute
+ *   CONSTMODE                  fd3 uses 1 only above 256 combined constlen;
+ *                              ours is 8 and both registers write 0
+ *
+ * What is left is that the SP is told the shader's constant footprint is one
+ * entry smaller than fd3 says, and a read outside a footprint the SP believes
+ * in can return zero without faulting. Both stages move together -- the VS
+ * writes the same field, and fd3 writes constlen+1 there too -- though only
+ * the FS is observable this boot.
+ *
+ *   byte 3 = 0x40   c0.x arrived: the footprint was the fault.
+ *   byte 3 = 0x00   still zero: the footprint is not it either, and the
+ *                   remaining possibility is that CP_LOAD_STATE writes
+ *                   nothing at all -- which the FS's INSTRBUFFERMODE can
+ *                   then test, by asking the FS to execute out of state
+ *                   memory instead of the page.
+ */
+#define A306_CONSTFOOTPRINT (A306_CONSTLEN + 1U)
+/*
+ * b411 -- DST_OFF IS 0, and this time it is not a choice.
+ *
+ * b410 RESULT: bit 29 dropped, bit 9 kept -> the draw ran (`fences 4/4`,
+ * 1,204,224 samples) and the store was 0x00ffffff. So SPCONSTFULLUPDATE is not
+ * what empties constant RAM either, and by elimination the remaining candidate
+ * is SPSHADERRESTART -- which b409 proved is REQUIRED at draw time, so it
+ * cannot simply be removed. The only order left is fd3's: assert the restart,
+ * then upload, in the same submission, immediately before the draw.
+ *
+ * For that order the offset has to be fd3's real one, so:
+ *
+ *   fd3_emit_const writes DST_OFF(regid / 2), and ir3_const.h:47 asserts
+ *   `regid + sizedwords <= v->constlen * 4`.
+ *
+ * constlen is in vec4 and this FS has constlen 4, so the assert bounds regid
+ * by 16 DWORDS. An absolute regid of 512 -- which is what this file assumed
+ * from b398 on -- fails that assert by construction, and fd3 builds with
+ * assertions. regid is STAGE-RELATIVE, the SP adds CONSTOBJECTOFFSET itself,
+ * and the FS's first constant is DST_OFF 0.
+ *
+ * b404 (256) and b406 (0) both stored zero, but both ran while the state was
+ * still being discarded after the upload, so neither tested the offset.
+ */
+#define A306_FS_CONST_DSTOFF    0U
+/*
+ * b402 -- WHERE THE FS BELIEVES ITS CONSTANT OBJECT STARTS, in vec4 entries of
+ * on-chip constant RAM. a3xx.xml, SP_FS_OBJ_OFFSET_REG: "CONSTOBJECTSTARTOFFSET
+ * [16:24]: Constant object start offset in on chip RAM, 128bit aligned" -- so
+ * the field is at bit 16, it is 9 bits wide, and its unit is 16 bytes. 128 is
+ * fd3's value and it is also what the shared VS 0..127 / FS 128..255 split
+ * implies, so 128 has been written here since b343 and is not obviously wrong.
+ *
+ * b401 says it is wrong anyway, or that the field is not what serves the read.
+ * b401 put the constant read LAST, into r0.w, after three immediates had set
+ * that byte to 0xff: the store was 0x00ffffff UNIFORMLY over all 4,096 dwords.
+ * So the read commits, the destination is written, and the value is ZERO for
+ * every pixel -- while DST_OFF 0, 64 and 256 have all been measured and the
+ * only nonzero constant data in RAM is the VS's c0 at entry 0 and the FS's c0
+ * at entry 128. A read that lands on 128 with data at 128 cannot be zero. The
+ * FS is therefore reading neither 0 nor 128, or reading something that is not
+ * this RAM.
+ *
+ * b402 points the base at 0 and changes nothing else, so the FS reads the VS's
+ * c0 = (0.5, 0.5, 0.0, 1.0), whose .x is 0.5 = 0x80 as UNORM8. That is data
+ * this driver knows is in the constant RAM, at an entry the VS itself reads:
+ *
+ *   byte 3 = 0x80 or 0x7f   the FS reads entry 0. The read path works and the
+ *                           FS's own upload at entry 128 is what is invisible.
+ *   byte 3 = 0x00           the FS returns zero even for data known to be in
+ *                           RAM at entry 0. The fault is not the base.
+ *   byte 3 = 0x40           it read the FS's own c0 with a base of 0, which is
+ *                           a contradiction and needs its own explanation.
+ *
+ * Both places that name the base move together -- this define feeds
+ * SP_FS_OBJ_OFFSET.CONSTOBJECTOFFSET and HLSQ_FS_CONTROL.CONSTSTARTOFFSET.
+ * Leaving one at 128 and the other at 0 would be two different statements
+ * about one object, which is a defect on its face (b346, b382).
+ */
+/*
+ * b402 RESULT: base 0 gave 0x00ffffff -- byte for byte the same store as
+ * base 128. The base field is therefore NOT the fault, and a read at entry 0
+ * -- where this driver itself put the VS's c0 = (0.5, 0.5, 0, 1) -- returns
+ * zero. So the constant RAM is empty at draw time whatever address the FS is
+ * told to read. b402 also exposed a defect of its own: the base moved in
+ * SP_FS_OBJ_OFFSET but drawState() re-writes HLSQ_FS_CONTROL with a hardcoded
+ * 128, so the two registers disagreed that boot. That is fixed below -- both
+ * places use this define now.
+ *
+ * b403 tried to answer WHEN the RAM is emptied by re-uploading the FS constant
+ * block inside the draw's own submission, 18 dwords before CP_DRAW_INDX. The
+ * draw wedged: `fences 3/4`, sample counter 0, target untouched. One packet in
+ * front of the draw is enough to lose the draw, so that question cannot be
+ * asked that way. The base stays at fd3's 128 and the next question is asked
+ * with a field instead -- see A306_CONSTFOOTPRINT.
+ */
+/*
+ * b407 -- BASE 0 AGAIN, NOW WITH BOTH REGISTERS AGREEING.
+ *
+ * b406 RESULT: DST_OFF 0 with base 128 -- the consistent pair under the
+ * stage-relative reading -- stored 0x00ffffff, exactly what DST_OFF 256
+ * stored in b404. So BOTH readings of DST_OFF have now failed in the one
+ * configuration each makes consistent:
+ *
+ *   stage-relative   b406: upload at window+0, read at window+0   -> zero
+ *   absolute         b404: upload at vec4 128, read at vec4 128   -> zero
+ *
+ * A base/offset mismatch is therefore excluded under either interpretation,
+ * and the remaining split is narrower: either the FS's constant read returns
+ * zero wherever it points, or the FS's constant upload never delivers.
+ *
+ * b402 tested base 0 and got zero, but that boot had the base at 0 in
+ * SP_FS_OBJ_OFFSET and 128 in HLSQ_FS_CONTROL, so it does not say which
+ * register serves the read -- it is ambiguous, and was recorded as such. All
+ * four sites use this define now, so this boot is the clean version.
+ *
+ * The FS then reads entry 0, where the VS's c0 = (0.5, 0.5, 0.0, 1.0) sits,
+ * and whose .x the VS itself reads. DST_OFF goes back to 256 so the FS's own
+ * upload cannot overwrite the entry under test:
+ *
+ *   byte 3 = 0x80 or 0x7f   the FS reads entry 0. The read path works, and
+ *                           the FS's own window at 128 is what is empty.
+ *                           Next: why type CONSTANTS does not fill it.
+ *   byte 3 = 0x00           zero for data this driver knows is in RAM at the
+ *                           entry it was told to read: the FS's constant
+ *                           read is dead, and no upload can be the fault.
+ *   byte 3 = 0x40           it read kFsConst with a base of 0, i.e. the FS
+ *                           upload landed at entry 0 and the read works.
+ *                           The constant path is then closed, and the
+ *                           window is what moved.
+ *
+ * Both places that name the base move together -- this define feeds
+ * SP_FS_OBJ_OFFSET.CONSTOBJECTOFFSET and HLSQ_FS_CONTROL.CONSTSTARTOFFSET.
+ * Leaving one at 128 and the other at 0 would be two different statements
+ * about one object, which is a defect on its face (b346, b382).
+ *
+ * b407 RESULT: 0x00ffffff with both registers at 0. The FS returned zero for
+ * the VS's c0 -- data this driver uploaded, at the entry the VS itself is
+ * supposed to read. So entry 0 is empty too, and the emptiness is not the FS's
+ * window: NOTHING is in constant RAM, from either stage.
+ *
+ * That is a bigger statement than "the FS's base is wrong", and it makes the
+ * base irrelevant until the upload question is settled. It is set back to
+ * fd3's 128 here because b408's instrument does not read constants at all.
+ */
+#define A306_FS_CONST_BASE_VEC4 128U
 /*
  * b350 -- SP_VS_CTRL_REG1.INITIALOUTSTANDING, the input the SP is promised.
  *
@@ -2308,6 +2541,119 @@ static const uint32_t kIr3CopyConst[10] = {
 	0x00000002U, 0x20244002U,   /* mov.f32f32 r0.z, c0.z */
 	0x00000003U, 0x20244003U,   /* mov.f32f32 r0.w, c0.w */
 	0x00000000U, 0x03000000U,   /* end                   */
+};
+
+/*
+ * b393 -- the same five instructions with the constant file removed.
+ *
+ * `mov r0.{x,y,z,w} <- 1.0` (f32 immediate), then `end`. Ten dwords, the same
+ * length as kIr3CopyConst, so every length/offset register in the submission
+ * is untouched and the program is the only variable.
+ *
+ * WHY THIS IS THE NEXT QUESTION AND NOT ANOTHER CONSTANT. b387 changed c0 from
+ * (1,0,0,1) to (0.25,0.5,0.75,1.0) and the stored dword did not move; b392
+ * showed the store follows SP_FS_MRT[0].REGID, so the RB reads the fragment
+ * colour register and r0 is not c0. Two readings survive:
+ *
+ *   (a) the fragment shader executes `mov r0, c0` and c0 does not arrive;
+ *   (b) the fragment shader does not execute this program at all, and both
+ *       r0 and r1 are stale register-file content -- which is exactly what a
+ *       value that is stable per pixel and invariant under c0 looks like.
+ *
+ * No change to a constant can separate those two, because (b) does not read
+ * constants. An immediate does: with this program the value of r0 depends on
+ * the instruction stream and nothing else, no constant file, no memory, no
+ * fetch. If the store becomes 0xffffffff the shader runs and r0 is the
+ * output; if it does not, the fault is program launch and every constant
+ * question in this file is premature.
+ *
+ * THE ENCODING IS DERIVED, NOT RECALLED. `ir3-cat1.xml` (mesa 25.0.7,
+ * src/freedreno/isa) gives the cat1 layout: bits 61:63 = 001 (cat1), DST at
+ * 32:39 (GPR 2:7, SWIZ 0:1), DST_TYPE 46:48, SRC_TYPE 50:52, and the source
+ * variant selected by bits 53:54 --
+ *
+ *   mov-gpr    SRC 0:7,   bits 8:9 = 00, bits 53:54 = 00
+ *   mov-const  SRC 0:10,  bits 53:54 = 01      <-- kIr3CopyConst
+ *   mov-immed  SRC 0:31,  bits 53:54 = 10      <-- this one
+ *
+ * so the only difference from kIr3CopyConst is 0x00200000 -> 0x00400000 in the
+ * high dword, and the low dword becomes the f32 immediate instead of the
+ * constant's swizzle/index. 0x3f800000 is 1.0f.
+ *
+ * 1.0 in all four components is deliberate: RGBA8 of (1,1,1,1) is 0xffffffff
+ * under every channel order, every swap and every clamp, so the prediction
+ * does not depend on any of the things that are still unknown. The target is
+ * pre-filled with 0xa5a5a5a5, so a written dword still counts as `changed`.
+ */
+static const uint32_t kIr3MovOne[10] = {
+	0x3f800000U, 0x20444000U,   /* mov.f32f32 r0.x, 1.0 */
+	0x3f800000U, 0x20444001U,   /* mov.f32f32 r0.y, 1.0 */
+	0x3f800000U, 0x20444002U,   /* mov.f32f32 r0.z, 1.0 */
+	0x3f800000U, 0x20444003U,   /* mov.f32f32 r0.w, 1.0 */
+	0x00000000U, 0x03000000U,   /* end                  */
+};
+
+/*
+ * b401 -- THE CONSTANT READ LAST, INTO A BYTE THAT WAS JUST WRITTEN.
+ *
+ * b400 RESULT: the constant read first, three immediates after it, stored
+ * 0xffffff00 uniformly over all 4,096 dwords -- `fences 4/4`, `changed 4097`,
+ * `outside 0`, 1,130,496 samples. So the FS *completes* a program containing a
+ * constant-source instruction: the three immediates after it executed and
+ * reached `end`. That retires "the FS aborts on a constant read" for good.
+ *
+ * What b400 cannot say is whether the read WROTE ZERO or wrote NOTHING. Its
+ * one non-0xff byte is byte 0, and byte 0 is r0.x -- the destination of the
+ * constant move, which is also the one byte that was never written by an
+ * immediate. In b397-b399 the stale r0.x read 0x00 in both observed per-thread
+ * patterns, so "wrote 0" and "wrote nothing" both produce 0xffffff00.
+ *
+ * The fix is ordering, not a new field: write all four bytes with immediates
+ * first (b396's exact control), then make the LAST instruction a constant read
+ * into r0.w. Whatever the read does to r0.w now shows against a byte that was
+ * 0xff one instruction earlier:
+ *
+ *   mov r0.x, 1.0
+ *   mov r0.y, 1.0
+ *   mov r0.z, 1.0
+ *   mov r0.w, c0.x    <-- the read under test, into the byte just set to 0xff
+ *   end
+ *
+ * The source is c0.x (0.25 = 0x40), not c0.w, because c0.w is 1.0 and would be
+ * indistinguishable from "wrote nothing". DST is r0.w, byte 3 of the stored
+ * dword -- the W/alpha slot under every channel order, so this test does not
+ * depend on the byte order either.
+ *
+ * PRE-REGISTERED, in one dword:
+ *
+ *   0xffffffff  byte 3 is still 0xff: the constant move wrote NOTHING. It is
+ *               a no-op, and every constant experiment since b343 has been
+ *               reading the register file. Next: why a legal cat1 mov-const
+ *               does not commit -- CONSTFOOTPRINT (we write 3, fd3 writes
+ *               constlen+1 = 5) is the only field in the const path that
+ *               differs from fd3.
+ *   0x00ffffff  byte 3 became 0x00: the move executed and read ZERO. The
+ *               instruction commits and the constant file is empty where it
+ *               reads -- the upload's placement (DST_OFF 256 vs
+ *               CONSTOBJECTOFFSET 128) is the target, not the instruction.
+ *   0x40ffffff  byte 3 became 0x40: c0.x ARRIVED. The constant path works and
+ *               b397's non-uniform store has some other cause entirely.
+ *   non-uniform four immediates did not all land: the store is not the colour
+ *               and the previous verdict lines have to be re-read.
+ *
+ * Encoding, re-derived rather than recalled, because this is the third boot
+ * whose answer hangs on it: ir3-common.xml `#reg-const` puts SWIZ at 0:1 and
+ * CONST at 2:10 (encoded as num >> 2), so c0.x is SWIZ 0 / CONST 0 = low dword
+ * 0x00000000 and DST swizzle 3 in the high dword's low byte gives 0x20244003.
+ * `mov-const` requires pattern 11:31 = 0, bits 53:54 = 01, OPC 57:58 = 00 --
+ * all satisfied. Five instructions, so no length register moves.
+ */
+static const uint32_t kIr3FsProbe[10] = {
+	0x3f800000U, 0x20444000U,   /* mov.f32f32 r0.x, 1.0                  */
+	0x3f800000U, 0x20444001U,   /* mov.f32f32 r0.y, 1.0                  */
+	0x3f800000U, 0x20444002U,   /* mov.f32f32 r0.z, 1.0                  */
+	0x00000000U, 0x20244003U,   /* mov.f32f32 r0.w, c0.x  (const, last)  */
+	0x00000000U, 0x03000000U,   /* end                                   */
 };
 
 /*
@@ -2412,6 +2758,23 @@ struct op2_c3_state {
 /* The shader page's physical address, set by 2b, used by every draw. */
 static uint32_t gOP2ShaderPhys;
 
+/*
+ * b420 -- the constant block's physical address, for SS_INDIRECT.
+ *
+ * Every boot from b396 to b419 uploaded constants with SS_DIRECT: the CP
+ * writes the payload dwords out of the ring itself. fd3 uses SS_INDIRECT for
+ * BO-backed constants (fd3_emit_const_bo, fd3_emit.c:59-81), where the same
+ * packet carries an ADDRESS and HLSQ fetches the data -- a different hardware
+ * path, not a different encoding. Nothing in this driver has ever used it.
+ *
+ * kFsConst is kernel data and its physical address is not something this
+ * driver can name, so the block is copied into a page of its own, exactly as
+ * the shader program is. A page of its own, not the FS program's, so that the
+ * indirect load cannot disturb the program it is testing.
+ */
+static void *gOP2ConstVirt;
+static uint32_t gOP2ConstPhys;
+
 
 /*
  * A fence is a CP_MEM_WRITE to a distinct word of the pre-filled status page.
@@ -2456,6 +2819,31 @@ op2_c3_load_state(uint32_t *ring, uint32_t w, uint32_t block, uint32_t type,
 	for (uint32_t i = 0; i < dwords; i++) {
 		ring[w++] = data[i];
 	}
+	return w;
+}
+
+/*
+ * b420 -- the same load with SS_INDIRECT: the packet NAMES the data instead
+ * of carrying it.
+ *
+ * fd3_emit_const_bo (fd3_emit.c:59-81) is this packet exactly --
+ * OUT_PKT3(CP_LOAD_STATE, 2), SS_INDIRECT in dword 0, and dword 1 holding the
+ * buffer address with ST_CONSTANTS in bits 1:0. EXT_SRC_ADDR is low=2 shr=2
+ * (adreno_pm4.xml:703), so the raw field is (addr >> 2) << 2 = addr & ~3: the
+ * address is dword-aligned, not shifted. NUM_UNIT still counts 2-dword units,
+ * so 16 dwords is 8, the same value the direct form passes.
+ *
+ * Three dwords against the direct form's nineteen. That is the whole
+ * difference in the stream, and it is why the length check is w=138.
+ */
+static uint32_t
+op2_c3_load_state_indirect(uint32_t *ring, uint32_t w, uint32_t block,
+    uint32_t type, uint32_t dstOff, uint32_t numUnit, uint32_t srcPhys)
+{
+	ring[w++] = cp_type3_packet(CP_LOAD_STATE_OP, 2);
+	ring[w++] = (dstOff & 0xffffU) | (CP_STATE_SRC_INDIRECT << 16) |
+	    ((block & 7U) << 19) | ((numUnit & 0x3ffU) << 22);
+	ring[w++] = (srcPhys & ~3U) | (type & 3U);
 	return w;
 }
 
@@ -2580,7 +2968,8 @@ OP2GPU8916::stateProbe(void)
 			const uint32_t v[2] = {
 				(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
 				    ((A306_INSTRLEN & 0xffU) << 24),
-				(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+				(A306_CONSTLEN & 0x3ffU) |
+				    (A306_FS_CONST_BASE_VEC4 << 12) |
 				    ((A306_INSTRLEN & 0xffU) << 24),
 			};
 			w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, v, 2);
@@ -2631,7 +3020,8 @@ OP2GPU8916::stateProbe(void)
 		const uint32_t v[2] = {
 			(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
 			    ((A306_INSTRLEN & 0xffU) << 24),          /* VS */
-			(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+			(A306_CONSTLEN & 0x3ffU) |
+			    (A306_FS_CONST_BASE_VEC4 << 12) |
 			    ((A306_INSTRLEN & 0xffU) << 24),          /* FS */
 		};
 		w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, v, 2);
@@ -2674,9 +3064,71 @@ OP2GPU8916::stateProbe(void)
 	}
 	memcpy(fShaderVirt, kIr3CopyConst, A306_INSTRLEN * 8U);
 	memcpy((void *)((uintptr_t)fShaderVirt +
-	    (128U - A306_INSTRLEN) * 8U), kIr3CopyConst, A306_INSTRLEN * 8U);
+	    (128U - A306_INSTRLEN) * 8U), kIr3MovOne, A306_INSTRLEN * 8U);
 	op2_flush_dcache((vm_offset_t)fShaderVirt, PAGE_SIZE);
 	gOP2ShaderPhys = (uint32_t)fShaderPhys;
+
+	/*
+	 * b420 -- the fragment constants in a page HLSQ can reach, for the
+	 * indirect form of CP_LOAD_STATE. Allocated once and cached; the
+	 * contents are re-copied on every call because kFsConst is the
+	 * experiment's input and may change between boots.
+	 */
+	if (gOP2ConstVirt == NULL) {
+		uint64_t constPhys = 0;
+
+		gOP2ConstVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
+		    &constPhys);
+		if (gOP2ConstVirt == NULL) {
+			IOLog("OP2 GPU8916 C3S: no constant page\n");
+			return false;
+		}
+		gOP2ConstPhys = (uint32_t)constPhys;
+	}
+	memcpy(gOP2ConstVirt, kFsConst, 16U * 4U);
+	op2_flush_dcache((vm_offset_t)gOP2ConstVirt, PAGE_SIZE);
+
+	/*
+	 * b396 -- the fragment program at offset 0 of its OWN page.
+	 *
+	 * Everything about the FS's program has been excluded by measurement:
+	 * the constant file (b387, b393), the instruction stream itself (b393
+	 * -- an immediate program changed nothing), delivery in the drawing
+	 * submission (b394), the invalidate in front of it (b395), and every
+	 * register field against fd3. The one thing never tested is the FS
+	 * fetching from an OBJ_START that *is* the program.
+	 *
+	 * Both stages have shared one page: the VS at offset 0 and the FS at
+	 * (128 - 5) * 8 = 984 with SHADEROBJOFFSET 123, which is fd3's fsoff.
+	 * If that arithmetic is not how the SP composes the address -- if
+	 * SHADEROBJOFFSET is not in 8-byte units, or is not added to
+	 * OBJ_START at all -- the FS reads something that is not this program,
+	 * and every boot from b343 to b395 would look exactly as it does.
+	 *
+	 * This page makes the address unambiguous: FS OBJ_START = this page,
+	 * SHADEROBJOFFSET = 0, program at offset 0. The VS keeps the shared
+	 * page and the FS's state-memory upload (block 6, offset 0) is
+	 * unchanged, so both remaining paths still carry the same five
+	 * instructions and the program stays the only variable.
+	 */
+	if (fShaderFsVirt == NULL) {
+		fShaderFsVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
+		    &fShaderFsPhys);
+		if (fShaderFsVirt == NULL) {
+			IOLog("OP2 GPU8916 C3S: no fragment shader page\n");
+			return false;
+		}
+	}
+	/*
+	 * b400/b401 -- kIr3FsProbe, not kIr3CopyConst: the FS page carries the
+	 * probe program (b401: three immediates then the constant read last).
+	 * The VS page above still carries kIr3CopyConst, so the two stages no
+	 * longer run the same five instructions -- which is the variable under
+	 * test. The length is unchanged at A306_INSTRLEN, so no length or
+	 * offset register moves.
+	 */
+	memcpy(fShaderFsVirt, kIr3FsProbe, A306_INSTRLEN * 8U);
+	op2_flush_dcache((vm_offset_t)fShaderFsVirt, PAGE_SIZE);
 	{
 		/*
 		 * LENGTH is the instruction count; INSTRBUFFERMODE = BUFFER
@@ -2690,7 +3142,7 @@ OP2GPU8916::stateProbe(void)
 			    (0U << 20) | (1U << 21) |
 			    ((A306_INSTRLEN & 0xffU) << 24),          /* VS_CTRL0 */
 			(A306_CONSTLEN & 0x3ffU) |
-			    ((A306_CONSTLEN - 1U) << 10) |
+			    (A306_CONSTFOOTPRINT << 10) |
 			    (A306_VS_TOTAL_IN << 24),                 /* VS_CTRL1 */
 			/*
 			 * b341 -- SP_VS_PARAM_REG. POSREGID 0 is right: the
@@ -2731,32 +3183,70 @@ OP2GPU8916::stateProbe(void)
 		w = op2_c3_type0(ring, w, A3XX_SP_VS_LENGTH_REG, &v, 1);
 	}
 	{
+		/*
+		 * b406 -- back to INSTRBUFFERMODE BUFFER (bit 1 = 1), which is
+		 * what fd3 uses for any shader under 128 instructions and what
+		 * this driver has always written.
+		 *
+		 * b405 put this in CACHE mode to see whether the FS would take
+		 * its program from the upload instead of the page. It stored
+		 * 0x00ffffff -- the page program -- and fd3_program.c:486 then
+		 * explained why: in BUFFER mode the program is COPIED into the
+		 * SP's instruction buffer and executed from there; in CACHE
+		 * mode nothing is uploaded and the SP fetches from OBJ_START.
+		 * The pre-registration had the two modes the other way round,
+		 * so b405's answer was fixed before it booted: both modes end
+		 * up running the page program when the upload and the page
+		 * hold the same bytes.
+		 *
+		 * The revert was not a new variable. b405 measured nothing it
+		 * could have measured; the boot's only result is the meaning of
+		 * the two modes, and that is now in the DST_OFF define.
+		 *
+		 * b408 -- THE QUESTION b405 SHOULD HAVE ASKED. BUFFER mode,
+		 * SHADEROBJOFFSET 0, DST_OFF 0, and block 6 type SHADER
+		 * uploaded with kIr3MovOne (0xffffffff) while the page keeps
+		 * kIr3FsProbe (0x00ffffff). If BUFFER means "execute the
+		 * instruction buffer", the two copies now differ and the store
+		 * names which one ran. b406 and b407 both stored the PAGE
+		 * program's result with a constant program in both places,
+		 * which cannot separate the two, so this is the first boot
+		 * that can say whether any CP_LOAD_STATE on this part has ever
+		 * been executed.
+		 */
 		const uint32_t v[3] = {
-			(0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
-			    (1U << 18) | (1U << 20) | (1U << 21) |
+			(0U << 0) | (1U << 1) | (0U << 2) | (1U << 4) |
+			    (1U << 10) | (1U << 18) | (1U << 20) | (1U << 21) |
 			    ((A306_INSTRLEN & 0xffU) << 24),          /* FS_CTRL0 */
 			(A306_CONSTLEN & 0x3ffU) |
-			    ((A306_CONSTLEN - 1U) << 10) |
+			    (A306_CONSTFOOTPRINT << 10) |
 			    (63U << 24),                              /* FS_CTRL1 */
 			/*
-			 * FS constants start at 128: the fragment stage's
-			 * constant object is the second half of the shared
-			 * space. SHADEROBJOFFSET is 128 - length in BUFFER
-			 * mode, which is where fd3's fsoff comes from.
+			 * FS constants start at A306_FS_CONST_BASE_VEC4 in
+			 * on-chip constant RAM -- 128 is fd3's value, and
+			 * b402 sets it to 0. See the define.
+			 *
+			 * b396 -- SHADEROBJOFFSET is 0 here, not 123. The FS
+			 * has its own page and the program is at offset 0 of
+			 * it, so the address is OBJ_START with no arithmetic
+			 * in between. If the FS executes from this, then 123
+			 * was never the right number (or not in 8-byte units)
+			 * and the fault was ours from b343 on.
 			 */
-			(128U << 16) | ((128U - A306_INSTRLEN) << 25),
+			(A306_FS_CONST_BASE_VEC4 << 16) | (0U << 25),
 		};
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_CTRL_REG0, v, 3);
 	}
 	{
 		/*
 		 * b343: SP_FS_OBJ_START_REG. Never written before, so it was
-		 * 0 -- the same fault as the VS side. The shader page holds the
-		 * program at both offsets (0 and 984), so the SP finds it
-		 * whether it uses OBJ_START alone or OBJ_START +
-		 * SHADEROBJOFFSET.
+		 * 0 -- the same fault as the VS side.
+		 *
+		 * b396: it points at the FS's own page now, whose offset 0 is
+		 * the program, and SHADEROBJOFFSET is 0 to match. Until this
+		 * boot the FS shared the VS's page with its program at +984.
 		 */
-		const uint32_t v = (uint32_t)fShaderPhys;
+		const uint32_t v = (uint32_t)fShaderFsPhys;
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG + 1U, &v, 1);
 	}
 	{
@@ -2781,12 +3271,27 @@ OP2GPU8916::stateProbe(void)
 	    CP_STATE_TYPE_CONSTANTS, 0, 8, kVsConst, 16);
 	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[5], A306_S2_VS_CONST);
 
+	/*
+	 * b409 -- back to kIr3FsProbe, the same bytes as the page. b408 settled
+	 * that the uploaded copy is never executed (the page program ran with a
+	 * different program in block 6 and BUFFER selected), so a differing
+	 * copy would only re-ask a question that is now answered. One variable
+	 * this boot: SPSHADERRESTART/SPCONSTFULLUPDATE are no longer asserted
+	 * after the uploads.
+	 */
 	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
-	    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, kIr3CopyConst, 10);
+	    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, kIr3FsProbe, 10);
 	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[6], A306_S2_FS_SHADER);
 
+	/*
+	 * b406 -- DST_OFF is A306_FS_CONST_DSTOFF, now 0. See the define:
+	 * ir3_const.h bounds regid by the stage's own constlen, so the field
+	 * is stage-relative and the SP adds CONSTOBJECTOFFSET (128 vec4)
+	 * itself. 256 was dword 512 of a 16-dword window -- outside the
+	 * footprint, which is why the read came back zero.
+	 */
 	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
-	    CP_STATE_TYPE_CONSTANTS, 0, 8, kFsConst, 16);
+	    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8, kFsConst, 16);
 	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[7], A306_S2_FS_CONST);
 
 	gOP2C3S.ringEnd = w;
@@ -3025,7 +3530,7 @@ OP2GPU8916::drawState(void)
 		}
 		{
 			const uint32_t v[4] = {
-				A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+				A306_HLSQ0_KICK, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
 			};
 			w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
 		}
@@ -3033,7 +3538,8 @@ OP2GPU8916::drawState(void)
 			const uint32_t v[2] = {
 				(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
 				    ((A306_INSTRLEN & 0xffU) << 24),
-				(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+				(A306_CONSTLEN & 0x3ffU) |
+				    (A306_FS_CONST_BASE_VEC4 << 12) |
 				    ((A306_INSTRLEN & 0xffU) << 24),
 			};
 			w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, v, 2);
@@ -3130,6 +3636,38 @@ OP2GPU8916::drawState(void)
 		w = op2_c3_type0(ring, w, 0x22d6U, pvt, 3);   /* SP_VS_PVT_MEM */
 		w = op2_c3_type0(ring, w, 0x22e4U, pvt, 3);   /* SP_FS_PVT_MEM */
 	}
+	/*
+	 * b412 RESULT: THE DRAW WEDGED. drawState() itself landed 4/4 -- so
+	 * the CP walked the packet below and the G4 fence proves it -- and
+	 * then the wide draw, one submission later, came back `fences 2/4`
+	 * with the sample counter never written and the target untouched at
+	 * 0xa5a5a5a5.
+	 *
+	 * The draw's ring start is derived, not fixed (98 -> 117 that boot), so
+	 * this is not an offset assumption. It is the same signature as b403
+	 * (a CP_LOAD_STATE 18 dwords before CP_DRAW_INDX) and b367 (two
+	 * scratch writes ahead of the draw): ONE extra packet anywhere between
+	 * the state writes and the draw loses the draw. Three boots, three
+	 * different packet types, the same result -- so the packet is not the
+	 * problem, and neither is the pipe: something in how this driver
+	 * positions or submits the draw stream is.
+	 *
+	 * The packet is therefore REMOVED. It is not a field question and no
+	 * constant value can be read out of a boot that produces no fragments.
+	 * The next question about it is structural -- what the draw stream
+	 * assumes about its own position -- and it needs the CP's own view of
+	 * the ring (rptr/wptr across the submission boundary), not another
+	 * constant.
+	 *
+	 * The position it occupied -- inside drawState(), after the
+	 * HLSQ_CONTROL_0 write carrying SPSHADERRESTART, a whole submission
+	 * ahead of the draw -- was the last untried one and it is now measured.
+	 */
+#if 0
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+	    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8, kFsConst, 16);
+#endif
+
 	w = op2_c3_fence(ring, w, statusPhys, kDrawFenceDw[3], A306_D2_G4);
 
 	op2_flush_dcache((vm_offset_t)fRingVirt, A306_RB_BYTES);
@@ -3367,14 +3905,17 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  * b392 -- which register SP_FS_MRT[0] tells the RB to read for render target 0.
  *
  * `regid(n, c) = (n << 2) | c` (instr-a3xx.h). The fragment shader writes r0,
- * so the correct value is 0. b392 deliberately points it at r1 instead, a
- * register nothing writes, to find out whether the RB reads the field at all:
- * a per-pixel value that does not move when the shader's constant does is only
- * explicable if the store is not connected to the shader's output.
+ * so the correct value is 0.
  *
- * Revert to 0 once b392 has answered.
+ * b392 ran it at 4 (regid(1,0) = r1, a register nothing writes) and the store
+ * changed: `changed 4097`, `outside 0`, and the target went from two fixed
+ * patterns to a per-pixel spread (0000ff00, 000000ff, 0000ffff, 00000094,
+ * 0000ffa2, 00000007, 00000000), period 32 dwords, rows 0 and 40 different.
+ *
+ * So the RB DOES read the field named here, and the register it reads is the
+ * fragment colour. b392's second branch, taken by measurement. Back to 0.
  */
-#define A306_D4_MRT0_REGID      4U      /* regid(1,0) = r1 */
+#define A306_D4_MRT0_REGID      0U      /* regid(0,0) = r0 */
 /* Pipe-side busy bits: VBIF, TSE, RAS, RB (RBBM_STATUS 15..18). */
 #define A306_RBBM_PIPE_BUSY     ((1U << 15) | (1U << 16) | \
 				 (1U << 17) | (1U << 18))
@@ -3704,7 +4245,7 @@ OP2GPU8916::drawPoint(void)
 		}
 		{
 			const uint32_t v[4] = {
-				A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+				A306_HLSQ0_KICK, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
 			};
 			w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
 		}
@@ -3712,7 +4253,8 @@ OP2GPU8916::drawPoint(void)
 			const uint32_t v[2] = {
 				(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
 				    ((A306_INSTRLEN & 0xffU) << 24),
-				(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+				(A306_CONSTLEN & 0x3ffU) |
+				    (A306_FS_CONST_BASE_VEC4 << 12) |
 				    ((A306_INSTRLEN & 0xffU) << 24),
 			};
 			w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, v, 2);
@@ -3768,6 +4310,34 @@ OP2GPU8916::drawPoint(void)
 	w = op2_c3_fence(ring, w, statusPhys, kPointFenceDw[1], A306_D3_G2);
 
 	w = op2_c3_fence(ring, w, statusPhys, kPointFenceDw[2], A306_D3_G3);
+
+	/*
+	 * b411 -- THE CONSTANT BLOCK, RE-ISSUED HERE. AND IT MEASURED NOTHING:
+	 * `op2_gpu=6143` has OP2_GPU_FLAG_POINT (bit 11) clear, so this
+	 * function never runs in the wide-draw configuration and the packet
+	 * below was never submitted. The live draw is 2e. b412 puts the same
+	 * packet in drawState(), which does run. The comment stays as the
+	 * record of the trap: a function that compiles, reads correctly, and
+	 * is never called.
+	 *
+	 * After the last HLSQ_CONTROL_0 write (the one carrying
+	 * SPSHADERRESTART, which b409 proved is required and b410 proved is the
+	 * only remaining candidate for what empties constant RAM) and
+	 * immediately before the draw. This is fd3's order: fd3_program_emit
+	 * writes HLSQ_CONTROL_0..3 and then uploads in the same batch, and
+	 * never uploads and then restarts.
+	 *
+	 * Written through the writer chain, not at a computed index: b403
+	 * inserted a packet "18 dwords before CP_DRAW_INDX" and wedged the
+	 * draw, which is what a packet placed between a header and its payload
+	 * looks like. Everything here is appended by the same helper the state
+	 * submission uses, so the packet lands on a boundary by construction.
+	 *
+	 * DST_OFF is 0 (stage-relative, see the define) and the base stays at
+	 * 128 vec4, so this writes exactly the entry the FS reads.
+	 */
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+	    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8, kFsConst, 16);
 
 	/*
 	 * The draw. Three payload dwords: viz-query info, the initiator, and
@@ -4715,12 +5285,43 @@ op2_gpu_ring_append(volatile uint32_t *gpu, uint32_t need, uint32_t *rptr)
 static uint32_t
 op2_c3_shader_bind(uint32_t *ring, uint32_t w, uint32_t shaderPhys)
 {
+	/*
+	 * b394 -- the first four dwords of fd3's program emit, which this
+	 * function has never written.
+	 *
+	 * fd3_program_emit (fd3_program.c:228) opens with HLSQ_CONTROL_0..3 and
+	 * puts two bits in CONTROL_0 that are neither decoration nor
+	 * diagnostics:
+	 *
+	 *   SPSHADERRESTART     bit 9   -- "we have updated the shader"
+	 *   SPCONSTFULLUPDATE   bit 29  -- "we have updated the constants"
+	 *
+	 * The XML's own comment on them (fd3_program.c:230-234) is that they
+	 * flush the SP's caches and are only needed when a program or a
+	 * constant block has just been written. This driver has updated both
+	 * on every boot since b343 and has never set either bit at the point
+	 * where it matters, and the draw submission -- which is where fd3 sets
+	 * them -- has never written HLSQ_CONTROL_0 at all.
+	 *
+	 * A306_HLSQ0 already carries bit 4 (FSTHREADSIZE = FOUR_QUADS), bit 6
+	 * (FSSUPERTHREADENABLE), bit 9 and bit 29, i.e. exactly fd3's value for
+	 * this register, so this is the same constant stage 2b uses and not a
+	 * new one.
+	 */
+	{
+		const uint32_t v[4] = {
+			A306_HLSQ0_KICK, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+		};
+
+		w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
+	}
+
 	const uint32_t vs[3] = {
 		(0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
 		    (0U << 20) | (1U << 21) |
 		    ((A306_INSTRLEN & 0xffU) << 24),          /* VS_CTRL0 */
 		(A306_CONSTLEN & 0x3ffU) |
-		    ((A306_CONSTLEN - 1U) << 10) |
+		    (A306_CONSTFOOTPRINT << 10) |
 		    (A306_VS_TOTAL_IN << 24),                 /* VS_CTRL1 */
 		(0U << 0) | (0xFCU << 8),                         /* VS_PARAM */
 	};
@@ -4730,7 +5331,7 @@ op2_c3_shader_bind(uint32_t *ring, uint32_t w, uint32_t shaderPhys)
 		    (1U << 18) | (1U << 20) | (1U << 21) |
 		    ((A306_INSTRLEN & 0xffU) << 24),          /* FS_CTRL0 */
 		(A306_CONSTLEN & 0x3ffU) |
-		    ((A306_CONSTLEN - 1U) << 10) | (63U << 24),   /* FS_CTRL1 */
+		    (A306_CONSTFOOTPRINT << 10) | (63U << 24),   /* FS_CTRL1 */
 		(128U << 16) | ((128U - A306_INSTRLEN) << 25),    /* OBJ_OFFSET */
 	};
 	const uint32_t len = A306_INSTRLEN;
@@ -4756,7 +5357,7 @@ op2_c3_shader_bind(uint32_t *ring, uint32_t w, uint32_t shaderPhys)
 	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS, CP_STATE_TYPE_SHADER,
 	    0, A306_INSTRLEN, kIr3CopyConst, 10);
 	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS, CP_STATE_TYPE_CONSTANTS,
-	    0, 8, kFsConst, 16);
+	    A306_FS_CONST_DSTOFF, 8, kFsConst, 16);
 
 	return w;
 }
@@ -5396,8 +5997,35 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t one = 1U, three = 3U;
 		const uint32_t pvt[3] = { A306_PVT_MEM_CTRL, 0U, 0U };
 
-		ring[w++] = cp_type3_packet(CP_INVALIDATE_STATE_OP, 1);
-		ring[w++] = 0x00007fffU;
+		/*
+		 * b395 -- THIS PACKET IS THE SUSPECT, AND IT IS THE ONLY ONE IN
+		 * THE RESTORE SET THAT CAN COST THE SHADER.
+		 *
+		 * fd3 emits CP_INVALIDATE_STATE 0x7fff at the top of every
+		 * batch (fd3_emit.c:821) and then emits the PROGRAM in that
+		 * same batch (:704), so it invalidates state it is about to
+		 * rewrite. This driver uploads the program in stage 2b, a
+		 * different submission, and then invalidates in front of the
+		 * draw -- so the SP is invalidated *after* the only program it
+		 * was ever given.
+		 *
+		 * b345 added this packet as part of fd3's restore set and
+		 * measured it neutral, but "neutral" then meant no pixel
+		 * appeared, which is exactly what a discarded program looks
+		 * like. Every boot from b386 to b393 drew with this packet in
+		 * front of it, and every one of them stored a value that does
+		 * not come from the shader (b393).
+		 *
+		 * b394 tried the other side of the same hypothesis -- put the
+		 * program in the draw submission instead -- and wedged the
+		 * pipe at HLSQ (`fences 2/4`, `pipe_busy_or=0`, HLSQ the only
+		 * block set). So the program cannot be moved forward; this
+		 * boot moves the invalidate back.
+		 */
+		if (A306_D4_INVALIDATE_STATE) {
+			ring[w++] = cp_type3_packet(CP_INVALIDATE_STATE_OP, 1);
+			ring[w++] = 0x00007fffU;
+		}
 		w = op2_c3_type0(ring, w, A3XX_GRAS_TSE_DEBUG_ECO, &one, 1);
 		w = op2_c3_type0(ring, w, A3XX_UNKNOWN_0EE0, &three, 1);
 		w = op2_c3_type0(ring, w, A3XX_UNKNOWN_0E43, &one, 1);
@@ -5619,6 +6247,41 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * tested -- so the most likely one goes first, and the b319 steps are
 	 * its control.
 	 */
+	/*
+	 * b419 -- fd3's HLSQ_CONTROL_0 VALUE, WHICH WE HAVE NEVER WRITTEN.
+	 *
+	 * b416 put HLSQ_CONTROL_0 into the drawing submission for the first
+	 * time and used A306_HLSQ0_KICK -- bits 4, 6 and 9. a3xx.xml:1101
+	 * names bit 9 SPSHADERRESTART and bit 29 SPCONSTFULLUPDATE, and
+	 * fd3's value for this register (fd3_gmem.c:204-207) carries
+	 * SPCONSTFULLUPDATE. KICK does not. So every boot so far has told
+	 * HLSQ "a program was just written" and never "constants were just
+	 * written", which is the bit a constant load needs.
+	 *
+	 * The supporting fact is already in this file: stateProbe() -- the
+	 * one submission whose four CP_LOAD_STATEs retire their fences --
+	 * has used A306_HLSQ0, bit 29 included, since it was written. The
+	 * submissions that draw have all used KICK. That asymmetry has
+	 * never been explained, and this boot removes it.
+	 *
+	 *   4/4 and 0x40ffffff   bit 29 was the commit: the load lands and
+	 *                        the constant path is closed
+	 *   4/4 and 0x00ffffff   the draw runs and the data still does not
+	 *                        land: STATE_BLOCK or the encoding, with
+	 *                        every ordering variable now measured
+	 *   <4/4                 bit 29 does not rescue the load either
+	 *
+	 * w=154: the stream is the same length as b416 because a bit
+	 * changed, not a packet.
+	 */
+	{
+		const uint32_t v[4] = {
+			A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+		};
+
+		w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
+	}
+
 	ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 1);
 	ring[w++] = CP_EVENT_HLSQ_FLUSH;
 
@@ -5670,6 +6333,60 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 *   F2 landed, F3 missing  it walked past the draw and died at the barrier
 	 *   4/4                    the draw retired
 	 */
+	/*
+	 * b403 RESULT: THE DRAW WEDGED. `fences 3/4` -- F3, the fence behind
+	 * CP_DRAW_INDX, never landed -- the sample counter read 0 of 16 dwords
+	 * and the target was untouched (0xa5a5a5a5 over all 4,096). So a
+	 * CP_LOAD_STATE between the state writes and the draw stops the CP at
+	 * the draw, exactly as b367's two scratch writes ahead of the draw
+	 * did. The question it asked (does HLSQ's constant RAM survive the
+	 * drawState() submission?) is therefore still open, but this is not
+	 * the way to ask it: one packet in front of the draw is enough to
+	 * lose the draw entirely, and a boot with no fragments measures
+	 * nothing about the constants.
+	 *
+	 * The packet is removed here. The next question is asked with a field
+	 * instead: CONSTFOOTPRINT.
+	 */
+	/*
+	 * b420 -- SS_INDIRECT: THE ONE FIELD IN THIS PACKET NEVER EXERCISED.
+	 *
+	 * b419 closed the last doubt about the direct form's encoding and its
+	 * surrounding state: every field verified against mesa 25.0.7, fd3's
+	 * HLSQ_CONTROL_0 value written, the flush and the WFI already present,
+	 * and the draw still did not retire. Six boots, one variable each.
+	 *
+	 * What none of them varied is STATE_SRC. Every load this driver has
+	 * ever emitted is SS_DIRECT -- the CP writing the payload out of the
+	 * ring. fd3's BO-backed path is SS_INDIRECT, where the packet carries
+	 * an address and HLSQ fetches the data itself. That is a different
+	 * engine path for the same fields, and it is the only untested variable
+	 * left inside the packet.
+	 *
+	 * The payload is unchanged: the same 16 dwords of kFsConst, the same
+	 * NUM_UNIT 8, the same DST_OFF 0 and the same block and type. Only the
+	 * source of the bytes changes -- page 0x%08x instead of the ring.
+	 *
+	 * Three dwords instead of nineteen, so w goes 154 -> 138. b417 also
+	 * measured 138 with an empty direct load, so the length alone does not
+	 * identify this boot; the banner and the fence pattern do.
+	 */
+	if (gOP2ConstPhys != 0U) {
+		w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS,
+		    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8,
+		    gOP2ConstPhys);
+	} else {
+		/*
+		 * The page was never set up, so the indirect form would name
+		 * address 0. Fall back to the direct load rather than measure a
+		 * fault this boot did not intend: w=154 here means the
+		 * fallback ran, and that is the honest reading.
+		 */
+		w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+		    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8,
+		    kFsConst, 16);
+	}
+
 	if (numIdx == A306_D4_NO_DRAW) {
 		/* no CP_DRAW_INDX -- see above */
 	} else if (numIdx == A306_D4_RECT_FD3 ||
@@ -7579,20 +8296,117 @@ OP2GPU8916::drawSysmem(void)
 		 * exactly the place this line is meant to stop lying.
 		 */
 		/*
-		 * b392 -- say which register MRT0 reads, and predict both
-		 * branches in the log itself so the reading cannot drift
-		 * after the fact.
+		 * b393 -- the fragment program no longer reads a constant.
+		 *
+		 * b392 answered its question: with SP_FS_MRT[0].REGID=4 the
+		 * store followed the register, so the RB reads the field and
+		 * r0 is what it stores. MRT0 is back at 0 here.
+		 *
+		 * b393 RESULT: the second branch fired. 0 of 4,096 target
+		 * dwords were 0xffffffff and the store was 0x00ff0000 again
+		 * (00ff0000 x4, ff000000 x4, 32-byte period, row 40 equal to
+		 * row 0). An immediate program that reads nothing at all
+		 * changed nothing, so the instruction stream is not what
+		 * authors the value.
+		 *
+		 * b394 RESULT: the bind block wedges HLSQ, and b344's 2/4
+		 * was never the ME_INIT. b394 put the program in the drawing
+		 * submission (with the restart bits) and got `fences 2/4`,
+		 * `changed 1` (the control dword only), `pipe_busy_or=0`,
+		 * HLSQ the only block set. So the program cannot be moved
+		 * forward into the draw submission as emitted, and b344's
+		 * identical 2/4 -- taken before CP_ME_INIT -- was this, not
+		 * the missing ME_INIT.
+		 *
+		 * b395 RESULT: not the invalidate. Omitting
+		 * CP_INVALIDATE_STATE changed nothing -- `fences 4/4`,
+		 * `changed 4097`, `0x00ff0000`, 0 of 4,096 dwords
+		 * 0xffffffff. So the ordering hypothesis is closed on both
+		 * sides: b394 closed "move the program forward", b395 closed
+		 * "move the invalidate back". Every FS register offset was
+		 * re-checked against a3xx.xml at the same time and all eight
+		 * are correct.
+		 *
+		 * b396 RESULT: THE FS RUNS. With the program at offset 0 of
+		 * its own page and SHADEROBJOFFSET 0, all 4,096 target
+		 * dwords were 0xffffffff -- the RGBA8 of the (1,1,1,1) the
+		 * immediate program writes, `fences 4/4`, `outside 0`. So
+		 * the FS executes at OBJ_START + FIRSTEXECINSTROFFSET and
+		 * SHADEROBJOFFSET is not the address the fetch uses: from
+		 * b343 to b395 the FS's OBJ_START pointed at a page whose
+		 * offset 0 holds the VS program, and the FS never produced a
+		 * colour. That is why 0x00ff0000 was stable across seven
+		 * boots and two programs.
+		 *
+		 * b397 RESULT: `mov r0, c0` stored 0x00ff0000 again, 4+4
+		 * with a 32-byte period -- the register-file pattern, not a
+		 * constant. b396's immediate program on the same page at the
+		 * same offset had stored 0xffffffff over all 4,096 dwords,
+		 * so the FS does execute this page; it is the CONSTANT FETCH
+		 * that stops it.
+		 *
+		 * b398 RESULT: DST_OFF 64 changed nothing -- and 64 was the
+		 * wrong number for a reason worth writing down. 64 units is
+		 * dword 128 = vec4 32, the middle of the VS's half, because
+		 * fd3's regid is in DWORDS (ir3_const.h bounds it by
+		 * constlen * 4, and constlen is vec4). The FS's first
+		 * constant is dword 512, so the upload belongs at DST_OFF
+		 * 256.
+		 *
+		 * b399 RESULT: DST_OFF 256 changed nothing either --
+		 * `fences 4/4`, `changed 4097`, `outside 0`, and the same
+		 * 0x00ff0000 / 0xff000000 32-byte alternation. With 0, 64
+		 * and 256 all measured, the upload's PLACEMENT is excluded
+		 * as a class. The remaining readings are "the FS does not
+		 * complete a constant-source instruction" and "it completes
+		 * it and the write goes nowhere".
+		 *
+		 * b401 RESULT: 0x00ffffff UNIFORM over all 4,096 dwords --
+		 * `fences 4/4`, `changed 4097`, `outside 0`, 1,130,496
+		 * samples. Byte 3 went 0xff -> 0x00 on every pixel, so the
+		 * constant move COMMITS, writes its destination, and returns
+		 * ZERO. It is not a no-op, and the stale-value reading of
+		 * b400 is retired with it.
+		 *
+		 * That is only possible if the read lands where nothing was
+		 * written. The constant RAM is 1,024 dwords and the only
+		 * nonzero entries in it are the VS's c0..c3 at 0..15 and the
+		 * FS's c0..c3 at 512..527. A read at the FS's declared base of
+		 * 128 (dword 512) cannot be zero, and DST_OFF 0, 64 and 256
+		 * have all been measured.
+		 *
+		 * b402 -- POINT THE BASE AT ENTRY 0, CHANGE NOTHING ELSE. The
+		 * FS then reads the VS's c0 = (0.5, 0.5, 0.0, 1.0), data this
+		 * driver put in that RAM itself. Byte 3 is r0.w = c0.x:
+		 *
+		 *   0x80/0x7f  the FS reads entry 0: the read path works and
+		 *              the FS's OWN upload at entry 128 is invisible.
+		 *   0x00       the FS returns zero for data known to be in
+		 *              RAM: the base is not the fault.
+		 *   0x40       it read the FS's own c0 with a base of 0: a
+		 *              contradiction, and its own branch.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b392 SP_FS_MRT[0].REGID=%u "
-		    "(0x%02x = regid(%u,%u) = r%u.%u), point size 0x%08x, "
-		    "%u points, DEST 0x%08x (reg 0x%08x). Same value "
-		    "00ff0000 x4 => the RB does not read this field. Any "
-		    "change => the RB does, and r0 is not c0. scan %u KiB, "
-		    "control 0x%08x at +%u\n",
+		/*
+		 * b420: this banner was one IOLog of about a thousand characters
+		 * and IOLog cut it at roughly 250, so none of the predictions
+		 * ever reached the log. The argument is in the comment above the
+		 * load; the banner is short, and the field dump is its own call
+		 * so that a long argument can never again eat the diagnostics.
+		 */
+		IOLog("OP2 GPU8916 C3Y: b420 SS_INDIRECT -- THE CONSTANT LOAD "
+		    "NAMES ITS DATA INSTEAD OF CARRYING IT. w=138 predicted; "
+		    "the argument is in the comment above the load.\n");
+		IOLog("OP2 GPU8916 C3Y: b420 fields: DST_OFF %u, base %u vec4, "
+		    "const page 0x%08x, FS page 0x%08x, CONSTFOOTPRINT %u, "
+		    "MRT[0].REGID=%u (r%u.%u), point size 0x%08x, %u points, "
+		    "DEST 0x%08x (reg 0x%08x). scan %u KiB, control 0x%08x "
+		    "at +%u\n",
+		    (unsigned)A306_FS_CONST_DSTOFF,
+		    (unsigned)A306_FS_CONST_BASE_VEC4,
+		    (unsigned)gOP2ConstPhys,
+		    (unsigned)fShaderFsPhys,
+		    (unsigned)A306_CONSTFOOTPRINT,
 		    (unsigned)A306_D4_MRT0_REGID,
-		    (unsigned)A306_D4_MRT0_REGID,
-		    (unsigned)(A306_D4_MRT0_REGID >> 2),
-		    (unsigned)(A306_D4_MRT0_REGID & 3U),
 		    (unsigned)(A306_D4_MRT0_REGID >> 2),
 		    (unsigned)(A306_D4_MRT0_REGID & 3U),
 		    (unsigned)A306_D4_POINT_SIZE_VAL,
@@ -7806,10 +8620,21 @@ OP2GPU8916::drawSysmem(void)
 				    "the store. The fault is depth, stencil "
 				    "or the scissor, not the write path.\n");
 			} else {
+				/*
+				 * b420: this used to end "so the fault is
+				 * the store itself", which was true when
+				 * it was written and is a non-sequitur
+				 * regardless -- a non-zero sample counter
+				 * says fragments reached the RB, not that
+				 * they were not stored. b420 stored them,
+				 * and the old sentence printed directly
+				 * above a window it had just written.
+				 */
 				IOLog("OP2 GPU8916 C3Y: FRAGMENTS REACHED THE "
-				    "RB -- the sample counter read %u. The "
-				    "rasteriser and the clipper are sound, "
-				    "so the fault is the store itself.\n",
+				    "RB -- the sample counter read %u, so "
+				    "the rasteriser and the clipper are "
+				    "sound. This line says nothing about "
+				    "the store; read the window below.\n",
 				    sum);
 				gOP2C3Y.pagePixel = true;
 			}
@@ -7866,7 +8691,7 @@ OP2GPU8916::drawSysmem(void)
 			for (uint32_t q = 0U; q < 4U; q++) {
 				const uint32_t o = rowDw + q * 16U;
 
-				IOLog("OP2 GPU8916 C3Y: b392 row%2u[%2u..%2u]: "
+				IOLog("OP2 GPU8916 C3Y: b420 row%2u[%2u..%2u]: "
 				    "%08x %08x %08x %08x %08x %08x %08x %08x "
 				    "%08x %08x %08x %08x %08x %08x %08x %08x\n",
 				    r ? 40U : 0U, q * 16U, q * 16U + 15U,
@@ -7908,6 +8733,134 @@ OP2GPU8916::drawSysmem(void)
 			    (unsigned)(A306_D4_WIDE_BYTES / 1024U),
 			    (unsigned)A306_D4_WIDE_BASE_OFF,
 			    (unsigned)(A306_D4_WIDE_CTRL_DW * 4U));
+		}
+
+		/*
+		 * THE CONSTANT PATH, IN ONE PLACE.
+		 *
+		 * Measured, in order, each boot changing one thing:
+		 *
+		 *   b397/b399  all-constant program, DST_OFF 0 / 256 -> register file:
+		 *              the FS did not execute, so these tested nothing
+		 *   b400       read FIRST, immediates after -> 0xffffff00: the FS
+		 *              completes a constant-source instruction
+		 *   b401       read LAST into r0.w -> 0x00ffffff: the move commits and
+		 *              returns ZERO (byte 3 went 0xff -> 0x00 on every pixel)
+		 *   b402       base 0, but drawState() rewrote 128 -> a disagreement,
+		 *              not a base of 0
+		 *   b403       upload next to the draw -> WEDGED the draw
+		 *   b404       CONSTFOOTPRINT 3 -> 5 -> 0x00ffffff
+		 *   b405       CACHE mode, differing copies -> the page program.
+		 *              Retired: fd3_program.c:486 makes BUFFER the uploading
+		 *              mode and CACHE the OBJ_START mode, the reverse of the
+		 *              premise, so the answer was fixed before it booted.
+		 *   b406       DST_OFF 0 with base 128 -> 0x00ffffff, byte for byte
+		 *              b404 with 256. Both readings of the field now fail in
+		 *              the configuration each makes consistent.
+		 *   b407       base 0, both registers agreeing -> 0x00ffffff. Entry 0
+		 *              is empty too, so constant RAM is empty from BOTH stages.
+		 *   b408       BUFFER mode, DIFFERENT program in block 6 -> the page
+		 *              program. No uploaded copy has ever been executed, while
+		 *              all eight state fences land: the CP walks the uploads.
+		 *   b409       cleared SPSHADERRESTART and SPCONSTFULLUPDATE from the
+		 *              two post-upload HLSQ writes -> WEDGED the draw
+		 *              (fences 2/4, counter never written, target untouched).
+		 *
+		 * So the uploads land and are then discarded, and the discard happens
+		 * in the two HLSQ_CONTROL_0 writes that follow them -- the bits mean
+		 * "the program/constants were just written", and fd3 asserts them
+		 * BEFORE its uploads, in one batch, never after.
+		 *
+		 * b409 removed both bits at once and lost the draw, which says the SP
+		 * needs a kick at draw time. b410 keeps the kick and drops only the
+		 * constant reload:
+		 *
+		 *   bit 9  SPSHADERRESTART    kept   -- starts the SP
+		 *   bit 29 SPCONSTFULLUPDATE  dropped -- reloads the constant cache
+		 *
+		 *   0x40ffffff  c0.x ARRIVED. SPCONSTFULLUPDATE was the flush, the
+		 *               uploads survive to the draw, and the constant path is
+		 *               closed. The same explanation covers the instruction
+		 *               buffer that b408 showed was never executed.
+		 *   0x00ffffff  the draw ran and the constants are still empty: bit 29
+		 *               is not the flush either. Then the uploads must be
+		 *               re-issued inside the draw submission, after the kick,
+		 *               which is what fd3 does and what b403 attempted.
+		 *   0xa5a5a5a5  the draw did not run at all: bit 29 is load-bearing
+		 *               too, and the only remaining order is upload-after-kick
+		 *               inside the draw submission.
+		 *   other       a constant arrived but not c0.x: the flush was the
+		 *   uniform     fault and only the entry is wrong; byte 3 names it.
+		 *   not         the FS did not execute -- the register file.
+		 *   uniform
+		 */
+		{
+			const uint32_t tgtDw = A306_TGT_W * A306_TGT_H;
+			const uint32_t v0 = lad[winDw + 0U];
+			uint32_t same = 0U;
+			uint32_t i;
+
+			for (i = 0U; i < tgtDw; i++) {
+				if (lad[winDw + i] == v0) {
+					same++;
+				}
+			}
+			if (same == tgtDw && v0 == 0xa5a5a5a5U) {
+				IOLog("OP2 GPU8916 C3Y: b420 THE DRAW DID NOT "
+				    "RUN -- the whole %u-dword target is still the "
+				    "0xa5a5a5a5 fill, so the store never happened "
+				    "and NO verdict about constants can be read "
+				    "from this boot. Whatever sits in front of "
+				    "CP_DRAW_INDX stopped it. Read w in the "
+				    "wide-draw line above before blaming the "
+				    "packet: this boot pre-registered w=138 for the "
+				    "indirect load and w=154 if the direct fallback ran "
+				    "instead. Read the wide-draw line, not this "
+				    "sentence.\n", same);
+			} else if (same == tgtDw && v0 == 0x40ffffffU) {
+				IOLog("OP2 GPU8916 C3Y: b420 c0.x ARRIVED -- "
+				    "uniform 0x%08x over %u dwords. Byte 3 is "
+				    "r0.w = c0.x = 0.25 = 0x40, the value this "
+				    "driver uploaded in the drawing submission, "
+				    "by SS_INDIRECT from a page of its own. "
+				    "The direct form never delivered these "
+				    "bytes and the indirect one did, so the "
+				    "transport was the fault and the constant "
+				    "path is closed.\n",
+				    v0, same);
+			} else if (same == tgtDw && v0 == 0x00ffffffU) {
+				IOLog("OP2 GPU8916 C3Y: b420 STILL ZERO -- "
+				    "uniform 0x%08x over %u dwords with the "
+				    "constant block fetched by SS_INDIRECT from "
+				    "page 0x%08x, DST_OFF %u, base %u vec4. The "
+				    "draw ran and the ME finished, so the "
+				    "indirect load retires -- and the FS's "
+				    "const-source move still commits and returns "
+				    "zero. Both transports now fail the same "
+				    "way, so the fault is not how the bytes "
+				    "reach HLSQ: it is what the SP reads after "
+				    "them, i.e. STATE_BLOCK, DST_OFF's base or "
+				    "CONSTLEN -- not the upload.\n",
+				    v0, same, (unsigned)gOP2ConstPhys,
+				    (unsigned)A306_FS_CONST_DSTOFF,
+				    (unsigned)A306_FS_CONST_BASE_VEC4);
+			} else if (same == tgtDw) {
+				IOLog("OP2 GPU8916 C3Y: b420 A CONSTANT ARRIVED, "
+				    "NOT c0.x -- uniform 0x%08x over %u dwords. "
+				    "The constant read returns a non-zero value "
+				    "that is neither the fill nor the page "
+				    "program, so the upload reaches the draw "
+				    "and only the entry it landed on is wrong. "
+				    "Byte 3 names that entry.\n", v0, same);
+			} else {
+				IOLog("OP2 GPU8916 C3Y: b420 NOT UNIFORM -- only "
+				    "%u of %u dwords equal the first (0x%08x, "
+				    "at +%u=0x%08x). The stale register-file "
+				    "shape, i.e. the FS did not execute.\n",
+				    same, tgtDw, v0,
+				    (firstOff == ~0U) ? ~0U : firstOff * 4U,
+				    firstVal);
+			}
 		}
 
 		/*

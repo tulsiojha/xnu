@@ -99,6 +99,16 @@ private:
 	 */
 	void *fShaderVirt;
 	uint64_t fShaderPhys;
+	/*
+	 * b396: a page of its own for the fragment program, at offset 0.
+	 *
+	 * Both stages have shared one page, with the FS program at
+	 * (128 - instrlen) * 8 = 984 and SHADEROBJOFFSET 123, so the FS has
+	 * never been handed an OBJ_START that IS its program with no
+	 * arithmetic in between. This page is that address.
+	 */
+	void *fShaderFsVirt;
+	uint64_t fShaderFsPhys;
 	bool drawProbe(void);
 	bool pipeProbe(void);
 	bool stateProbe(void);
