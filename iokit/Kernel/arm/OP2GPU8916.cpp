@@ -2528,6 +2528,18 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  */
 #define A306_D4_VS_FETCH 1
 #define A306_VS_TOTAL_IN (A306_D4_VS_FETCH ? 2U : 1U)
+/*
+ * b429 -- the primitive. This is the ONE define that decides whether the panel
+ * gets a square or a shape, and it changes exactly one field of exactly one
+ * packet: VGT_DRAW_INITIATOR's PRIM_TYPE. With it clear the stream is b428's,
+ * byte for byte, which is what makes "the shape changed" attributable.
+ *
+ * The vertex buffer and the index bound are NOT gated: three vertices are
+ * fetched either way, and with PRIM_TYPE 9 the rasteriser would draw three
+ * points instead of one triangle. So a boot with this clear is a control that
+ * answers "did the vertices change or only the primitive".
+ */
+#define A306_D4_TRIS 1
 
 
 /*
@@ -2919,21 +2931,40 @@ static void *gOP2VbVirt;
 static uint32_t gOP2C3VbPhys;
 
 /*
- * The two vertices, as float32x2: (120.5, 200.5) and (360.5, 650.5).
+ * b429 -- ONE TRIANGLE, and the shape is the measurement.
  *
- * Chosen so that the two 128 px point sprites do not touch, do not overlap the
- * splash the boot paints, and give three mutually exclusive boxes:
+ * Three vertices as float32x2, window coordinates (b427/b428: the viewport is
+ * 1:1 with VP_XFORM_DISABLE, so a vertex IS a pixel position, and the .5 puts
+ * it on a pixel centre):
  *
- *   both vertices fetched   r137-714 c57-424   (2 x 16,384 px)
- *   index stuck at 0        r137-264 c57-184   (1 x 16,384 px)
- *   fetch did not happen    r0-127   c0-127    (1 x 16,384 px, the corner)
+ *   v0 (100.5, 500.5)   v1 (400.5, 500.5)   v2 (100.5, 800.5)
  *
- * A count cannot separate the last two -- same area, different place -- which
- * is why the box is the measurement and the count is the control.
+ * A right triangle with the right angle at the top-left, legs 300 px along the
+ * top and left edges, hypotenuse from (400,500) to (100,800) -- that is,
+ * `px + py <= 899` inside rows 500..799 and columns 100..399.
+ *
+ * Why a triangle and not two of them: two triangles make a RECTANGLE, and a
+ * rectangle is exactly what a point sprite already draws. The whole point of
+ * this boot is a shape no number of squares can produce, and a triangle's
+ * defining property is that half of its own bounding box is empty.
+ *
+ *   predicted bbox          r500-799 c100-399   (300 x 300)
+ *   predicted white dwords  45,150              (50.2% of the box)
+ *   top-right of the box    EMPTY               rows 620-683 cols 336-399
+ *   bottom-left of the box  FULL                rows 500-563 cols 100-163
+ *
+ * The two 64x64 probes are the discriminator and its control: a square of any
+ * size that covers this bbox must fill BOTH, so `full=4096, empty=0` cannot be
+ * produced by point sprites. The count alone could be argued with; the empty
+ * quadrant cannot.
+ *
+ * Rows 500..800 sit below the splash's 4,120 dwords (box r360-479 c143-276),
+ * so the total is exactly additive and no overlap has to be reasoned about.
  */
-static const uint32_t kVbVertices[4] = {
-	0x42f10000U, 0x43488000U,   /* 120.5, 200.5 */
-	0x43b44000U, 0x4422a000U,   /* 360.5, 650.5 */
+static const uint32_t kVbVertices[6] = {
+	0x42c90000U, 0x43fa4000U,   /* 100.5, 500.5 */
+	0x43c84000U, 0x43fa4000U,   /* 400.5, 500.5 */
+	0x42c90000U, 0x44482000U,   /* 100.5, 800.5 */
 };
 
 
@@ -3301,8 +3332,9 @@ OP2GPU8916::stateProbe(void)
 		memcpy(gOP2VbVirt, kVbVertices, sizeof(kVbVertices));
 		op2_flush_dcache((vm_offset_t)gOP2VbVirt, PAGE_SIZE);
 	}
-	IOLog("OP2 GPU8916 C3S: b428 vb page 0x%08x, 2 vertices at "
-	    "(120.5,200.5) (360.5,650.5) stride 8\n", gOP2C3VbPhys);
+	IOLog("OP2 GPU8916 C3S: b429 vb page 0x%08x, 3 vertices at "
+	    "(100.5,500.5) (400.5,500.5) (100.5,800.5) stride 8\n",
+	    gOP2C3VbPhys);
 
 	/*
 	 * b396 -- the fragment program at offset 0 of its OWN page.
@@ -4281,8 +4313,13 @@ static const op2_c3_geom *gOP2C3Geom = &kGeom64;
  * drew -- it is the number of vertices whose positions must come from the
  * buffer. Eight identical points could not distinguish one fetched vertex
  * from eight.
+ *
+ * b429: THREE, which is one triangle in a list. Not six: six would be a
+ * rectangle, and a rectangle is what the point path already draws. The count
+ * is now load-bearing in a different way -- an odd count is the only way to
+ * say "this draw is a shape, not a sprite".
  */
-#define A306_D4_POINTS_PANEL     2U
+#define A306_D4_VERTS_PANEL     3U
 /*
  * b392 -- which register SP_FS_MRT[0] tells the RB to read for render target 0.
  *
@@ -4405,6 +4442,20 @@ static const op2_c3_geom *gOP2C3Geom = &kGeom64;
  * for every draw it builds.
  */
 #define A306_DI_ONE_POINT       (9U | (2U << 6) | (1U << 14))
+/*
+ * b429 -- the same initiator with PRIM_TYPE 4 = DI_PT_TRILIST
+ * (adreno_pm4.xml's pc_di_primtype: 1 POINTLIST_PSIZE, 4 TRILIST, 8 RECTLIST,
+ * 9 POINTLIST). SOURCE_SELECT 2 = AUTO_INDEX, VIS_CULL 0, bit 14
+ * PRE_DRAW_INITIATOR_ENABLE -- unchanged, so PRIM_TYPE is the only field that
+ * differs from every draw this driver has ever submitted. 4|2<<6|1<<14 = 0x4084.
+ *
+ * Worth noting what this does NOT change: PC_PRIM_VTX_CNTL is already 0x240,
+ * whose bits 5..7 and 8..10 are PC_DRAW_TRIANGLES (b332), so the pipe's
+ * polygon mode has said "triangles" for a hundred boots while the initiator
+ * said "points". The initiator is what the rasteriser obeys -- which is why
+ * points drew points and this boot is the first honest triangle.
+ */
+#define A306_DI_TRILIST         (4U | (2U << 6) | (1U << 14))
 /*
  * b362 -- fd3's immediate-mode rectlist, the one draw in the reference that
  * needs no vertex shader, no constant file, no VFD fetch and no index buffer
@@ -5305,6 +5356,48 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  *   fences < 4/4
  *       Nothing follows. The stream stopped and the box describes the
  *       splash, not the draw.
+ */
+/*
+ * b429 -- A SHAPE THAT IS NOT A SQUARE. PRE-REGISTRATION, WRITTEN BEFORE THE
+ * BOOT.
+ *
+ * b428 closed the fetch: two vertices came out of a buffer and landed as two
+ * squares in box r137-714 c57-424, exactly as predicted, and the user saw
+ * them. What is still unproven is that the pipe can draw anything whose
+ * outline is not a rectangle -- every fragment this project has ever produced
+ * came from a POINT SPRITE, and a point sprite is a square of side
+ * GRAS_SU_POINT_SIZE.
+ *
+ * ONE VARIABLE: VGT_DRAW_INITIATOR's PRIM_TYPE, 9 (DI_PT_POINTLIST) -> 4
+ * (DI_PT_TRILIST). The vertex buffer, the fetch group, the vertex program, the
+ * fragment program, the constants, the target, the viewport, the clip control
+ * and the fence layout are b428's, unchanged. Three vertices instead of two,
+ * because one triangle is three vertices and six would be a rectangle -- the
+ * shape a sprite already draws.
+ *
+ *   box r500-799 c100-399, ~45,150 new dwords, filled probe 4096,
+ *   empty probe 0
+ *       A TRIANGLE. The box is half empty and the empty half is the corner
+ *       the hypotenuse cuts off. No number of point sprites can produce a
+ *       filled bounding box with an empty quadrant, so this is the first
+ *       result in the project that a sprite cannot fake.
+ *
+ *   box r500-799 c100-399, ~90,000 new dwords, probes 4096/4096
+ *       A FULL RECTANGLE. The vertices and the fetch are fine and PRIM_TYPE 4
+ *       was ignored as a list -- the pipe filled the box. Next suspect is the
+ *       initiator's encoding, not the geometry.
+ *
+ *   box r437-853 c37-464, ~49,152 new dwords, probes 4096/0
+ *       THREE SPRITES. The initiator still said POINTLIST, so the three
+ *       vertices drew as three 128 px squares. Same count order as the
+ *       triangle, different box -- which is why the box is checked too.
+ *
+ *   any other box
+ *       Neither shape. The vertex page or the index bound is wrong and the
+ *       box says which way.
+ *
+ *   fences < 4/4
+ *       Nothing follows; the box is the splash.
  */
 #define A306_D4_PANEL_TGT       1
 /*
@@ -7014,7 +7107,13 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		/* The draw: auto-indexed, three payload dwords. */
 		ring[w++] = cp_type3_packet(CP_DRAW_INDX_OP, 3);
 		ring[w++] = 0U;                 /* viz query info      */
-		ring[w++] = A306_DI_ONE_POINT;
+		/*
+		 * b429 -- the only field that differs from b428's draw. Three
+		 * auto-indexed vertices are one triangle list triangle; the
+		 * same three under PRIM_TYPE 9 are three point sprites, which
+		 * is the control this define can be flipped back to.
+		 */
+		ring[w++] = A306_D4_TRIS ? A306_DI_TRILIST : A306_DI_ONE_POINT;
 		ring[w++] = numIdx;             /* NumIndices          */
 	}
 
@@ -7537,6 +7636,35 @@ op2_c3_panel_scan(volatile uint32_t *p, uint32_t dw, uint32_t fill,
 	}
 }
 
+/*
+ * b429 -- how many dwords of one rectangle are the fill colour.
+ *
+ * The bounding box alone cannot tell a triangle from a square: both have the
+ * same box. What separates them is that a triangle leaves half its box empty,
+ * and "empty" is a COUNT over a specific rectangle, not a deduction from the
+ * box. Two 64x64 probes do it -- one in a corner the triangle covers, one in
+ * a corner it cannot -- so the pair is a measurement and its own control.
+ *
+ * Deliberately separate from op2_c3_panel_scan: that one walks 409,920 dwords
+ * and is the expensive instrument, this one walks 4,096 and can be pointed at
+ * two places in the same boot.
+ */
+static uint32_t
+op2_c3_panel_count_rect(volatile uint32_t *p, uint32_t pitch,
+    uint32_t row0, uint32_t row1, uint32_t col0, uint32_t col1, uint32_t fill)
+{
+	uint32_t r, c, n = 0U;
+
+	for (r = row0; r <= row1; r++) {
+		for (c = col0; c <= col1; c++) {
+			if (p[r * pitch + c] == fill) {
+				n++;
+			}
+		}
+	}
+	return n;
+}
+
 bool
 OP2GPU8916::drawSysmem(void)
 {
@@ -7841,11 +7969,13 @@ OP2GPU8916::drawSysmem(void)
 		 * at A306_D4_PANEL_TGT. This line is the identifier and the
 		 * three numbers a reader needs to interpret the readings.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b428 VERTEX FROM A BUFFER -- %u points, "
-		    "128 px, v0 (120.5,200.5) v1 (360.5,650.5). Predicted box "
-		    "r137-714 c57-424; v0 alone r137-264 c57-184.\n",
-		    (unsigned)A306_D4_POINTS_PANEL);
-		IOLog("OP2 GPU8916 C3Y: b428 vb 0x%08x fetch 0x%08x decode "
+		IOLog("OP2 GPU8916 C3Y: b429 TRIANGLE -- %u verts "
+		    "(100.5,500.5)(400.5,500.5)(100.5,800.5) PRIM_TYPE %u. "
+		    "Predicted triangle r500-799 c100-399, 45150 dwords; "
+		    "panel box r360-799 c100-399 with the splash.\n",
+		    (unsigned)A306_D4_VERTS_PANEL,
+		    A306_D4_TRIS ? 4U : 9U);
+		IOLog("OP2 GPU8916 C3Y: b429 vb 0x%08x fetch 0x%08x decode "
 		    "0x%08x ctl0 0x%08x total_in %u\n",
 		    gOP2C3VbPhys,
 		    A306_D4_VS_FETCH ? A306_D4_VFD_FETCH_ATTR :
@@ -7863,7 +7993,7 @@ OP2GPU8916::drawSysmem(void)
 		 * a box in the corner that means "the VFD read nothing".
 		 */
 		if (A306_D4_VS_FETCH && gOP2C3VbPhys == 0U) {
-			IOLog("OP2 GPU8916 C3Y: b428 NO VERDICT -- the vertex "
+			IOLog("OP2 GPU8916 C3Y: b429 NO VERDICT -- the vertex "
 			    "page was never allocated, so there is no address "
 			    "to fetch from and nothing was drawn.\n");
 			return false;
@@ -7882,13 +8012,13 @@ OP2GPU8916::drawSysmem(void)
 		 * b423. The panel's four are printed beside them so the pitch
 		 * and the scissor can be read off rather than trusted.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b428 geom64 fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b429 geom64 fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeom64.w | (kGeom64.h << 14)),
 		    (8U | (((kGeom64.pitch >> 5) & 0x7fffU) << 17)),
 		    ((kGeom64.w >> 5) & 0xffU) << 4,
 		    (kGeom64.w - 1U) | ((kGeom64.h - 1U) << 16));
-		IOLog("OP2 GPU8916 C3Y: b428 geompan fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b429 geompan fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeomPanel.w | (kGeomPanel.h << 14)),
 		    (8U | (((kGeomPanel.pitch >> 5) & 0x7fffU) << 17)),
@@ -7898,7 +8028,7 @@ OP2GPU8916::drawSysmem(void)
 		panel = (volatile uint32_t *)
 		    ml_io_map(A306_PANEL_PHYS, A306_PANEL_BYTES);
 		if (panel == NULL) {
-			IOLog("OP2 GPU8916 C3Y: b428 the panel will not map "
+			IOLog("OP2 GPU8916 C3Y: b429 the panel will not map "
 			    "- not drawing\n");
 			return false;
 		}
@@ -7908,7 +8038,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &beforeSt);
-		IOLog("OP2 GPU8916 C3Y: b428 before: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b429 before: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u; dw0=0x%08x\n",
 		    beforeSt.count, A306_PANEL_FILL,
 		    beforeSt.minRow, beforeSt.maxRow,
@@ -7934,19 +8064,19 @@ OP2GPU8916::drawSysmem(void)
 		idle = op2_gpu_idle(fGPU, 100);
 		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 		if (start == ~0U) {
-			IOLog("OP2 GPU8916 C3Y: b428 no room in the ring - "
+			IOLog("OP2 GPU8916 C3Y: b429 no room in the ring - "
 			    "not drawing\n");
 			gOP2C3Geom = &kGeom64;
 			return false;
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b428 panel draw: idle=%u at=%u "
+		IOLog("OP2 GPU8916 C3Y: b429 panel draw: idle=%u at=%u "
 		    "tgt=0x%08x %ux%u pitch=%u\n", idle, start,
 		    A306_PANEL_PHYS, (unsigned)A306_PANEL_W,
 		    (unsigned)A306_PANEL_H, (unsigned)A306_PANEL_PITCH);
 
 		w = op2_c3_sysmem_stream(ring + start, statusPhys, 0U,
-		    A306_D4_POINTS_PANEL, A306_PANEL_PHYS, fenceDw0, fenceVal0);
+		    A306_D4_VERTS_PANEL, A306_PANEL_PHYS, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
@@ -7992,11 +8122,11 @@ OP2GPU8916::drawSysmem(void)
 					landed++;
 				}
 			}
-			IOLog("OP2 GPU8916 C3Y: b428 extended wait %u ms -> "
+			IOLog("OP2 GPU8916 C3Y: b429 extended wait %u ms -> "
 			    "fences %u/4\n", extra, landed);
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b428 fences %u/4 rptr %u->%u w=%u "
+		IOLog("OP2 GPU8916 C3Y: b429 fences %u/4 rptr %u->%u w=%u "
 		    "me=0x%08x fault=0x%08x\n", landed, rpBefore, rpAfter, w,
 		    op2_rd(fGPU, AXXX_CP_ME_CNTL),
 		    op2_rd(fGPU, A3XX_CP_HW_FAULT));
@@ -8025,7 +8155,7 @@ OP2GPU8916::drawSysmem(void)
 				sum += v;
 				written++;
 			}
-			IOLog("OP2 GPU8916 C3Y: b428 samples written %u/%u "
+			IOLog("OP2 GPU8916 C3Y: b429 samples written %u/%u "
 			    "first +%d=0x%08x sum=%u\n", written,
 			    (unsigned)A306_D4_SAMPLE_N,
 			    (firstNz == ~0U) ? -1 : (int)firstNz,
@@ -8037,7 +8167,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &afterSt);
-		IOLog("OP2 GPU8916 C3Y: b428 after: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b429 after: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u, first dw %u; dw0=0x%08x\n",
 		    afterSt.count, A306_PANEL_FILL,
 		    afterSt.minRow, afterSt.maxRow,
@@ -8056,132 +8186,129 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &laterSt);
-		IOLog("OP2 GPU8916 C3Y: b428 later: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b429 later: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u; dw0=0x%08x\n",
 		    laterSt.count, A306_PANEL_FILL,
 		    laterSt.minRow, laterSt.maxRow,
 		    laterSt.minCol, laterSt.maxCol, later[0]);
 
 		/*
-		 * THE VERDICT, and it is about the SECOND vertex this time.
+		 * b429 -- THE SHAPE IS THE MEASUREMENT.
 		 *
-		 * b427 closed "where is the vertex" -- the box landed on the
-		 * constant to the pixel. What no boot has ever shown is a
-		 * vertex that came out of MEMORY, so the question is now
-		 * whether two different vertices produce two different
-		 * squares. One vertex cannot answer it: a fetch that always
-		 * returns the same bytes looks exactly like a constant.
+		 * Every boot until now could only ask "did a rectangle appear,
+		 * and where". This one asks "is it a rectangle at all", and the
+		 * instrument is a pair of 64x64 counts inside the predicted
+		 * bounding box, taken from the same uncached mapping the scan
+		 * uses:
 		 *
-		 * The prediction, written before the boot, for a 128 px point
-		 * sprite centred on the vertex (b427's alignment: x-63..x+64):
+		 *   filled probe  rows 500-563 cols 100-163   4096 expected
+		 *   empty  probe  rows 620-683 cols 336-399      0 expected
 		 *
-		 *   v0 (120.5,200.5) -> pixel (120,200) -> r137-264 c57-184
-		 *   v1 (360.5,650.5) -> pixel (360,650) -> r587-714 c297-424
-		 *   union                                r137-714 c57-424
+		 * The triangle is `px + py <= 899` within rows 500..799 and
+		 * columns 100..399, so the first probe lies wholly inside it
+		 * (largest px+py = 563+163 = 726) and the second wholly outside
+		 * (smallest px+py = 336+620 = 956). A square covering the same
+		 * box fills both, and that is the property no point sprite can
+		 * imitate -- which is why the probes, not the count, decide.
 		 *
-		 * The baseline is not empty -- LK's splash contributes 4,120
-		 * white dwords in box r360-479 c143-276 -- so the measured box
-		 * is the union of the squares with the splash. The splash sits
-		 * inside the union above, which is why the predicted box is the
-		 * union unchanged. For the one-vertex case it does not:
+		 * The count is the second opinion, and it must be the DELTA:
+		 * LK's splash contributes 4,120 white dwords above row 500, so
+		 * the panel total is 45,150 + 4,120 = 49,270 while the triangle
+		 * itself is 45,150. Comparing the raw total against the
+		 * prediction would read as "off by 4,120" and blame the draw.
 		 *
-		 *   v0 only + splash                     r137-479 c57-276
-		 *   no fetch, r1 = 0 + splash            r0-479   c0-276
+		 *   one triangle      drawn ~45,150   filled 4096   empty 0
+		 *   full rectangle    drawn ~90,000   filled 4096   empty 4096
+		 *   three sprites     drawn ~49,152   filled 4096   empty 0
 		 *
-		 * So the four numbers separate all three outcomes, and the
-		 * counts separate them a second time: 4,120 + 32,768 = 36,888
-		 * for both vertices, 4,120 + 16,384 = 20,504 for one.
+		 * The third line is why the box is checked as well as the count:
+		 * three 128 px sprites at these vertices are 49,152 fragments,
+		 * close enough to 45,150 to be worth separating by position --
+		 * their box is r437-853 c37-464, not r500-799 c100-399.
 		 */
 		{
-			const uint32_t grew = afterSt.count >
-			    beforeSt.count + 1000U;
+			const uint32_t drew = afterSt.count - beforeSt.count;
+			const uint32_t filled = op2_c3_panel_count_rect(panel,
+			    A306_PANEL_PITCH, 500U, 563U, 100U, 163U,
+			    A306_PANEL_FILL);
+			const uint32_t empty = op2_c3_panel_count_rect(panel,
+			    A306_PANEL_PITCH, 620U, 683U, 336U, 399U,
+			    A306_PANEL_FILL);
+			/*
+			 * The measured box is the UNION of the triangle with LK's
+			 * splash, which sits at r360-479 c143-276 and is the only
+			 * reason minRow reads 360 and not 500. So the predicate
+			 * checks the three edges the triangle owns -- minCol, maxCol,
+			 * maxRow -- and leaves minRow to the splash. Requiring
+			 * minRow >= 497 would reject the correct answer.
+			 */
+			const uint32_t near = (afterSt.maxRow >= 797U &&
+			    afterSt.maxRow <= 803U &&
+			    afterSt.minCol >= 97U && afterSt.minCol <= 103U &&
+			    afterSt.maxCol >= 397U && afterSt.maxCol <= 403U);
+
+			IOLog("OP2 GPU8916 C3Y: b429 probes: filled %u of 4096, "
+			    "empty %u of 4096\n", filled, empty);
 
 			if (landed != A306_D3_FENCES) {
-				IOLog("OP2 GPU8916 C3Y: b428 NO VERDICT -- "
+				IOLog("OP2 GPU8916 C3Y: b429 NO VERDICT -- "
 				    "%u of 4 fences landed, so the stream "
-				    "itself stopped and the panel says "
-				    "nothing about the vertex buffer.\n",
-				    landed);
-			} else if (!grew) {
-				IOLog("OP2 GPU8916 C3Y: b428 NOTHING DREW -- "
+				    "stopped and the panel says nothing "
+				    "about the shape.\n", landed);
+			} else if (drew < 1000U) {
+				IOLog("OP2 GPU8916 C3Y: b429 NOTHING DREW -- "
 				    "%u dwords before, %u after, 4/4 "
-				    "fences. A 128 px point produced no "
-				    "pixel, so the fetch produced no "
-				    "vertex at all.\n", beforeSt.count,
-				    afterSt.count);
-			} else if (afterSt.minRow <= 8U &&
-			    afterSt.minCol <= 8U) {
-				/*
-				 * The corner is what a zero r1 looks like:
-				 * window (0,0), pixel (0,0), sprite from
-				 * (0,0). It is also what b422 measured
-				 * with a constant of (0.5,0.5), so a
-				 * corner here is NOT "the constant again"
-				 * -- the VS no longer reads c0 for x and
-				 * y at all.
-				 */
-				IOLog("OP2 GPU8916 C3Y: b428 AT THE "
-				    "CORNER -- box r%u-%u c%u-%u, %u "
-				    "dwords against %u before. Both "
-				    "vertices collapsed onto pixel "
-				    "(0,0), so r1 arrived as zero: the "
-				    "VFD did not deliver the fetch. "
-				    "Check DECODE.CONSTFILL is clear, "
-				    "FETCHSIZE 7 and the fetch "
-				    "address.\n",
+				    "fences. Three vertices and PRIM_TYPE "
+				    "4 produced no pixel.\n",
+				    beforeSt.count, afterSt.count);
+			} else if (near && drew >= 42000U && drew <= 48000U &&
+			    filled > 4000U && empty < 64U) {
+				IOLog("OP2 GPU8916 C3Y: b429 A TRIANGLE -- "
+				    "box r%u-%u c%u-%u, %u new dwords, "
+				    "probes %u/%u. Half of the box is "
+				    "empty and the empty corner is the "
+				    "hypotenuse's, so the pipe rasterised "
+				    "a list of three vertices as one "
+				    "triangle.\n",
 				    afterSt.minRow, afterSt.maxRow,
 				    afterSt.minCol, afterSt.maxCol,
-				    afterSt.count, beforeSt.count);
-			} else if (afterSt.maxRow >= 700U &&
-			    afterSt.maxCol >= 410U) {
-				IOLog("OP2 GPU8916 C3Y: b428 BOTH "
-				    "VERTICES FETCHED -- box r%u-%u "
-				    "c%u-%u, %u dwords against %u "
-				    "before. The box reaches v1's "
-				    "square (r587-714 c297-424) as "
-				    "well as v0's (r137-264 c57-184), "
-				    "so the VFD read two vertices at "
-				    "stride 8 from the buffer and the "
-				    "VS took its position from r1. "
-				    "Geometry is data now.\n",
+				    drew, filled, empty);
+			} else if (filled > 4000U && empty > 4000U) {
+				IOLog("OP2 GPU8916 C3Y: b429 A FULL "
+				    "RECTANGLE -- box r%u-%u c%u-%u, %u "
+				    "new dwords, probes %u/%u. Both "
+				    "probes are full, so the pipe filled "
+				    "the bounding box: PRIM_TYPE 4 was "
+				    "not obeyed as a triangle list.\n",
 				    afterSt.minRow, afterSt.maxRow,
 				    afterSt.minCol, afterSt.maxCol,
-				    afterSt.count, beforeSt.count);
-			} else if (afterSt.minRow >= 130U &&
-			    afterSt.minCol >= 50U) {
-				IOLog("OP2 GPU8916 C3Y: b428 ONE "
-				    "VERTEX, INDEX STUCK -- box "
-				    "r%u-%u c%u-%u, %u dwords against "
-				    "%u before. v0's square is there "
-				    "(r137-264 c57-184) and v1's is "
-				    "not, so the fetch works and the "
-				    "index did not advance: check "
-				    "STEPRATE, INDEXCODE and "
-				    "VFD_INDEX_MAX.\n",
+				    drew, filled, empty);
+			} else if (drew >= 44000U && drew <= 54000U &&
+			    filled > 4000U && empty < 64U) {
+				IOLog("OP2 GPU8916 C3Y: b429 POINTS, NOT A "
+				    "SHAPE -- box r%u-%u c%u-%u, %u new "
+				    "dwords, probes %u/%u. The vertices "
+				    "were fetched but rasterised as "
+				    "sprites: the initiator's PRIM_TYPE "
+				    "did not reach the rasteriser.\n",
 				    afterSt.minRow, afterSt.maxRow,
 				    afterSt.minCol, afterSt.maxCol,
-				    afterSt.count, beforeSt.count);
+				    drew, filled, empty);
 			} else {
-				IOLog("OP2 GPU8916 C3Y: b428 "
-				    "ELSEWHERE -- box r%u-%u c%u-%u, "
-				    "%u dwords against %u before, "
-				    "which is neither v0's square, "
-				    "nor v1's, nor the corner. The "
-				    "position came from somewhere "
-				    "other than the buffer: check "
-				    "FORMAT, SHIFTCNT and BUFSTRIDE.\n",
+				IOLog("OP2 GPU8916 C3Y: b429 ELSEWHERE -- "
+				    "box r%u-%u c%u-%u, %u new dwords, "
+				    "probes %u/%u. Neither the predicted "
+				    "triangle nor a filled box: check "
+				    "the vertex page and the index "
+				    "bound.\n",
 				    afterSt.minRow, afterSt.maxRow,
 				    afterSt.minCol, afterSt.maxCol,
-				    afterSt.count, beforeSt.count);
+				    drew, filled, empty);
 			}
 			if (laterSt.count + 1000U < afterSt.count) {
-				IOLog("OP2 GPU8916 C3Y: b428 AND "
-				    "IT WAS PAINTED OVER -- %u "
-				    "dwords at 400 ms against "
-				    "%u at 0. The boot's own "
-				    "render path reached the "
-				    "squares inside this "
-				    "window.\n", laterSt.count,
+				IOLog("OP2 GPU8916 C3Y: b429 AND IT WAS "
+				    "PAINTED OVER -- %u dwords at 400 ms "
+				    "against %u at 0.\n", laterSt.count,
 				    afterSt.count);
 			}
 		}
