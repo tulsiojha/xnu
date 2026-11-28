@@ -2959,18 +2959,44 @@ static uint32_t gOP2C3VbPhys;
  * a quad that is not axis-aligned -- is what the hollow slot stands for, and
  * the bar is the first thing this panel has drawn that says something.
  */
-#define A306_D4_BAR_SLOTS       12U
-#define A306_D4_BAR_DONE        11U
-#define A306_D4_BAR_W           30U
-#define A306_D4_BAR_H           44U
-#define A306_D4_BAR_GAP          6U
-#define A306_D4_BAR_X           27U
-#define A306_D4_BAR_Y          600U
-#define A306_D4_BAR_EDGE         2U
-/* 12 slots, worst case four quads each, six vertices per quad. */
-#define A306_D4_BAR_MAXV       (A306_D4_BAR_SLOTS * 4U * 6U)
+/*
+ * b432 -- A DIAMOND. SIX VERTICES, TWO TRIANGLES, NO AXIS ALIGNED.
+ *
+ * Every shape this panel has drawn is a union of axis-aligned rectangles: a
+ * point sprite is one, a triangle list of right triangles makes one, and the
+ * b431 bar is twelve of them. A diamond is the first shape whose EDGES ARE
+ * DIAGONAL, and that is the property the probes are built to catch -- a
+ * diamond fills half its bounding box, and the empty half is the four corners.
+ *
+ *   centre (240, 660), R 140
+ *   v0 (240,520)  v1 (380,660)  v2 (240,800)   triangle 0
+ *   v3 (240,520)  v4 (100,660)  v5 (240,800)   triangle 1
+ *
+ * Placed at y 520..800, BELOW LK's splash (r360-479), so the panel total is
+ * the diamond plus the splash with no overlap to reason about. Placing it on
+ * the centre line would have been prettier and would have put the splash
+ * inside the diamond's bounding box, where an unknown number of its 4,120
+ * dwords land inside the diamond itself and the count stops being exact.
+ *
+ * THE PREDICTION IS COMPUTED, NOT IDEALISED. Under b430's fill rule -- the
+ * pixel centre strictly inside the edge -- the diamond |x-240|+|y-660| < 140
+ * covers:
+ *
+ *   area      38,920 px       (2R^2 would be 39,200: the edge costs 280)
+ *   box       r521-798 c101-378   278 x 278, not 281 -- the four tips are
+ *             single points on the boundary and the strict rule drops them
+ *   fraction  50.4% of the box, which is the signature: a rectangle is 100%
+ *
+ * That 278 is the whole reason this file computes its boxes in python before
+ * the boot instead of trusting the vertex span.
+ */
+#define A306_D4_DIA_CX         240U
+#define A306_D4_DIA_CY         660U
+#define A306_D4_DIA_R          140U
+/* six vertices, two triangles -- no worst case, the count is the count. */
+#define A306_D4_DIA_VERTS        6U
 
-static uint32_t gOP2C3BarVerts;
+static uint32_t gOP2C3Verts;
 
 static uint32_t
 op2_c3_fbits(float v)
@@ -2982,57 +3008,35 @@ op2_c3_fbits(float v)
 }
 
 /*
- * One quad as two triangles, six vertices, float32x2, appended at `n`.
- * The winding is the same for every quad, and culling is off
- * (GRAS_SU_MODE_CONTROL = 0), so the order is chosen for readability rather
- * than for facing.
+ * One triangle, three vertices, float32x2, appended at `n`. A quad would be
+ * two of these; the diamond needs them separately because its two triangles
+ * are not a rectangle.
  */
 static uint32_t
-op2_c3_vb_quad(uint32_t *vb, uint32_t n, float x0, float y0, float x1, float y1)
+op2_c3_vb_tri(uint32_t *vb, uint32_t n,
+    float x0, float y0, float x1, float y1, float x2, float y2)
 {
-	const float v[6][2] = {
-		{ x0, y0 }, { x1, y0 }, { x0, y1 },
-		{ x1, y0 }, { x1, y1 }, { x0, y1 },
-	};
+	const float v[3][2] = { { x0, y0 }, { x1, y1 }, { x2, y2 } };
 	uint32_t i;
 
-	for (i = 0U; i < 6U; i++) {
+	for (i = 0U; i < 3U; i++) {
 		vb[(n + i) * 2U] = op2_c3_fbits(v[i][0]);
 		vb[(n + i) * 2U + 1U] = op2_c3_fbits(v[i][1]);
 	}
-	return n + 6U;
+	return n + 3U;
 }
 
 static uint32_t
-op2_c3_vb_bar(uint32_t *vb)
+op2_c3_vb_diamond(uint32_t *vb)
 {
-	uint32_t n = 0U, s;
+	const uint32_t cx = A306_D4_DIA_CX;
+	const uint32_t cy = A306_D4_DIA_CY;
+	const uint32_t r = A306_D4_DIA_R;
+	uint32_t n = 0U;
 
-	for (s = 0U; s < A306_D4_BAR_SLOTS; s++) {
-		const uint32_t x0 = A306_D4_BAR_X +
-		    s * (A306_D4_BAR_W + A306_D4_BAR_GAP);
-		const uint32_t x1 = x0 + A306_D4_BAR_W;
-		const uint32_t y0 = A306_D4_BAR_Y;
-		const uint32_t y1 = y0 + A306_D4_BAR_H;
-
-		if (s < A306_D4_BAR_DONE) {
-			n = op2_c3_vb_quad(vb, n, x0, y0, x1, y1);
-		} else {
-			/*
-			 * A ring, in four quads that tile it without
-			 * overlapping: top and bottom span the full width,
-			 * the sides are inset between them. Overlapping
-			 * quads would still write the same pixels, but the
-			 * predicted area would then depend on which one won.
-			 */
-			const uint32_t e = A306_D4_BAR_EDGE;
-
-			n = op2_c3_vb_quad(vb, n, x0, y0, x1, y0 + e);
-			n = op2_c3_vb_quad(vb, n, x0, y1 - e, x1, y1);
-			n = op2_c3_vb_quad(vb, n, x0, y0 + e, x0 + e, y1 - e);
-			n = op2_c3_vb_quad(vb, n, x1 - e, y0 + e, x1, y1 - e);
-		}
-	}
+	/* top, right, bottom, then top, bottom, left */
+	n = op2_c3_vb_tri(vb, n, cx, cy - r, cx + r, cy, cx, cy + r);
+	n = op2_c3_vb_tri(vb, n, cx, cy - r, cx, cy + r, cx - r, cy);
 	return n;
 }
 
@@ -3405,14 +3409,12 @@ OP2GPU8916::stateProbe(void)
 		 * vertex count that changes with it, and VFD_INDEX_MAX has
 		 * to follow or the last slot is silently clipped.
 		 */
-		gOP2C3BarVerts = op2_c3_vb_bar((uint32_t *)gOP2VbVirt);
+		gOP2C3Verts = op2_c3_vb_diamond((uint32_t *)gOP2VbVirt);
 		op2_flush_dcache((vm_offset_t)gOP2VbVirt, PAGE_SIZE);
 	}
-	IOLog("OP2 GPU8916 C3S: b431 vb page 0x%08x, %u vertices, %u of %u "
-	    "slots solid, bar %ux%u at (%u,%u)\n",
-	    gOP2C3VbPhys, gOP2C3BarVerts, A306_D4_BAR_DONE,
-	    A306_D4_BAR_SLOTS, A306_D4_BAR_W, A306_D4_BAR_H,
-	    A306_D4_BAR_X, A306_D4_BAR_Y);
+	IOLog("OP2 GPU8916 C3S: b432 vb page 0x%08x, %u vertices, diamond "
+	    "centre (%u,%u) R%u\n", gOP2C3VbPhys, gOP2C3Verts,
+	    A306_D4_DIA_CX, A306_D4_DIA_CY, A306_D4_DIA_R);
 
 	/*
 	 * b396 -- the fragment program at offset 0 of its OWN page.
@@ -4397,11 +4399,11 @@ static const op2_c3_geom *gOP2C3Geom = &kGeom64;
  * is now load-bearing in a different way -- an odd count is the only way to
  * say "this draw is a shape, not a sprite".
  *
- * b431: GONE as a compile-time number. The bar's vertex count is produced by
- * op2_c3_vb_bar() and read back as gOP2C3BarVerts, because a layout that
- * changes with the progress has a count that changes with it. The index bound
- * is derived from it, so a stale constant here would clip the last slot
- * without saying so.
+ * b431: GONE as a compile-time number. The vertex count is produced by the
+ * layout function (b431's bar, b432's diamond) and read back as gOP2C3Verts,
+ * because a layout that changes has a count that changes with it. The index
+ * bound is derived from it, so a stale constant here would clip the last
+ * vertex without saying so.
  */
 /*
  * b392 -- which register SP_FS_MRT[0] tells the RB to read for render target 0.
@@ -8066,14 +8068,12 @@ OP2GPU8916::drawSysmem(void)
 		 * at A306_D4_PANEL_TGT. This line is the identifier and the
 		 * three numbers a reader needs to interpret the readings.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b431 PROGRESS BAR -- %u verts, %u of "
-		    "%u slots solid, %ux%u at (%u,%u). Predicted 14800 "
-		    "dwords, box r360-643 c27-452.\n",
-		    (unsigned)gOP2C3BarVerts,
-		    A306_D4_BAR_DONE, A306_D4_BAR_SLOTS,
-		    A306_D4_BAR_W, A306_D4_BAR_H,
-		    A306_D4_BAR_X, A306_D4_BAR_Y);
-		IOLog("OP2 GPU8916 C3Y: b431 vb 0x%08x fetch 0x%08x decode "
+		IOLog("OP2 GPU8916 C3Y: b432 DIAMOND -- %u verts, centre "
+		    "(%u,%u) R%u. Predicted 38920 dwords, box r360-798 "
+		    "c101-378, probes 400/0.\n",
+		    (unsigned)gOP2C3Verts,
+		    A306_D4_DIA_CX, A306_D4_DIA_CY, A306_D4_DIA_R);
+		IOLog("OP2 GPU8916 C3Y: b432 vb 0x%08x fetch 0x%08x decode "
 		    "0x%08x ctl0 0x%08x total_in %u\n",
 		    gOP2C3VbPhys,
 		    A306_D4_VS_FETCH ? A306_D4_VFD_FETCH_ATTR :
@@ -8091,7 +8091,7 @@ OP2GPU8916::drawSysmem(void)
 		 * a box in the corner that means "the VFD read nothing".
 		 */
 		if (A306_D4_VS_FETCH && gOP2C3VbPhys == 0U) {
-			IOLog("OP2 GPU8916 C3Y: b431 NO VERDICT -- the vertex "
+			IOLog("OP2 GPU8916 C3Y: b432 NO VERDICT -- the vertex "
 			    "page was never allocated, so there is no address "
 			    "to fetch from and nothing was drawn.\n");
 			return false;
@@ -8110,13 +8110,13 @@ OP2GPU8916::drawSysmem(void)
 		 * b423. The panel's four are printed beside them so the pitch
 		 * and the scissor can be read off rather than trusted.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b431 geom64 fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b432 geom64 fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeom64.w | (kGeom64.h << 14)),
 		    (8U | (((kGeom64.pitch >> 5) & 0x7fffU) << 17)),
 		    ((kGeom64.w >> 5) & 0xffU) << 4,
 		    (kGeom64.w - 1U) | ((kGeom64.h - 1U) << 16));
-		IOLog("OP2 GPU8916 C3Y: b431 geompan fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b432 geompan fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeomPanel.w | (kGeomPanel.h << 14)),
 		    (8U | (((kGeomPanel.pitch >> 5) & 0x7fffU) << 17)),
@@ -8126,7 +8126,7 @@ OP2GPU8916::drawSysmem(void)
 		panel = (volatile uint32_t *)
 		    ml_io_map(A306_PANEL_PHYS, A306_PANEL_BYTES);
 		if (panel == NULL) {
-			IOLog("OP2 GPU8916 C3Y: b431 the panel will not map "
+			IOLog("OP2 GPU8916 C3Y: b432 the panel will not map "
 			    "- not drawing\n");
 			return false;
 		}
@@ -8136,7 +8136,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &beforeSt);
-		IOLog("OP2 GPU8916 C3Y: b431 before: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b432 before: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u; dw0=0x%08x\n",
 		    beforeSt.count, A306_PANEL_FILL,
 		    beforeSt.minRow, beforeSt.maxRow,
@@ -8162,19 +8162,19 @@ OP2GPU8916::drawSysmem(void)
 		idle = op2_gpu_idle(fGPU, 100);
 		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 		if (start == ~0U) {
-			IOLog("OP2 GPU8916 C3Y: b431 no room in the ring - "
+			IOLog("OP2 GPU8916 C3Y: b432 no room in the ring - "
 			    "not drawing\n");
 			gOP2C3Geom = &kGeom64;
 			return false;
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b431 panel draw: idle=%u at=%u "
+		IOLog("OP2 GPU8916 C3Y: b432 panel draw: idle=%u at=%u "
 		    "tgt=0x%08x %ux%u pitch=%u\n", idle, start,
 		    A306_PANEL_PHYS, (unsigned)A306_PANEL_W,
 		    (unsigned)A306_PANEL_H, (unsigned)A306_PANEL_PITCH);
 
 		w = op2_c3_sysmem_stream(ring + start, statusPhys, 0U,
-		    gOP2C3BarVerts, A306_PANEL_PHYS, fenceDw0, fenceVal0);
+		    gOP2C3Verts, A306_PANEL_PHYS, fenceDw0, fenceVal0);
 		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
 		    fenceDw0, fenceVal0);
 		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
@@ -8220,11 +8220,11 @@ OP2GPU8916::drawSysmem(void)
 					landed++;
 				}
 			}
-			IOLog("OP2 GPU8916 C3Y: b431 extended wait %u ms -> "
+			IOLog("OP2 GPU8916 C3Y: b432 extended wait %u ms -> "
 			    "fences %u/4\n", extra, landed);
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b431 fences %u/4 rptr %u->%u w=%u "
+		IOLog("OP2 GPU8916 C3Y: b432 fences %u/4 rptr %u->%u w=%u "
 		    "me=0x%08x fault=0x%08x\n", landed, rpBefore, rpAfter, w,
 		    op2_rd(fGPU, AXXX_CP_ME_CNTL),
 		    op2_rd(fGPU, A3XX_CP_HW_FAULT));
@@ -8253,7 +8253,7 @@ OP2GPU8916::drawSysmem(void)
 				sum += v;
 				written++;
 			}
-			IOLog("OP2 GPU8916 C3Y: b431 samples written %u/%u "
+			IOLog("OP2 GPU8916 C3Y: b432 samples written %u/%u "
 			    "first +%d=0x%08x sum=%u\n", written,
 			    (unsigned)A306_D4_SAMPLE_N,
 			    (firstNz == ~0U) ? -1 : (int)firstNz,
@@ -8265,7 +8265,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &afterSt);
-		IOLog("OP2 GPU8916 C3Y: b431 after: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b432 after: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u, first dw %u; dw0=0x%08x\n",
 		    afterSt.count, A306_PANEL_FILL,
 		    afterSt.minRow, afterSt.maxRow,
@@ -8284,41 +8284,41 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &laterSt);
-		IOLog("OP2 GPU8916 C3Y: b431 later: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b432 later: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u; dw0=0x%08x\n",
 		    laterSt.count, A306_PANEL_FILL,
 		    laterSt.minRow, laterSt.maxRow,
 		    laterSt.minCol, laterSt.maxCol, later[0]);
 
 		/*
-		 * b431 -- THE BAR IS THE MEASUREMENT.
+		 * b432 -- IS IT A DIAMOND.
 		 *
-		 * b430 proved the primitive; this boot uses it to draw something
-		 * that says a thing. The instrument is the same pair of counts,
-		 * moved onto the bar:
+		 * The instrument is a pair of counts on the diamond's own bounding
+		 * box, placed in corners that only a diagonal edge can leave empty:
 		 *
-		 *   solid probe   rows 610-629 cols 32-51    400 of 400
-		 *                 inside slot 0, which is DONE
-		 *   hollow probe  rows 610-629 cols 430-449    0 of 400
-		 *                 inside slot 11, which is the ring
+		 *   centre probe  rows 650-669 cols 230-249   400 of 400
+		 *   corner probe  rows 525-544 cols 355-374     0 of 400
 		 *
-		 * The pair is what separates a progress bar from a row of blocks:
-		 * the last slot must be drawn AND empty. Twelve solid slots read
-		 * 400/400; eleven slots with the twelfth missing read 0/0, because
-		 * the probe is looking at bare panel. Only a ring gives 400 and 0
-		 * together, and no arrangement of point sprites does.
+		 * The corner is the top-right of the box. Every pixel in it
+		 * satisfies |x-240|+|y-660| >= 250, well outside R 140, so a
+		 * diamond leaves it empty by construction -- and a rectangle
+		 * filling the same box fills it completely. That is the one
+		 * difference no arrangement of point sprites can imitate, which is
+		 * why the corner and not the count decides.
 		 *
-		 * The count is the DELTA, and it is exact because integer
-		 * coordinates make every quad cover exactly (x1-x0)*(y1-y0):
+		 * The count is the DELTA and it is computed, not idealised: the
+		 * strict fill rule gives 38,920 px rather than 2R^2 = 39,200, and
+		 * a box of 278 px rather than the 281 the vertex span suggests,
+		 * because the four tips are single points on the boundary and the
+		 * strict rule drops them. The splash's 4,120 dwords are above row
+		 * 500 and disjoint, so the panel total is 43,040.
 		 *
-		 *   11 solid x 1,320               14,520
-		 *   1 ring  1,320 - 26*40             280
-		 *   drawn                          14,800
-		 *   + splash 4,120                 18,920
+		 *   a diamond     drawn ~38,920   centre 400   corner 0
+		 *   a square      drawn ~77,284   centre 400   corner 400
 		 *
-		 * A solid twelfth slot would be 15,840 and a missing one 14,520,
-		 * so the three outcomes are 1,320 apart -- wider than any edge
-		 * rounding, which is why this boot can afford a band.
+		 * A rectangle and a diamond cover 100% and 50.4% of the same box,
+		 * so the count separates them too -- but only the corner says
+		 * WHICH half is missing, and that is the claim being tested.
 		 */
 		{
 			const uint32_t drew = afterSt.count - beforeSt.count;
@@ -8327,62 +8327,60 @@ OP2GPU8916::drawSysmem(void)
 			 * the same number in BYTES. b429 passed the byte pitch to
 			 * this helper and faulted 3.2x past the mapping.
 			 */
-			const uint32_t solid = op2_c3_panel_count_rect(panel,
-			    A306_PANEL_W, 610U, 629U, 32U, 51U,
+			const uint32_t centre = op2_c3_panel_count_rect(panel,
+			    A306_PANEL_W, 650U, 669U, 230U, 249U,
 			    A306_PANEL_DW, A306_PANEL_FILL);
-			const uint32_t hollow = op2_c3_panel_count_rect(panel,
-			    A306_PANEL_W, 610U, 629U, 430U, 449U,
+			const uint32_t corner = op2_c3_panel_count_rect(panel,
+			    A306_PANEL_W, 525U, 544U, 355U, 374U,
 			    A306_PANEL_DW, A306_PANEL_FILL);
 
-			IOLog("OP2 GPU8916 C3Y: b431 probes: solid %u of 400, "
-			    "hollow %u of 400\n", solid, hollow);
+			IOLog("OP2 GPU8916 C3Y: b432 probes: centre %u of 400, "
+			    "corner %u of 400\n", centre, corner);
 
 			if (landed != A306_D3_FENCES) {
-				IOLog("OP2 GPU8916 C3Y: b431 NO VERDICT -- "
+				IOLog("OP2 GPU8916 C3Y: b432 NO VERDICT -- "
 				    "%u of 4 fences landed, so the stream "
-				    "stopped and the bar is not a result.\n",
-				    landed);
+				    "stopped and the panel says nothing "
+				    "about the shape.\n", landed);
 			} else if (drew < 1000U) {
-				IOLog("OP2 GPU8916 C3Y: b431 NOTHING DREW -- "
+				IOLog("OP2 GPU8916 C3Y: b432 NOTHING DREW -- "
 				    "%u dwords before, %u after, 4/4 "
-				    "fences. %u vertices produced no "
-				    "pixel.\n", beforeSt.count,
-				    afterSt.count,
-				    (unsigned)gOP2C3BarVerts);
-			} else if (solid >= 380U && hollow < 16U &&
-			    drew >= 14200U && drew <= 15400U) {
-				IOLog("OP2 GPU8916 C3Y: b431 A PROGRESS BAR "
-				    "-- %u of %u slots solid, the last "
-				    "hollow, %u dwords, probes %u/%u. The "
-				    "panel says 11 of 12 GPU stages "
-				    "done.\n",
-				    A306_D4_BAR_DONE, A306_D4_BAR_SLOTS,
-				    drew, solid, hollow);
-			} else if (solid >= 380U && hollow >= 380U) {
-				IOLog("OP2 GPU8916 C3Y: b431 TWELVE SOLID "
-				    "SLOTS -- probes %u/%u, %u dwords. The "
-				    "ring quads filled their own centre, so "
-				    "the last slot reads as done: check the "
-				    "inset in op2_c3_vb_bar.\n",
-				    solid, hollow, drew);
-			} else if (solid < 16U && hollow < 16U) {
-				IOLog("OP2 GPU8916 C3Y: b431 ELEVEN SLOTS "
-				    "-- probes 0/0, %u dwords against "
-				    "14800 predicted. Nothing is where the "
-				    "bar should be: the vertex count or "
-				    "the index bound stopped before it, or "
-				    "the page is stale.\n", drew);
-			} else {
-				IOLog("OP2 GPU8916 C3Y: b431 ELSEWHERE -- "
+				    "fences. Six vertices and PRIM_TYPE 4 "
+				    "produced no pixel.\n",
+				    beforeSt.count, afterSt.count);
+			} else if (centre >= 380U && corner < 16U &&
+			    drew >= 36000U && drew <= 42000U) {
+				IOLog("OP2 GPU8916 C3Y: b432 A DIAMOND -- "
 				    "box r%u-%u c%u-%u, %u dwords, probes "
-				    "%u/%u. Neither a bar nor a missing "
-				    "bar.\n",
+				    "%u/%u. Half the box is empty and the "
+				    "empty half is the four corners, so "
+				    "this is the first shape on the panel "
+				    "with a diagonal edge.\n",
 				    afterSt.minRow, afterSt.maxRow,
 				    afterSt.minCol, afterSt.maxCol,
-				    drew, solid, hollow);
+				    drew, centre, corner);
+			} else if (centre >= 380U && corner >= 380U) {
+				IOLog("OP2 GPU8916 C3Y: b432 A SQUARE -- "
+				    "box r%u-%u c%u-%u, %u dwords, probes "
+				    "%u/%u. The box is filled to its "
+				    "corners, so the two triangles covered "
+				    "a rectangle: check the vertex order "
+				    "in op2_c3_vb_diamond.\n",
+				    afterSt.minRow, afterSt.maxRow,
+				    afterSt.minCol, afterSt.maxCol,
+				    drew, centre, corner);
+			} else {
+				IOLog("OP2 GPU8916 C3Y: b432 ELSEWHERE -- "
+				    "box r%u-%u c%u-%u, %u dwords, probes "
+				    "%u/%u. Neither a diamond nor a "
+				    "square: check the vertex page and "
+				    "the index bound.\n",
+				    afterSt.minRow, afterSt.maxRow,
+				    afterSt.minCol, afterSt.maxCol,
+				    drew, centre, corner);
 			}
 			if (laterSt.count + 1000U < afterSt.count) {
-				IOLog("OP2 GPU8916 C3Y: b431 AND IT WAS "
+				IOLog("OP2 GPU8916 C3Y: b432 AND IT WAS "
 				    "PAINTED OVER -- %u dwords at 400 ms "
 				    "against %u at 0.\n", laterSt.count,
 				    afterSt.count);
