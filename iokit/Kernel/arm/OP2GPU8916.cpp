@@ -3825,6 +3825,94 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
 #define A306_TGT_CENTRE_DW      (32U * (A306_TGT_PITCH / 4U) + 32U)
 
 /*
+ * =========================================================================
+ * b424 -- TRACK A: THE PANEL AS THE RENDER TARGET.
+ * =========================================================================
+ *
+ * Every draw this project has ever submitted rendered into a buffer of its
+ * own. The panel has never been the target, so the one question a screen
+ * cannot answer from the inside is still open: does the RB's write path reach
+ * the memory the display pipe is scanning?
+ *
+ * These are the values that memory is described by, and they are not guesses:
+ * they are the ones OP2Framebuffer::start() wrote into the MDP5 pipe when it
+ * found LK's framebuffer --
+ *
+ *     OP2 FB: msm8916 scanout ON 480x854 stride=1920 at 0x83200000
+ *     OP2 FB: fPixels=0xfffffff003629000 fPhys=0x83200000
+ *
+ * so 0x83200000 is LK's framebuffer, the pipe's SRC0 is that address, and
+ * stride 1920 = 480 px * 4 B is the pitch the pipe reads with. Rendering to
+ * the same address with the same pitch and the same dimensions is the only
+ * configuration in which "the panel changed" and "the RB wrote" are the same
+ * statement.
+ *
+ * The buffer is deliberately NOT pattern-filled. It holds the bootloader's
+ * image, which is the baseline: the measurement is a count of dwords equal to
+ * the colour the fragment shader produces, taken before the draw and after
+ * it, over the whole 1.6 MB. A count that goes from ~0 to ~410,000 is a solid
+ * fill and cannot be produced by anything except the draw.
+ */
+#define A306_PANEL_PHYS         0x83200000U
+#define A306_PANEL_W            480U
+#define A306_PANEL_H            854U
+#define A306_PANEL_PITCH        1920U    /* 480 px * 4 B, and pitch is bytes */
+#define A306_PANEL_BYTES        (A306_PANEL_PITCH * A306_PANEL_H)
+#define A306_PANEL_DW           (A306_PANEL_BYTES / 4U)
+
+/*
+ * The colour the fragment shader stores, measured rather than predicted:
+ * b421 read 0x80bfffff out of the 64x64 target, and b423 read it again at
+ * the same dword. kIr3FsProbe writes r0 = (1.0, 1.0, c0.z, c1.x) with c0.z =
+ * 0.75 and c1.x = 0.5, which as RGBA8 is ff ff bf 80 -- little-endian
+ * 0x80bfffff. If this boot stores anything else, the FS is not what produced
+ * it and the count below says so instead of silently reporting a fill.
+ */
+#define A306_PANEL_FILL         0x80bfffffU
+/*
+ * Fences 88..91. Clear of the steps' 48..59, the confirmation's 60..63, the
+ * canary's 72, the page draw's 73..76, the calibration's 80..83 and the
+ * sample counters at 384..399.
+ */
+#define A306_D4_PANEL_FENCE_DW  88U
+
+/*
+ * b424 -- the target's geometry, as data instead of four independent macros.
+ *
+ * The stream below has to describe a target in five places (FBDIM, BUF_INFO's
+ * pitch, RENDER_CONTROL's BIN_WIDTH, and both scissors) and until this boot
+ * every one of them was a compile-time constant for 64x64. Retargeting to the
+ * panel would otherwise mean editing five macros that the ladder, the wide
+ * scan, the row dump and A306_TGT_CENTRE_DW all also read -- i.e. changing the
+ * control to measure the subject.
+ *
+ * So the geometry moves into a struct and the stream computes the five fields
+ * from it. kGeom64 reproduces the old constants bit for bit:
+ *
+ *   FBDIM     0x40 | 0x40 << 14            = 0x00100040  (A306_D4_FBDIM)
+ *   BUF_INFO  8 | (256 >> 5) << 17         = 0x00100008  (A306_MRT0_BUF_INFO)
+ *   BIN_WIDTH ((64 >> 5) & 0xff) << 4      = 0x00000020  (A306_D4_BIN_WIDTH)
+ *   SCISSOR   63 | 63 << 16                = 0x003f003f  (both scissors)
+ *
+ * which is not asserted by argument: b424 logs all four on entry, so the
+ * 64x64 path is proved unchanged by a value in the log rather than by the
+ * reasoning above. If those four numbers ever stop matching, the indirection
+ * is what broke and the boot says so before it draws.
+ */
+struct op2_c3_geom {
+	uint32_t w;
+	uint32_t h;
+	uint32_t pitch;         /* bytes per row */
+};
+
+static const op2_c3_geom kGeom64    = { A306_TGT_W,     A306_TGT_H,
+					A306_TGT_PITCH };
+static const op2_c3_geom kGeomPanel = { A306_PANEL_W,   A306_PANEL_H,
+					A306_PANEL_PITCH };
+/* Which target the next submission describes. Reset to 64x64 after any use. */
+static const op2_c3_geom *gOP2C3Geom = &kGeom64;
+
+/*
  * RB_MODE_CONTROL (0x20c0): GMEM_BYPASS, RENDER_MODE = RB_RENDERING_PASS(0),
  * MRT = 0 (one render target), MARB_CACHE_SPLIT_MODE. fd3_gmem.c:918 sets the
  * same three fields for its rendering pass; bit 7 is ours.
@@ -3944,6 +4032,13 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
  * b374 went back to 4092 only because the wide scan wanted write pressure.
  */
 #define A306_D4_POINT_SIZE_VAL  0x00000010U   /* fixed radix 4 => 1.0 px */
+/*
+ * b424 -- 4092 px, the value b361 used and b374 reverted to for write
+ * pressure. Fixed radix 4, so 4092 << 4 = 0xffc0. Needed only when the target
+ * is the panel: the vertex lands at the corner (b422), and 4092 px from the
+ * corner is the smallest single point that covers 480x854.
+ */
+#define A306_D4_POINT_SIZE_PANEL 0x0000ffc0U
 /*
  * b392 -- which register SP_FS_MRT[0] tells the RB to read for render target 0.
  *
@@ -4885,6 +4980,51 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  */
 #define A306_D4_RUN_CALIB       0
 /*
+ * =========================================================================
+ * b424 -- TRACK A. ONE BOOT, ONE DRAW, AND THE TARGET IS THE PANEL.
+ * =========================================================================
+ *
+ * Everything this project has proved so far is about a buffer the GPU owns.
+ * The chain is complete on that buffer: the constant block arrives (b420),
+ * the fragment shader runs (b396), the RB stores per pixel at the right
+ * address (b391), and the value is the shader's own (b421/b423). What has
+ * never been tested is the one step after that -- whether the memory the RB
+ * writes is memory the display pipe reads.
+ *
+ * That is a question no amount of register comparison can answer, and it is
+ * the last one between here and a screen that changes. It is also cheap: the
+ * address is already known (0x83200000, from OP2Framebuffer's own log line),
+ * the pipe already scans it, and the draw already works.
+ *
+ * THE PRE-REGISTRATION, written before the boot:
+ *
+ *   ~410,000 of 409,920 dwords are 0x80bfffff, before ~0
+ *       THE PANEL ACCEPTED THE DRAW. The RB's write path reaches scanout
+ *       memory, Track A is closed, and the only remaining question is
+ *       whether something repaints over it -- which the third scan, taken
+ *       after a delay, answers in this same boot.
+ *
+ *   the count is partial, and the changed region has a 480-wide extent
+ *       the RB wrote, and the pitch or the scissor is wrong. The row dump
+ *       names which, and it is a one-line fix rather than a mystery.
+ *
+ *   the count does not move, fences 4/4, me=0
+ *       The RB cannot write 0x83200000. Every fragment conclusion above
+ *       stands and the fault is the address, not the pipeline: either the
+ *       VBIF aperture does not reach the bootloader's framebuffer, or the
+ *       memory is not where the pipe says it is. Either way the next boot
+ *       is about the address, and no shader work is involved.
+ *
+ *   fences <4/4
+ *       Nothing can be concluded. The stream itself is the fault and the
+ *       fence count names where. Read it before reading anything else.
+ *
+ * The one thing this boot does NOT do is re-point the display. The pipe is
+ * left exactly as OP2Framebuffer configured it, so "the panel changed" has
+ * one possible author: the draw.
+ */
+#define A306_D4_PANEL_TGT       1
+/*
  * b336: NumIndices is passed explicitly rather than derived from `step`,
  * because the page draw reuses step A306_D4_STEPS-1 and needs a real vertex.
  * A sentinel keeps "no draw" a property of the argument, not of the index.
@@ -5529,7 +5669,13 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 
 	/* How big the target is, which the RB cannot guess. Base since b325. */
 	{
-		const uint32_t v = A306_D4_FBDIM;
+		/*
+		 * b424 -- computed from gOP2C3Geom instead of A306_D4_FBDIM.
+		 * For kGeom64 this is 64 | 64 << 14 = 0x00100040, the same
+		 * value the macro produced, which the boot logs.
+		 */
+		const uint32_t v = gOP2C3Geom->w |
+		    (gOP2C3Geom->h << 14);
 
 		w = op2_c3_type0(ring, w, A3XX_RB_FRAME_BUFFER_DIMENSION, &v, 1);
 	}
@@ -5538,9 +5684,18 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * The screen scissor and the pitch. This is the one group the 3-step
 	 * ladder never actually ran -- its gate was `step >= 3` and there are
 	 * only three steps -- so b326 is its first execution.
+	 *
+	 * b424 -- the bottom-right corner is the target's own last pixel, not
+	 * a literal 63,63. A 64x64 target is 0x003f003f either way; the panel
+	 * is 479 | 853 << 16 = 0x035501df, and a 63,63 scissor in front of a
+	 * 480x854 target would clip a full-panel fill down to its top-left
+	 * 64x64 corner -- a silent, partial result that reads exactly like a
+	 * working draw.
 	 */
 	{
-		const uint32_t v[2] = { 0U, 0x003f003fU };
+		const uint32_t br = (gOP2C3Geom->w - 1U) |
+		    ((gOP2C3Geom->h - 1U) << 16);
+		const uint32_t v[2] = { 0U, br };
 
 		w = op2_c3_type0(ring, w, A3XX_GRAS_SC_SCREEN_SCISSOR_TL, v, 2);
 	}
@@ -5576,7 +5731,8 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * clear verbatim keeps its scissor; every other run keeps the
 		 * full target, as since b360.
 		 */
-		const uint32_t vFull[2] = { 0U, 0x003f003fU };
+		const uint32_t vFull[2] = { 0U,
+		    (gOP2C3Geom->w - 1U) | ((gOP2C3Geom->h - 1U) << 16) };
 		const uint32_t vOne[2] = { 0x00010000U, 0x00010000U };
 		const uint32_t *v = (numIdx == A306_D4_RECT_FD3) ? vOne : vFull;
 		const uint32_t woff = 0U;
@@ -5647,7 +5803,23 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * different draw.
 	 */
 	{
-		const uint32_t rbrc = A306_D4_BIN_WIDTH;
+		/*
+		 * b424 -- BIN_WIDTH and BUF_INFO's pitch are computed from the
+		 * geometry, for the reason given at op2_c3_geom. Both are
+		 * packed >>5 and both reduce to the old constants for a 64x64
+		 * target: 0x20 and 0x00100008.
+		 *
+		 * They are NOT the same field in the same unit and the
+		 * distinction matters here: BIN_WIDTH takes the target's width
+		 * in PIXELS (fd3_gmem.c:771 passes pitch/bytes-per-pixel) while
+		 * COLOR_BUF_PITCH takes the byte pitch. For a 64-px target both
+		 * happen to pack to 2 before the shift, which is exactly why
+		 * confusing them has never cost anything before now. At 480 px
+		 * and 1920 B they pack to 15 and 60.
+		 */
+		const uint32_t rbrc = ((gOP2C3Geom->w >> 5) & 0xffU) << 4;
+		const uint32_t bufInfo = 8U |
+		    (((gOP2C3Geom->pitch >> 5) & 0x7fffU) << 17);
 		const uint32_t mrtBase = A306_BUF_BASE(tgtPhys);
 		const uint32_t v[8] = {
 			A306_RB_MODE_BYPASS,          /* 0x20c0 MODE_CONTROL */
@@ -5655,7 +5827,7 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			A306_RB_MSAA_ONCE,            /* 0x20c2 MSAA_CONTROL  */
 			0U,                           /* 0x20c3 ALPHA_REF     */
 			A306_MRT0_CONTROL,            /* 0x20c4 MRT0.CONTROL  */
-			A306_MRT0_BUF_INFO,           /* 0x20c5 MRT0.BUF_INFO */
+			bufInfo,                      /* 0x20c5 MRT0.BUF_INFO */
 			mrtBase,                      /* 0x20c6 MRT0.BUF_BASE */
 			0U,                           /* 0x20c7 MRT0.BLEND    */
 		};
@@ -5934,7 +6106,25 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * maximum fragment count is what produced that traffic and the
 		 * wide scan wants the same write pressure.
 		 */
-		const uint32_t ptSize = A306_D4_POINT_SIZE_VAL;
+		/*
+		 * b424 -- the point size follows the geometry, and for the
+		 * panel it goes back to 4092 px.
+		 *
+		 * b422 set 1.0 px to make the vertex POSITION observable, and
+		 * it worked: one pixel, one dword, and it was at dw 0. That is
+		 * the measurement this boot does not want. The vertex lands at
+		 * the target's top-left corner, so a 1.0 px point paints one
+		 * pixel of a 480x854 panel -- a signal, but one dword of 1.6 MB,
+		 * indistinguishable from a stray write by any other engine.
+		 *
+		 * 4092 px from that corner covers x 0..4091 and y 0..4091,
+		 * clipped to 480x854, i.e. the whole panel. Coverage is the
+		 * reason, and it is the same reason b361 used it; the corner
+		 * position is what b422 measured, so the two together make the
+		 * fill total without a viewport change.
+		 */
+		const uint32_t ptSize = (gOP2C3Geom == &kGeomPanel) ?
+		    A306_D4_POINT_SIZE_PANEL : A306_D4_POINT_SIZE_VAL;
 		const uint32_t pt[2] = { 0xffc00010U, ptSize };
 
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &out, 1);
@@ -7185,6 +7375,287 @@ OP2GPU8916::drawSysmem(void)
 			return false;
 		}
 	}
+
+#if A306_D4_PANEL_TGT
+	/*
+	 * b424 -- THE PANEL PROBE. One submission, one draw, and the target is
+	 * the memory the display pipe is scanning. See A306_D4_PANEL_TGT for
+	 * the pre-registration; this is the code that measures it.
+	 *
+	 * Four readings of the panel, and the order is the argument:
+	 *
+	 *   before         count the dwords equal to the shader's colour, and
+	 *                  take eight samples. The baseline is LK's image, so
+	 *                  a count near zero is the control.
+	 *   draw           the same stream that has drawn since b420, with
+	 *                  gOP2C3Geom set to the panel and tgtPhys the
+	 *                  scanout address.
+	 *   after          the same count. This is the measurement.
+	 *   after 400 ms   the same count again. If it falls back, something
+	 *                  repaints the panel and a one-shot fill can never be
+	 *                  visible; if it holds, the fill IS the screen and
+	 *                  present() is not in this path yet.
+	 *
+	 * Reading the panel needs a CPU mapping of 0x83200000. There is one --
+	 * fPixels, created by OP2Framebuffer for exactly this memory -- but it
+	 * is a static member of a class in another file and may not exist yet
+	 * when this runs. ml_io_map depends on neither: it maps the physical
+	 * address the pipe's SRC0 holds, which is a fact from the bootloader
+	 * and predates every driver in this kernel.
+	 *
+	 * The mapping is DEVICE memory, so those reads are uncached and slow
+	 * (410,000 of them, three times, is most of this boot's extra time)
+	 * and -- the part that matters -- a CPU read cannot be served from a
+	 * stale line. That is why this boot needs no op2_flush_dcache around
+	 * the panel, where every other target in this file does.
+	 */
+	{
+		const uint32_t fenceDw0 = A306_D4_PANEL_FENCE_DW;
+		const uint32_t fenceVal0 = A306_D4_BASE + 400U;
+		const uint32_t sampleDw[8] = {
+			0U, 1U, 480U, 1000U,
+			A306_PANEL_DW / 4U, A306_PANEL_DW / 2U,
+			A306_PANEL_DW - 480U, A306_PANEL_DW - 1U,
+		};
+		uint32_t before[8], after[8], later[8];
+		uint32_t beforeFill = 0U, afterFill = 0U, laterFill = 0U;
+		uint32_t landed, w, idle, start, rpBefore, rpAfter;
+		uint32_t i;
+		volatile uint32_t *panel;
+
+		/*
+		 * Short, on purpose. b420's banner was ~1,000 characters and
+		 * IOLog cut it at ~250, so none of its predictions printed;
+		 * b423's ran to the same wall. The argument is in the comment
+		 * at A306_D4_PANEL_TGT. This line is the identifier and the
+		 * two numbers a reader needs to interpret the four readings.
+		 */
+		IOLog("OP2 GPU8916 C3Y: b424 TRACK A -- the panel is the "
+		    "target. 4092 px at the corner, 480x854 pitch 1920 at "
+		    "0x%08x. Expect ~all %u dwords 0x%08x.\n",
+		    A306_PANEL_PHYS, (unsigned)A306_PANEL_DW,
+		    A306_PANEL_FILL);
+
+		/*
+		 * The indirection's own control, printed before anything is
+		 * drawn. The 64x64 geometry must still produce the four
+		 * constants this file hardcoded until now:
+		 *
+		 *   fdim 0x00100040  info 0x00100008  binw 0x00000020
+		 *   sc   0x003f003f
+		 *
+		 * If they do not, the five computed fields are not equivalent
+		 * to the ones they replaced and nothing below is comparable to
+		 * b423. The panel's four are printed beside them so the pitch
+		 * and the scissor can be read off rather than trusted.
+		 */
+		IOLog("OP2 GPU8916 C3Y: b424 geom64 fdim=0x%08x info=0x%08x "
+		    "binw=0x%08x sc=0x%08x\n",
+		    (kGeom64.w | (kGeom64.h << 14)),
+		    (8U | (((kGeom64.pitch >> 5) & 0x7fffU) << 17)),
+		    ((kGeom64.w >> 5) & 0xffU) << 4,
+		    (kGeom64.w - 1U) | ((kGeom64.h - 1U) << 16));
+		IOLog("OP2 GPU8916 C3Y: b424 geompan fdim=0x%08x info=0x%08x "
+		    "binw=0x%08x sc=0x%08x\n",
+		    (kGeomPanel.w | (kGeomPanel.h << 14)),
+		    (8U | (((kGeomPanel.pitch >> 5) & 0x7fffU) << 17)),
+		    ((kGeomPanel.w >> 5) & 0xffU) << 4,
+		    (kGeomPanel.w - 1U) | ((kGeomPanel.h - 1U) << 16));
+
+		panel = (volatile uint32_t *)
+		    ml_io_map(A306_PANEL_PHYS, A306_PANEL_BYTES);
+		if (panel == NULL) {
+			IOLog("OP2 GPU8916 C3Y: b424 the panel will not map "
+			    "- not drawing\n");
+			return false;
+		}
+
+		for (i = 0U; i < 8U; i++) {
+			before[i] = panel[sampleDw[i]];
+		}
+		for (i = 0U; i < A306_PANEL_DW; i++) {
+			if (panel[i] == A306_PANEL_FILL) {
+				beforeFill++;
+			}
+		}
+		IOLog("OP2 GPU8916 C3Y: b424 before: %u of %u dwords are "
+		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
+		    beforeFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
+		    before[0], before[1], before[2]);
+
+		gOP2C3Geom = &kGeomPanel;
+		/*
+		 * No control dword this boot, and that is a change from every
+		 * wide draw since b377. The control is a CP_MEM_WRITE ahead
+		 * of the draw, so a fill that covers the panel overwrites it;
+		 * and if the fill does NOT cover the panel, a surviving
+		 * control dword is a second thing that changed and the count
+		 * can no longer attribute anything. The submission's own four
+		 * fences are the control: they prove the CP executed this
+		 * stream, and the RB's store is then the only remaining
+		 * author of a change in the panel.
+		 */
+		gOP2C3TargetProbeDw = ~0U;
+
+		op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+		IODelay(100);
+		op2_barrier();
+		idle = op2_gpu_idle(fGPU, 100);
+		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
+		if (start == ~0U) {
+			IOLog("OP2 GPU8916 C3Y: b424 no room in the ring - "
+			    "not drawing\n");
+			gOP2C3Geom = &kGeom64;
+			return false;
+		}
+
+		IOLog("OP2 GPU8916 C3Y: b424 panel draw: idle=%u at=%u "
+		    "tgt=0x%08x %ux%u pitch=%u\n", idle, start,
+		    A306_PANEL_PHYS, (unsigned)A306_PANEL_W,
+		    (unsigned)A306_PANEL_H, (unsigned)A306_PANEL_PITCH);
+
+		w = op2_c3_sysmem_stream(ring + start, statusPhys, 0U,
+		    A306_D4_POINTS_HALF, A306_PANEL_PHYS, fenceDw0, fenceVal0);
+		landed = op2_c3_sysmem_run(fGPU, st32, ring, start + w,
+		    fenceDw0, fenceVal0);
+		rpAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+		gOP2C3Geom = &kGeom64;
+
+		IOLog("OP2 GPU8916 C3Y: b424 fences %u/4 rptr %u->%u w=%u "
+		    "me=0x%08x fault=0x%08x\n", landed, rpBefore, rpAfter, w,
+		    op2_rd(fGPU, AXXX_CP_ME_CNTL),
+		    op2_rd(fGPU, A3XX_CP_HW_FAULT));
+
+		/*
+		 * The sample counter first, for the reason b380 wrote it
+		 * first: it is the one instrument that says whether fragments
+		 * reached the RB, and reading it before the slow panel scan
+		 * means a slow scan cannot be mistaken for a silent
+		 * ZPASS_DONE.
+		 */
+		{
+			uint32_t written = 0U, sum = 0U, firstNzVal = 0U;
+			uint32_t firstNz = ~0U;
+
+			for (i = 0U; i < A306_D4_SAMPLE_N; i++) {
+				const uint32_t v = st32[A306_D4_SAMPLE_DW + i];
+
+				if (v == A306_FILL) {
+					continue;
+				}
+				if (written == 0U) {
+					firstNz = i;
+					firstNzVal = v;
+				}
+				sum += v;
+				written++;
+			}
+			IOLog("OP2 GPU8916 C3Y: b424 samples written %u/%u "
+			    "first +%d=0x%08x sum=%u\n", written,
+			    (unsigned)A306_D4_SAMPLE_N,
+			    (firstNz == ~0U) ? -1 : (int)firstNz,
+			    firstNzVal, sum);
+		}
+
+		for (i = 0U; i < 8U; i++) {
+			after[i] = panel[sampleDw[i]];
+		}
+		for (i = 0U; i < A306_PANEL_DW; i++) {
+			if (panel[i] == A306_PANEL_FILL) {
+				afterFill++;
+			}
+		}
+		IOLog("OP2 GPU8916 C3Y: b424 after: %u of %u dwords are "
+		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
+		    afterFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
+		    after[0], after[1], after[2]);
+
+		/*
+		 * The repaint question, asked with the only instrument that
+		 * can answer it: the same memory, 400 ms later. The framebuffer
+		 * has a vsync timer and present() writes panel memory on a
+		 * client swap, so a fill that survives 400 ms survived at
+		 * least six vsync periods and no swap.
+		 */
+		IODelay(400000);
+		for (i = 0U; i < 8U; i++) {
+			later[i] = panel[sampleDw[i]];
+		}
+		for (i = 0U; i < A306_PANEL_DW; i++) {
+			if (panel[i] == A306_PANEL_FILL) {
+				laterFill++;
+			}
+		}
+		IOLog("OP2 GPU8916 C3Y: b424 later: %u of %u dwords are "
+		    "0x%08x; dw0=0x%08x dw1=0x%08x dw480=0x%08x\n",
+		    laterFill, (unsigned)A306_PANEL_DW, A306_PANEL_FILL,
+		    later[0], later[1], later[2]);
+
+		/*
+		 * THE VERDICT, and each branch interprets a measured value
+		 * rather than narrating the setup. `full` is 99% of the panel,
+		 * not 100%, because the point is centred off the top-left
+		 * corner and a handful of edge pixels may be clipped by the
+		 * guard band; a fill that misses a few is still a fill.
+		 */
+		{
+			const uint32_t full = A306_PANEL_DW -
+			    (A306_PANEL_DW / 100U);
+
+			if (landed != A306_D3_FENCES) {
+				IOLog("OP2 GPU8916 C3Y: b424 NO VERDICT -- "
+				    "%u of 4 fences landed, so the stream "
+				    "itself stopped and the panel says "
+				    "nothing about the RB.\n", landed);
+			} else if (afterFill >= full) {
+				IOLog("OP2 GPU8916 C3Y: b424 THE PANEL "
+				    "ACCEPTED THE DRAW -- %u of %u dwords "
+				    "are the shader's colour, up from %u.\n",
+				    afterFill, (unsigned)A306_PANEL_DW,
+				    beforeFill);
+				if (laterFill >= full) {
+					IOLog("OP2 GPU8916 C3Y: b424 AND IT "
+					    "STAYED -- 400 ms later %u "
+					    "dwords still hold it, so "
+					    "nothing repaints the panel in "
+					    "this window.\n", laterFill);
+				} else {
+					IOLog("OP2 GPU8916 C3Y: b424 BUT IT "
+					    "WAS REPAINTED -- 400 ms later "
+					    "only %u dwords hold it. "
+					    "Something writes the panel "
+					    "after the draw and a "
+					    "one-shot fill cannot be "
+					    "seen.\n", laterFill);
+				}
+			} else if (afterFill > beforeFill + 1000U) {
+				IOLog("OP2 GPU8916 C3Y: b424 PARTIAL -- %u "
+				    "dwords changed (before %u, after "
+				    "%u). The RB wrote, and the extent "
+				    "is not the panel: check the scissor "
+				    "and the pitch.\n", afterFill -
+				    beforeFill, beforeFill, afterFill);
+			} else {
+				IOLog("OP2 GPU8916 C3Y: b424 THE PANEL DID "
+				    "NOT CHANGE -- %u dwords before, %u "
+				    "after, with 4/4 fences and the "
+				    "sample counter above. The RB does "
+				    "not reach 0x%08x, so the fault is "
+				    "the address and not the "
+				    "pipeline.\n", beforeFill, afterFill,
+				    A306_PANEL_PHYS);
+			}
+		}
+
+		/*
+		 * Exactly one draw submission this boot. The ladder and the
+		 * wide draw below would be a second, and a second submission
+		 * is the one thing this project has measured going wrong more
+		 * often than anything else (b328, b339, b367).
+		 */
+		return true;
+	}
+#endif /* A306_D4_PANEL_TGT */
 
 	/*
 	 * b350 -- the drain probe, and the one register b349 said to look at.
