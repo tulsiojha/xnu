@@ -205,29 +205,24 @@ VivoPlatformExpert::start(IOService *provider)
 	}
 
 	/*
-	 * Publish the stub AGXAccelerator service. The Metal driver for the A8
-	 * identity looks it up by name and calls struct method `getDriverInfo`
-	 * before it will do anything else; with no such service it gives up and
-	 * CoreAnimation stays on its software renderer. This stub answers and
-	 * logs every selector, so the driver's own error text tells us what the
-	 * next one has to return (docs/08-gpu-plan.md).
+	 * The AGX accelerator is NOT published from here any more.
 	 *
-	 * Off unless op2_agx=1: it is new IOKit lifecycle in the boot path and
-	 * has no business being in an input-driver test.
+	 * b483 published it from this file and recorded the publish line and
+	 * zero selector calls: the driver never opened it. Two reasons, both
+	 * now fixed where they belong --
+	 *
+	 *   1. IOKit matches by CLASS, not by property. IOServiceMatching(name)
+	 *      builds IOProviderClass=name and matchInternal tests it with
+	 *      metaCast(), so a class called OP2AGXAccelerator can never match
+	 *      "AGXAccelerator" no matter what IOClass property it carries.
+	 *   2. The AGXAccelerator that does match already exists in
+	 *      OP2Framebuffer.cpp, attached to the framebuffer, and its
+	 *      newUserClient returned kIOReturnNotReady on MSM8916.
+	 *
+	 * So the accelerator is published by OP2Framebuffer under metal=1, and
+	 * its user client is OP2AGXUserClient. There is one accelerator class
+	 * in this kernel, which also avoids registering a metaclass name twice.
 	 */
-	uint32_t agxOn = 0;
-	PE_parse_boot_argn("op2_agx", &agxOn, sizeof(agxOn));
-	if (agxOn != 0) {
-		OP2AGXAccelerator *agx = new OP2AGXAccelerator;
-		if (agx) {
-			if (agx->init()) {
-				agx->attach(this);
-				agx->start(this);
-			} else {
-				agx->release();
-			}
-		}
-	}
 
 	/*
 	 * Adreno 306 stage A (docs/08-gpu-plan.md): power the GPU domain, turn its

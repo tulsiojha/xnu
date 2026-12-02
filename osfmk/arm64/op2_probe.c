@@ -2491,8 +2491,16 @@ op2_cputop(int32_t elapsed)
  */
 #define OP2_TREND_MAX 16
 #define OP2_CENSUS_MAX_THREADS 64
-static int32_t op2_trend[2][OP2_TREND_MAX];
-static int op2_trend_n[2];
+/*
+ * b478: three census slots, not two -- launchd, backboardd, SpringBoard.
+ *
+ * The dimension was 2 and the callers used slots 0 and 1, so adding the third
+ * census would have written op2_trend[2][k] past the end of a 2-row array.
+ * The bound and the callers have to move together.
+ */
+#define OP2_CENSUS_SLOTS 3
+static int32_t op2_trend[OP2_CENSUS_SLOTS][OP2_TREND_MAX];
+static int op2_trend_n[OP2_CENSUS_SLOTS];
 
 static void
 op2_port_census(int pid, const char *label, int32_t elapsed, int slot)
@@ -2929,6 +2937,24 @@ op2_probe_thread(void *param __unused, wait_result_t wr __unused)
 		}
 #endif
 		/*
+		 * b477: the wallpaper question. Twice, 8 minutes apart: at t=120
+		 * /var may not be mounted yet, and a single ENOENT would not say
+		 * whether the file is missing or the mount is. Driven by a
+		 * counter rather than `elapsed % 120` so it still fires if
+		 * op2_probe= overrides the interval.
+		 */
+		{
+			static int32_t wp_next = 120;
+			static int wp_n = 0;
+
+			if (wp_n < 2 && elapsed >= wp_next) {
+				extern void op2_wallpaper_probe(int);
+				op2_wallpaper_probe(elapsed);
+				wp_n++;
+				wp_next = elapsed + 480;
+			}
+		}
+		/*
 		 * Only when the timebase has actually regressed. "hw" is the raw
 		 * CNTVCT read and "base" the per-CPU offset that is added to it:
 		 * hw=0 means the counter itself came back zero, while
@@ -3082,9 +3108,30 @@ op2_probe_thread(void *param __unused, wait_result_t wr __unused)
 			/*
 			 * Is the system making progress, or is the same set of
 			 * queues rotting? Watch the count, not the state.
+			 *
+			 * b478: THE LABEL WAS WRONG AND HAD BEEN FOR THE WHOLE
+			 * PROJECT. pid 46 is backboardd; SpringBoard is pid 42.
+			 * Every `OP2 CENSUS: ... SpringBoard recv=` line ever
+			 * printed has described the WINDOW SERVER, and reading
+			 * it as SpringBoard's port table is how "SpringBoard
+			 * recv=116 deadend=1" was mistaken for the app's state.
+			 *
+			 * It is not a cosmetic fix. The two boots that bracket
+			 * this differ exactly here:
+			 *
+			 *   b476, reached the Home Screen
+			 *     recv=133 kl=55 backlog=0 deadend=0   (flat for 5 min)
+			 *   b477 cold /var, never left the boot logo
+			 *     recv=126 kl=51 backlog=1 deadend=1   (flat for 5 min)
+			 *
+			 * backboardd is what has to present; a port of its with a
+			 * queued message and no receiver is a plausible reason
+			 * nothing does. Both pids are censused now, because the
+			 * old line cannot be compared with the new one.
 			 */
 			op2_port_census(1, "launchd", elapsed, 0);
-			op2_port_census(46, "SpringBoard", elapsed, 1);
+			op2_port_census(46, "backboardd", elapsed, 1);
+			op2_port_census(42, "SpringBoard", elapsed, 2);
 			if (!dumped) {
 				dumped = TRUE;
 				/*

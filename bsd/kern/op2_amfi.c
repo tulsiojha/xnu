@@ -365,3 +365,118 @@ op2_rootfs_probe(void)
 	vfs_context_rele(ctx);
 }
 
+/*
+ * b477: does SpringBoard have a wallpaper image to draw?
+ *
+ * The home screen renders now (b476: swap=120, presents=143, a full-width
+ * 1242x2208 surface with content) but it has no wallpaper. Two very different
+ * failures look identical on the glass:
+ *
+ *   1. The image is missing. On iOS the home wallpaper lives in
+ *      /var/mobile/Library/SpringBoard/ and is created when a wallpaper is
+ *      set. A rootfs that was never configured -- or a /var that this port
+ *      mounted but never populated -- has no file, so SpringBoard has nothing
+ *      to draw and the lever is the asset, not the display driver.
+ *
+ *   2. The image is there and is not being composited. Then the lever is the
+ *      display driver: a second MDP5 layer, or the copy path.
+ *
+ * The directory listing is what separates "absent" from "present but
+ * unresolvable", the same distinction B83 needed for /System/Library.
+ *
+ * Called twice, not once. At t=120 /var may not be mounted yet, and a single
+ * ENOENT would not say whether the file is missing or the mount is.
+ */
+/*
+ * b478: stat one path and say what came back. Extracted so the asset side
+ * (/Library/Wallpaper, which only exists if the rootfs flash landed) and the
+ * per-user side (~/Library/SpringBoard) are reported by identical code.
+ *
+ * A symlink resolves through vnode_lookup, so a size on
+ * /Library/Wallpaper/iPhone/default-414w-736h@3x.jpg proves BOTH that the link
+ * and that its 1,453,154-byte target are on the device.
+ */
+static void
+op2_wp_stat(const char *path, vfs_context_t ctx)
+{
+	vnode_t vp = NULLVP;
+	struct vnode_attr va;
+	int err;
+
+	err = vnode_lookup(path, 0, &vp, ctx);
+	if (err != 0 || vp == NULLVP) {
+		printf("OP2 WP: %s -> %d\n", path, err);
+		return;
+	}
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_data_size);
+	err = vnode_getattr(vp, &va, ctx);
+	if (err == 0) {
+		printf("OP2 WP: %s -> %llu bytes\n", path,
+		    (unsigned long long)va.va_data_size);
+	} else {
+		printf("OP2 WP: %s -> present, stat %d\n", path, err);
+	}
+	vnode_put(vp);
+}
+
+void op2_wallpaper_probe(int when);
+void
+op2_wallpaper_probe(int when)
+{
+	/*
+	 * The ASSET side. /Library did not exist on the rootfs the device was
+	 * running before b477, so the home screen had no wallpaper to draw and
+	 * nothing about the display explained it. These two lines answer "did
+	 * the rootfs flash land" without needing a second measurement: a size
+	 * here means the built-in stills are on the device.
+	 */
+	static const char *assets[] = {
+		"/Library/Wallpaper/DefaultWallpapers.plist",
+		"/Library/Wallpaper/iPhone/default-414w-736h@3x.jpg",
+		NULL
+	};
+	/*
+	 * The PER-USER side: the other mechanism, seeded by
+	 * tools/rootfs_wallpaper.py if the default configuration is not enough.
+	 *
+	 * The first three were the only names stat'ed in b477, and the cold boot
+	 * showed why that was too narrow: SpringBoard created
+	 * LockBackground.cpbitmap and LockBackgroundThumbnail.jpg and neither
+	 * was in the list, so the probe reported three ENOENTs for the one
+	 * directory that had just gained two files. Stat every name the listing
+	 * can produce, and stat the cpbitmaps because their SIZE is the tell --
+	 * a real one is 2592x2592 BGRA plus a 28-byte trailer, 26.9 MB.
+	 */
+	static const char *files[] = {
+		"/var/mobile/Library/SpringBoard/HomeBackground.jpg",
+		"/var/mobile/Library/SpringBoard/LockBackground.jpg",
+		"/var/mobile/Library/SpringBoard/HomeBackground.cpbitmap",
+		"/var/mobile/Library/SpringBoard/LockBackground.cpbitmap",
+		"/var/mobile/Library/SpringBoard/HomeBackgroundThumbnail.jpg",
+		"/var/mobile/Library/SpringBoard/LockBackgroundThumbnail.jpg",
+		"/var/mobile/Library/SpringBoard/HomeWallpaperOptions.plist",
+		NULL
+	};
+	vfs_context_t ctx;
+	int i;
+
+	ctx = vfs_context_create(NULL);
+	if (ctx == NULL) {
+		printf("OP2 WP: t=%ds no vfs context\n", when);
+		return;
+	}
+
+	printf("OP2 WP: t=%ds wallpaper probe b478\n", when);
+	op2_list_dir("/Library/Wallpaper", ctx);
+	for (i = 0; assets[i] != NULL; i++) {
+		op2_wp_stat(assets[i], ctx);
+	}
+	op2_list_dir("/var/mobile/Library/SpringBoard", ctx);
+	for (i = 0; files[i] != NULL; i++) {
+		op2_wp_stat(files[i], ctx);
+	}
+
+	vfs_context_rele(ctx);
+}
+

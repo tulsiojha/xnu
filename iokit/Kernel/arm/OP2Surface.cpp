@@ -36,6 +36,14 @@
 #include <pexpert/pexpert.h>
 
 /*
+ * The physical address the panel is scanning out right now (OP2Framebuffer.cpp
+ * keeps it as a file-static). Used by the create() log to say whether a new
+ * surface IS the compositor's target rather than an offscreen render, which is
+ * the one thing rung F3's test cannot infer from the surface alone.
+ */
+extern uint64_t op2_fb_scanout_phys(void);
+
+/*
  * G5b: with CoreAnimation on the GPU (metal=2 or more), a surface's pages are written by the GPU, which does not see
  * the CPU's caches, and written by CPU writers (SpringBoard drawing a layer) through cached mappings and then read by the GPU. On a writer's unlock its lines are cleaned to RAM (as hakios does
  * before GPU use), so the GPU samples what the CPU drew.
@@ -1141,11 +1149,41 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 	}
 	if (ret != kIOReturnSuccess || op2_surface_creates_logged < 64) {
 		char name[32];
+		IOPhysicalLength segLen = 0;
+		uint64_t phys = 0;
+
+		if (s->memory != NULL) {
+			phys = (uint64_t)s->memory->getPhysicalSegment(0, &segLen);
+		}
 		proc_selfname(name, sizeof(name));
 		op2_surface_creates_logged++;
 		IOLog("OP2 SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
 		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
 		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
+		/*
+		 * F3 (docs/11 §8): the GPU addresses a surface by PHYSICAL address,
+		 * and that is the one number userspace cannot compute -- IOSurface
+		 * exposes a virtual base and nothing else. So print it here, at the
+		 * only point in the system that has it.
+		 *
+		 * Three facts, and each one can fail on its own:
+		 *   contig   segLen == allocSize: the GPU's identity map can only
+		 *            use the surface if the whole thing is one run.
+		 *   below4g  the GPU has 32-bit addresses; a surface above 4 GB is
+		 *            unreachable however contiguous it is.
+		 *   scanout  the address equals the surface the panel is currently
+		 *            reading, i.e. this is the compositor's target and not
+		 *            an offscreen render (the wallpaper's 1242x2208 surface
+		 *            is expected to be offscreen: scanout 0).
+		 */
+		if (s->memory != NULL) {
+			uint64_t end = phys + s->allocSize;
+
+			IOLog("OP2 SURF: %s phys id %u 0x%llx +0x%llx bpr %u contig %d below4g %d scanout %d\n",
+			    name, s->id, phys, (uint64_t)segLen, s->bytesPerRow,
+			    segLen >= s->allocSize, phys != 0 && end <= 0x100000000ULL,
+			    phys != 0 && phys == op2_fb_scanout_phys());
+		}
 	}
 	props->release();
 	if (ret != kIOReturnSuccess) {

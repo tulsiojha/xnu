@@ -77,6 +77,7 @@
 
 #include "OP2GPU8916.h"
 #include "OP2GPU8916Ucode.h"
+#include "OP2Surface.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
@@ -340,7 +341,7 @@ static struct {
  * executed it.
  *
  * CP_RB_CNTL's BUFSZ field is log2(ring bytes / 8), i.e. log2 of the size in
- * quadwords -- taken from our own a4xx driver (OP2GPU.cpp:461 writes
+ * quadwords -- taken from our own a4xx driver (OP2GPU.cpp:460 writes
  * "(12 & 0x3f)" for its 32 KiB ring), not from memory. NO_UPDATE (bit 27)
  * means the CP does not write RPTR back to memory, so RPTR is read from its
  * register instead of a shadow.
@@ -348,21 +349,62 @@ static struct {
  * WPTR and RPTR are in DWORDS, not bytes: OP2GPU.cpp advances fWPTR by one per
  * dword and reduces the register by OP2_GPU_RB_DWORDS.
  */
-#define A306_RB_BYTES               (32U * 1024U)
-#define A306_RB_DWORDS              (A306_RB_BYTES / 4)
-#define A306_RB_BUFSZ               (12U)   /* log2(32768 / 8) */
 /*
- * The ring the CP believes in, which is not the ring we allocated.
+ * b466 -- 64 KiB, BUFSZ 13, 16,384 dwords, and now the three constants cannot
+ * disagree: A306_RB_CP_DWORDS is derived from A306_RB_BUFSZ, so a BUFSZ that
+ * does not match A306_RB_BYTES is a one-line error rather than a silent one.
  *
- * CP_RB_CNTL.RB_BUFSZ is 12 and the field means log2(size in dwords), so the
- * CP addresses 2^12 = 4096 dwords = 16 KiB of the 32 KiB fRingVirt. b318's
- * `CNTL=0x0800000c` is where that is written down: 0x0c is the size, and the
- * top of the allocation is simply not reachable. Appending past 4096 wraps
- * inside the CP while the CPU still thinks it is writing forward, which is the
- * same class of bug as the WPTR rewind. Hence a separate constant, and the
- * bound check uses this one.
+ * b465 measured the wrap as `0.326 us x (ring dwords - wptr)` with an intercept
+ * of -38 us, i.e. zero, over walks 4,742..7,088. Doubling the ring doubles every
+ * pad, so this boot is the far end of that line: it tests the zero intercept at
+ * 3.2x the walk b465 measured. Predicted pads 16,384 - 2,996 = 13,388 and
+ * 16,384 - 1,104 = 15,280, predicted 4,364 and 4,982 us.
+ *
+ * b461's comment below is kept as the record of the arithmetic error: it wrote
+ * BUFSZ 14 for a 64 KiB allocation, which tells the CP 128 KiB.
+ *
+ * The pad does not grow with the ring, because op2_c3_ensure_room's 768-dword
+ * reserve wraps whenever `wptr + 768 > ring`. Pads stay 0..767 dwords whatever
+ * the ring size, so a bigger ring is fewer wraps at the same pad cost: 828
+ * dwords a frame, so a wrap every 9.9 frames at 8,192 and every 19.8 at 16,384.
+ * At b465's 2,111 us a frame that is +12.6 -> +6.3 us amortised.
  */
-#define A306_RB_CP_DWORDS           (1U << A306_RB_BUFSZ)
+#define A306_RB_BYTES               (64U * 1024U)
+#define A306_RB_DWORDS              (A306_RB_BYTES / 4)
+#define A306_RB_BUFSZ               (13U)   /* log2(quadwords) -> 16,384 dwords */
+/*
+ * The ring the CP believes in -- and b465 corrects it by a factor of two.
+ *
+ * CP_RB_CNTL.RB_BUFSZ is log2 of the size in QUADWORDS, not dwords. The
+ * reference driver says so in one line (OP2GPU.cpp:460, programRingBuffer):
+ *
+ *     // size = log2(quadwords); bit 27 = no RPTR shadow (read the register)
+ *     writeGPU(A4XX_CP_RB_CNTL, (12 & 0x3f) | (1U << 27));
+ *
+ * and its OP2_GPU_RB_SIZE is 32 KiB with OP2_GPU_RB_DWORDS 8192, so BUFSZ 12
+ * is 2^12 quadwords = 32 KiB = 8192 dwords.
+ *
+ *   BUFSZ 12 ->   4096 quadwords =  32768 B =  8192 dwords
+ *   BUFSZ 13 ->   8192 quadwords =  65536 B = 16384 dwords
+ *   BUFSZ 14 ->  16384 quadwords = 131072 B = 32768 dwords
+ *
+ * This constant was `1U << BUFSZ` = 4096, so the driver bounded the ring at
+ * half of what the CP addresses and wrapped at half of what it allocated.
+ * Nothing was broken by that -- wrapping early is safe -- but it doubled the
+ * wrap rate for the whole project. b465 fixed it to `1U << (BUFSZ + 1U)` and
+ * measured an 8,192-dword ring; b466 raises BUFSZ to 13 and the allocation to
+ * 64 KiB, and because the constant is now derived, the two cannot disagree.
+ *
+ * It also explains b461-b463, which were recorded as "the ring cannot grow"
+ * and were really an arithmetic error of mine: b461 allocated 64 KiB and wrote
+ * BUFSZ 14, which tells the CP 128 KiB. RPTR stopped at 16,416 dwords =
+ * 65,664 bytes, 128 bytes past the end of the allocation. The CP walked memory
+ * the CPU had never allocated. Nothing about drawState was involved.
+ *
+ * b462's finding is independent and stands: CP_RB_RPTR_WR is ignored, so
+ * op2_gpu_rewind has never rewound anything.
+ */
+#define A306_RB_CP_DWORDS           (1U << (A306_RB_BUFSZ + 1U))
 #define CP_RB_CNTL_NO_UPDATE        (1U << 27)
 
 /* PM4 type-3 headers. Same encoding as OP2GPU.h, spelled out here so this
@@ -474,12 +516,113 @@ static struct {
 #define A306_CP_QUEUE_THRESHOLDS \
 	(CP_QT_IB1(2) | CP_QT_IB2(6) | CP_QT_ST(14))
 
-/* RBBM_STATUS bits, from a3xx.xml's a3xx_rbbm_status enum: bit 0 is "always
- * on" (idle), 1..15 are block-busy, 16..21 are the AHB side of the same. */
-#define RBBM_STATUS_ALWAYS_ON       (1U << 0)
-#define RBBM_STATUS_BLOCK_MASK      0x0000fffeU
-#define RBBM_STATUS_AHB_MASK        0x003f0000U
-#define RBBM_STATUS_AHB_TXFR_ERROR  (1U << 20)
+/*
+ * RBBM_STATUS (0x0030), bit for bit from mesa 25.0.7's
+ * registers/adreno/a3xx.xml. NOT the "always on / block / AHB" grouping this
+ * file used to carry, which was wrong in a way that cost two boots of reading:
+ *
+ *   bit 0  HI_BUSY         bit 16 TSE            bit 24 SP
+ *   bit 1  CP_ME_BUSY      bit 17 RAS            bit 25 TPL1
+ *   bit 2  CP_PFP_BUSY     bit 18 RB             bit 26 MARB
+ *   bit 14 CP_NRT_BUSY     bit 19 PC_DCALL       bit 27 VSC
+ *   bit 15 VBIF_BUSY       bit 20 PC_VSD         bit 28 ARB
+ *                          bit 21 VFD            bit 29 HLSQ
+ *                          bit 22 VPC            bit 30 GPU_BUSY_NOHC
+ *                          bit 23 UCHE           bit 31 GPU_BUSY
+ *
+ * The old comment called bit 0 "always on (idle)" and bits 16..21 "the AHB
+ * side of the same". Bit 0 is HI_BUSY and bit 19 is PC_DCALL, so the F4b line
+ * printed `idle=1 ... ahb=0x08` for a GPU that was busy in its draw-call front
+ * end -- the opposite of what it said. b505 is the boot that showed it: the
+ * named set is `HI,CP_ME,CP_NRT,PC_DCALL,GPU_NOHC,GPU` with RB, SP, VSC and
+ * HLSQ all clear, i.e. a draw call that never retired and nothing downstream
+ * even working.
+ */
+#define RBBM_STATUS_HI_BUSY         (1U << 0)
+#define RBBM_STATUS_CP_ME_BUSY      (1U << 1)
+#define RBBM_STATUS_CP_PFP_BUSY     (1U << 2)
+#define RBBM_STATUS_CP_NRT_BUSY     (1U << 14)
+#define RBBM_STATUS_VBIF_BUSY       (1U << 15)
+#define RBBM_STATUS_TSE_BUSY        (1U << 16)
+#define RBBM_STATUS_RAS_BUSY        (1U << 17)
+#define RBBM_STATUS_RB_BUSY         (1U << 18)
+#define RBBM_STATUS_PC_DCALL_BUSY   (1U << 19)
+#define RBBM_STATUS_PC_VSD_BUSY     (1U << 20)
+#define RBBM_STATUS_VFD_BUSY        (1U << 21)
+#define RBBM_STATUS_VPC_BUSY        (1U << 22)
+#define RBBM_STATUS_UCHE_BUSY       (1U << 23)
+#define RBBM_STATUS_SP_BUSY         (1U << 24)
+#define RBBM_STATUS_TPL1_BUSY       (1U << 25)
+#define RBBM_STATUS_MARB_BUSY       (1U << 26)
+#define RBBM_STATUS_VSC_BUSY        (1U << 27)
+#define RBBM_STATUS_ARB_BUSY        (1U << 28)
+#define RBBM_STATUS_HLSQ_BUSY       (1U << 29)
+#define RBBM_STATUS_GPU_BUSY_NOHC   (1U << 30)
+#define RBBM_STATUS_GPU_BUSY        (1U << 31)
+
+/* The old names, pointed at what the bits actually are. */
+#define RBBM_STATUS_ALWAYS_ON       RBBM_STATUS_HI_BUSY
+#define RBBM_STATUS_AHB_TXFR_ERROR  RBBM_STATUS_PC_VSD_BUSY
+
+/*
+ * The busy set, named. A register decoded by hand is a register read wrong --
+ * twice in this file's history (0xFF0000FF "red", 0xc0080001 "busy") -- so the
+ * names come from the same table as the macros above and the line prints them.
+ */
+static const char *
+op2_rbbm_bit_name(uint32_t bit)
+{
+	static const char *const kNames[32] = {
+		"HI", "CP_ME", "CP_PFP", NULL, NULL, NULL, NULL, NULL,
+		NULL, NULL, NULL, NULL, NULL, NULL, "CP_NRT", "VBIF",
+		"TSE", "RAS", "RB", "PC_DCALL", "PC_VSD", "VFD", "VPC", "UCHE",
+		"SP", "TPL1", "MARB", "VSC", "ARB", "HLSQ", "GPU_NOHC", "GPU",
+	};
+
+	return (bit < 32U && kNames[bit] != NULL) ? kNames[bit] : "?";
+}
+
+static void
+op2_rbbm_busy_names(uint32_t st, char *buf, size_t len)
+{
+	size_t at = 0;
+	uint32_t b;
+
+	if (len == 0U) {
+		return;
+	}
+	buf[0] = '\0';
+	for (b = 0; b < 32U; b++) {
+		const char *nm;
+		size_t i;
+
+		if ((st & (1U << b)) == 0U) {
+			continue;
+		}
+		nm = op2_rbbm_bit_name(b);
+		if (at != 0U && at + 1U < len) {
+			buf[at++] = ',';
+			buf[at] = '\0';
+		}
+		for (i = 0; nm[i] != '\0' && at + 1U < len; i++) {
+			buf[at++] = nm[i];
+		}
+		buf[at] = '\0';
+	}
+	if (at == 0U && len > 5U) {
+		buf[0] = 'n'; buf[1] = 'o'; buf[2] = 'n'; buf[3] = 'e';
+		buf[4] = '\0';
+	}
+}
+
+/*
+ * b528 -- declared here because three of the eight publish sites are above its
+ * definition. The body is next to op2_gpu_ring_append, which is the function
+ * that decides whether a publish can happen at all.
+ */
+static void op2_ring_publish(volatile uint32_t *gpu, uint32_t w,
+    const char *who);
+
 
 /*
  * The 13 CP access-protection windows, verbatim from a3xx_hw_init(). Each
@@ -858,8 +1001,6 @@ static uint32_t op2_rd(volatile uint32_t *base, uint32_t byteOff);
 static void
 op2_gpu8916_read_cb(void)
 {
-	gOP2TZ.cbRan = true;
-
 	if (!gOP2TZ.secRan ||
 	    gOP2TZ.rcSec[0] != 0 || gOP2TZ.rcSec[1] != 0 ||
 	    gOP2TZ.secRet[0] != 0 || gOP2TZ.secRet[1] != 0) {
@@ -898,9 +1039,43 @@ op2_gpu8916_read_cb(void)
 		IOLog("OP2 GPU8916: at least one context is translating - the page "
 		    "tables are TZ's and C2 must learn their shape\n");
 	}
+
+	/*
+	 * Set only HERE, after the registers were actually read.
+	 *
+	 * It used to be this function's first statement, which made `cbRan`
+	 * mean "read_cb was called". Every early return above leaves
+	 * `gOP2TZ.cbSctlr` at its zero-initialised value, and zero SCTLR reads
+	 * as M=0, i.e. as BYPASS -- so a failed restore_sec_cfg produced a
+	 * confident, wrong "the GPU uses physical addresses". `cbRan` now means
+	 * "the context banks were measured", which is the only thing
+	 * ensureBypass() is entitled to trust.
+	 */
+	gOP2TZ.cbRan = true;
 }
 
 OSDefineMetaClassAndStructors(OP2GPU8916, IOService);
+
+/*
+ * One instance, published for the KMD ABI's GET_INFO. This driver is a
+ * bring-up harness with kernel-owned buffers and no userland surface; the
+ * plugin needs to know whether the ring came up and where it lives, and this
+ * is the narrowest way to tell it without exposing the privates.
+ */
+static OP2GPU8916 *gOP2GPU8916Instance;
+
+bool
+OP2GPU8916::getInfo(Info *out)
+{
+	if (out == NULL || gOP2GPU8916Instance == NULL) {
+		return false;
+	}
+	out->ringPhys  = gOP2GPU8916Instance->fRingPhys;
+	out->ringBytes = A306_RB_BYTES;
+	out->hwVersion = gOP2GPUResult.hwVersion;
+	out->ringUp    = gOP2C2.ran;
+	return true;
+}
 
 static uint32_t
 op2_rd(volatile uint32_t *base, uint32_t byteOff)
@@ -1134,9 +1309,13 @@ OP2GPU8916::reportIdentity(void)
 
 	IOLog("OP2 GPU8916: HW_VERSION=0x%08x HW_RELEASE=0x%08x HW_CONFIG=0x%08x\n",
 	    hwv, hwr, hwc);
-	IOLog("OP2 GPU8916: RBBM_STATUS=0x%08x idle=%u blockbusy=0x%04x ahb=0x%02x ahb_error=0x%08x\n",
-	    st, (st & RBBM_STATUS_ALWAYS_ON) ? 1 : 0,
-	    (st & RBBM_STATUS_BLOCK_MASK) >> 1, (st & RBBM_STATUS_AHB_MASK) >> 16, ahb);
+	{
+		char busy[160];
+
+		op2_rbbm_busy_names(st, busy, sizeof(busy));
+		IOLog("OP2 GPU8916: RBBM_STATUS=0x%08x busy %s "
+		    "ahb_error=0x%08x\n", st, busy, ahb);
+	}
 
 	/*
 	 * The device tree says qcom,chipid = 0x03000600 (a306). HW_VERSION is a
@@ -1170,10 +1349,21 @@ OP2GPU8916::softReset(void)
 
 	for (uint32_t i = 0; i < 1000; i++) {          /* 1000 x 10 us = 10 ms */
 		uint32_t st = op2_rd(fGPU, A3XX_RBBM_STATUS);
-		if (st & RBBM_STATUS_ALWAYS_ON) {
+		/*
+		 * b505 -- this tests HI_BUSY (bit 0), which is NOT "always on"
+		 * and NOT idleness; the old name was wrong and so was the log
+		 * line that called this "settled". What the loop actually
+		 * waits for is the reset's own read-back to report the block
+		 * clocked, and after a SW reset that is the condition this
+		 * port has always proceeded on. The behaviour is unchanged
+		 * deliberately -- making a load-bearing boot path stricter
+		 * without evidence is b496's mistake -- but the line no longer
+		 * claims the GPU is idle.
+		 */
+		if (st & RBBM_STATUS_HI_BUSY) {
 			gOP2GPUResult.resetIdleUs = i * 10;
 			IOLog("OP2 GPU8916: soft reset settled after %u us "
-			    "(RBBM_STATUS=0x%08x)\n", i * 10, st);
+			    "(RBBM_STATUS=0x%08x, HI_BUSY set)\n", i * 10, st);
 			return true;
 		}
 		IODelay(10);
@@ -1400,7 +1590,7 @@ OP2GPU8916::verifyBlock(void)
 	    (gOP2GPUResult.meCntlAfter & CP_ME_CNTL_HALT) ? 1 : 0,
 	    gOP2GPUResult.meStatusAfter, gOP2GPUResult.hwFault,
 	    gOP2GPUResult.protStatus);
-	IOLog("OP2 GPU8916: post-program RBBM_STATUS=0x%08x idle=%u ahb_error=0x%08x\n",
+	IOLog("OP2 GPU8916: post-program RBBM_STATUS=0x%08x hi_busy=%u ahb_error=0x%08x\n",
 	    gOP2GPUResult.status,
 	    (gOP2GPUResult.status & RBBM_STATUS_ALWAYS_ON) ? 1 : 0,
 	    gOP2GPUResult.ahbError);
@@ -1789,20 +1979,73 @@ op2_cp_me_init(volatile uint32_t *ring, uint32_t w)
  * Order matters in one place: the packet goes into the ring BEFORE the ME is
  * unhalted, so the ME can never fetch 0xaa filler as an opcode.
  */
+/*
+ * Run the SMMU context-bank measurement if it has not been run, and report
+ * whether the GPU is emitting physical addresses.
+ *
+ * Why this exists (b496): ringStart()'s precondition was "the context banks
+ * were measured and are in bypass", and the only thing that ever measured
+ * them was the TZ probe, gated on OP2_GPU_FLAG_TZ. So `op2_gpu=0x41`
+ * (probe + ring, no TZ) asked for a ring whose precondition could never be
+ * satisfied, and -- because the RING block was nested inside the TZ block --
+ * ringStart() was never even called. No line was printed. A boot was spent
+ * learning that a flag which reads `ring=1` in the log had never run.
+ *
+ * A precondition that is a measurement must be obtainable by whoever needs
+ * it, not by whoever happens to run first.
+ *
+ * Cost note: the SMMU's own clocks must be running before the read. b283
+ * stopped mid-line at exactly that point without them, so this is not
+ * defensive coding -- it is the difference between a log and a reset.
+ */
+bool
+OP2GPU8916::ensureBypass(void)
+{
+	if (gOP2TZ.cbRan) {
+		return !(gOP2TZ.cbSctlr[0] & OP2_CB_SCTLR_M) &&
+		       !(gOP2TZ.cbSctlr[1] & OP2_CB_SCTLR_M);
+	}
+
+	if (!gOP2TZ.secRan) {
+		IOLog("OP2 GPU8916 C2: measuring the context banks on demand "
+		    "(the TZ flags did not ask for it)\n");
+		op2_gpu8916_probe_tz();
+		op2_gpu8916_sec_setup();
+	}
+	if (!enableVoted(GCC_VOTED_ENABLE, GCC_SMMU_CFG_MASK,
+	    GCC_SMMU_CFG_HALT, "smmu_cfg") ||
+	    !enableVoted(GCC_VOTED_ENABLE, GCC_GFX_TCU_MASK,
+	    GCC_GFX_TCU_HALT, "gfx_tcu")) {
+		IOLog("OP2 GPU8916 C2: SMMU clocks not running - cannot "
+		    "measure the context banks\n");
+		return false;
+	}
+	op2_gpu8916_read_cb();
+
+	return !(gOP2TZ.cbSctlr[0] & OP2_CB_SCTLR_M) &&
+	       !(gOP2TZ.cbSctlr[1] & OP2_CB_SCTLR_M);
+}
+
 bool
 OP2GPU8916::ringStart(void)
 {
-	gOP2C2.ran = true;
+	/*
+	 * Idempotent. Two callers now: the boot flag, and fillSurface()'s lazy
+	 * start. A second call must not reallocate a ring the CP is reading.
+	 */
+	if (gOP2C2.ran) {
+		return true;
+	}
 
 	/*
-	 * Precondition, checked rather than assumed: with a context bank
+	 * Precondition, MEASURED rather than assumed: with a context bank
 	 * translating, the addresses below would be read as iovas and the CP
 	 * would fault on its very first fetch -- which looks exactly like a
-	 * bad packet. Refusing here keeps the two failures distinguishable.
+	 * bad packet. Refusing here keeps the two failures distinguishable,
+	 * and ensureBypass() obtains the measurement instead of demanding
+	 * that some other flag already did.
 	 */
-	if (!gOP2TZ.cbRan ||
-	    (gOP2TZ.cbSctlr[0] & OP2_CB_SCTLR_M) ||
-	    (gOP2TZ.cbSctlr[1] & OP2_CB_SCTLR_M)) {
+	if (!ensureBypass()) {
 		IOLog("OP2 GPU8916 C2: contexts are not in bypass (cbRan=%u "
 		    "sctlr0=0x%08x sctlr1=0x%08x) - NOT starting the ring\n",
 		    gOP2TZ.cbRan ? 1 : 0, gOP2TZ.cbSctlr[0], gOP2TZ.cbSctlr[1]);
@@ -1967,6 +2210,24 @@ OP2GPU8916::ringStart(void)
 	/* Publish both packets, then let the ME run: 5 dwords. */
 	op2_wr(fGPU, AXXX_CP_RB_WPTR, 5);
 	gOP2C2.wptr = op2_rd(fGPU, AXXX_CP_RB_WPTR);
+
+	/*
+	 * From here the ring is PROGRAMMED: RB_BASE and RB_CNTL name it, the
+	 * WPTR names its end, and appending to it is safe. This is the only
+	 * point at which `ran` may become true.
+	 *
+	 * b496 set it as ringStart()'s FIRST statement, before the
+	 * precondition and before the allocation, so `ringUp=1` and
+	 * fillSurface()'s gate both read true for a ring that did not exist --
+	 * the next submit would have dereferenced a NULL fRingVirt. That is a
+	 * latent kernel NULL write, not just a misleading number.
+	 *
+	 * "Programmed" and "proved" are different questions: `ran` answers the
+	 * first, and the fences answer the second.
+	 */
+	gOP2C2.ran = true;
+	IOLog("OP2 GPU8916 C2: ring PROGRAMMED (0x%08x %u B) - a submit is "
+	    "safe from here\n", gOP2C2.ringPhys, A306_RB_BYTES);
 
 	/*
 	 * Unhalt by writing a plain 0, NOT a masked clear.
@@ -2195,6 +2456,19 @@ OP2GPU8916::ringStart(void)
 #define CP_STATE_TYPE_CONSTANTS     1U
 #define CP_STATE_BLOCK_VS           4U   /* SB_VERT_SHADER */
 #define CP_STATE_BLOCK_FS           6U   /* SB_FRAG_SHADER */
+/*
+ * b472 -- the two blocks the texture descriptors live in. adreno_pm4.xml's
+ * a3xx CP_LOAD_STATE enum, in full, because it is the only place the whole
+ * numbering appears in one piece:
+ *
+ *   SB_VERT_TEX 0   SB_VERT_MIPADDR 1   SB_FRAG_TEX 2   SB_FRAG_MIPADDR 3
+ *   SB_VERT_SHADER 4   SB_GEOM_SHADER 5   SB_FRAG_SHADER 6   SB_COMPUTE 7
+ *
+ * Note that this independently confirms CP_STATE_BLOCK_VS 4 and
+ * CP_STATE_BLOCK_FS 6 above, which were arrived at by measurement.
+ */
+#define CP_STATE_BLOCK_FS_TEX       2U   /* SB_FRAG_TEX      */
+#define CP_STATE_BLOCK_FS_MIPADDR   3U   /* SB_FRAG_MIPADDR  */
 
 #define A306_S2_BASE                0xc3b20000U
 #define A306_S2_ALIVE               (A306_S2_BASE + 1U)  /* before the pipe */
@@ -2261,8 +2535,26 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * bitset types). Named so the values below can be read rather than decoded:
  *
  *   threadsize  TWO_QUADS = 0, FOUR_QUADS = 1
- *   threadmode  MULTI = 0      instrbuffermode  BUFFER = 0, CACHE = 1
+ *   threadmode  MULTI = 0      instrbuffermode  CACHE = 0, BUFFER = 1
  *   regid 63    the "no register" sentinel ir3 uses (regid(63, 0))
+ *
+ * b520 -- THIS LINE HAD THE TWO BUFFER MODES THE WRONG WAY ROUND, from b405
+ * until now. adreno_common.xml, enum a3xx_instrbuffermode:
+ *
+ *     <value value="0" name="CACHE"/>   <value value="1" name="BUFFER"/>
+ *
+ * and its doc block is the part that matters:
+ *
+ *     BUFFER => execute out of state memory
+ *     CACHE  => use available state memory as local cache
+ *     NOTE that when CACHE mode, also set CACHEINVALID flag!
+ *
+ * So the 1U << 1 this file writes everywhere is BUFFER, which is what the
+ * comments said even while the table above said otherwise -- and BUFFER means
+ * the SP executes out of state memory at OBJ_START, not out of a copy. The
+ * table was the thing that was wrong; no value written by this driver ever
+ * depended on it (b405 read "CACHE" off the table and wrote bit 1 clear, which
+ * is CACHE by the enum, so its arm was the mode it meant to test).
  */
 #define A306_HLSQ0  ((1U << 4) | (1U << 6) | (1U << 9) | (1U << 29))
 /*
@@ -2324,6 +2616,186 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
 #define A306_HLSQ2  ((63U << 2) | (31U << 26))
 #define A306_HLSQ3  (63U | (63U << 8) | (63U << 16) | (63U << 24))
 #define A306_INSTRLEN   5U      /* instructions in kIr3CopyConst          */
+/*
+ * b544 -- THE FRAGMENT STAGE'S INSTRUCTION COUNT, AS A KNOB.
+ *
+ * b543 varied the program's BYTES in every copy the driver writes -- page,
+ * block-6 upload, bind upload -- and the output did not move: R stayed 0xbf
+ * (c0.z) on all 15 judged arms, including the arms that put 0.5 in each copy
+ * in turn. Constants still arrive (b542), so SOMETHING is executing; it is
+ * just not at any address or in any copy this driver names.
+ *
+ * So this boot stops writing programs and asks a different question: does the
+ * count in SP_FS_LENGTH_REG govern how much of whatever executes? 1 means the
+ * SP may run the FIRST instruction and no more. If that changes the output,
+ * the register is live, and the executing program is bounded by something we
+ * control -- which locates it without needing to know its address. If it is
+ * inert too, then no FS state this driver writes governs the fragment stage,
+ * and the box is being drawn by a submission we have not found.
+ *
+ * ONE REGISTER. FS_CTRL0's own SHADERLENGTH field stays at A306_INSTRLEN, so
+ * this is a test of SP_FS_LENGTH_REG and not of the pair. The VS length is
+ * untouched. The program bytes are b543's, unchanged.
+ *
+ * WHY 1 AND NOT 4: truncating only the `end` (length 4) leaves every register
+ * write intact and would produce the SAME output whether the register were
+ * live or not -- a test that cannot fail is not a test. Length 1 removes three
+ * of the four moves, so a live register MUST change what lands.
+ */
+#define A306_FS_LEN_NOW 5U      /* b545 restores 5: b544 ran 1 and was inert */
+/*
+ * b545 -- THE OFFSET, NOT THE BYTES AND NOT THE COUNT.
+ *
+ * b544 set SP_FS_LENGTH_REG to 1 and the box did not move: R stayed 0xbf
+ * (c0.z) and A stayed 0xff on every pixel. b543 changed the program in all
+ * three copies and it did not move either. What both boots DO show is
+ * narrower than "nothing runs":
+ *
+ *   r0.z <- c0.z   lands      (R = 0xbf)
+ *   r0.w <- c1.x   lands      (A = 0xff)
+ *   r0.x <- 1.0    never lands (B = 0x00)
+ *   r0.y <- 1.0    never lands (G is per-pixel garbage, 00/ff)
+ *
+ * That is instructions 2 and 3 of kIr3FsProbe and NOT its instructions 0 and
+ * 1. The program starts at +984 and OBJ_OFFSET says 123 -- so if the SP
+ * actually fetches two instructions further in (+1000), it executes exactly
+ * instructions 2, 3 and `end`, which is the measurement, and it would explain
+ * every null in b543 at once: the bytes we changed at +1000 were changed in a
+ * page the SP was not reading from that address.
+ *
+ * So: declare the program two instructions EARLIER, so that a fetch that
+ * starts two in lands on instruction 0. One variable -- the offset. The
+ * program is b543's, the constants are b542's, and the count is back to 5.
+ *
+ * PREDICTION. If the fetch was starting two in, all four moves now execute:
+ * r0 = (1.0, 1.0, c0.z, c1.x) -> B=ff G=ff R=bf A=ff = 0xffbfffff, a near-white
+ * box. NOT 0xffffffff: R is c0.z = 0.75 = 0xbf, not 1.0. (An earlier draft of
+ * this comment said 0xffffffff and the synthetic verdict test caught it.) If it
+ * does not move at all, the offset is not the cause, the page is not the
+ * source, and the immediate form becomes the remaining explanation.
+ */
+#define A306_FS_OFF_SHIFT_B545 2U
+/*
+ * b546 -- THE SAME TWO-INSTRUCTION SHIFT, APPLIED TO THE CONTENT INSTEAD OF
+ * TO THE DECLARATION, AND THE FIRST BOOT DERIVED FROM THE VENDORED REFERENCE
+ * RATHER THAN FROM THIS DRIVER'S OWN BEHAVIOUR.
+ *
+ * b545 moved the DECLARED offset (SP_FS_OBJ_OFFSET.SHADEROBJOFFSET 123 -> 121)
+ * and nothing moved. Its note concluded "the offset is not the cause". The
+ * reference says the offset has two fields and b545 moved the wrong one:
+ *
+ *   ref/mesa-22.3.6/a3xx.xml:1284  FIRSTEXECINSTROFFSET  bits 0:15
+ *   ref/mesa-22.3.6/a3xx.xml:1291  CONSTOBJECTOFFSET     bits 16:24
+ *   ref/mesa-22.3.6/a3xx.xml:1292  SHADEROBJOFFSET       bits 25:31
+ *
+ * FIRSTEXECINSTROFFSET is the ENTRY POINT -- "start executing here" -- and
+ * this driver has written 0 there since b343 and has never varied it.
+ * SHADEROBJOFFSET is where the object sits, which is what b545 moved. A fetch
+ * that starts two instructions late is expressed by the first field, not the
+ * second, so b545 did not test the thing it was built to test.
+ *
+ * AND THE ARITHMETIC NOW NAMES THE PROGRAM. kIr3CopyConst (line 2950) is four
+ * movs and an end:
+ *
+ *   instr 0   r0.x <- c0.x      B = 0x3f
+ *   instr 1   r0.y <- c0.y      G = 0x7f
+ *   instr 2   r0.z <- c0.z      R = 0xbf
+ *   instr 3   r0.w <- c0.w      A = 0xff
+ *   instr 4   end
+ *
+ * Entered at instruction 2 it writes r0.z and r0.w and NOTHING ELSE: R = 0xbf,
+ * A = 0xff, B = 0x00, G unwritten. That is byte for byte the output of every
+ * boot since b542 -- `0xffbf??00`, R = c0.z on three separate points (b541,
+ * b542, arm 6), A on a constant, B always 00, G the per-pixel 00/ff
+ * patchwork. It is also why 0x3f and 0x7f (c0.x, c0.y) appear NOWHERE in any
+ * histogram this project has taken: instructions 0 and 1 have never executed.
+ * (A = c0.w or c1.x is still not separated -- the two have been equal in every
+ * sample -- and CopyConst reads c0.w, which is consistent.)
+ *
+ * WHY THAT IS THE VERTEX PROGRAM. kIr3CopyConst is what drawPrepare() writes
+ * at offset 0 of the SHARED page for the VS, and the only way the FS reaches
+ * that page is the defect b543 found: op2_c3_shader_bind hard-codes
+ * fsObjStart = shaderPhys and overwrites the FS's own pointer. So the FS has
+ * been executing the VS's program, two instructions in, and every copy b543
+ * rewrote (the FS page, the block-6 upload, the bind upload) was a copy
+ * nobody reads.
+ *
+ * WHAT CHANGES -- ONE NUMBER. Both page copies are written 16 bytes further
+ * in and NOT at offset 0. Every register, every length, every upload and
+ * every declared offset is untouched, so this is not b545 repeated: b545 moved
+ * the declaration and left the bytes where they were, and this moves the bytes
+ * and leaves the declaration alone. The two are different variables and the
+ * first is now measured.
+ *
+ * PREDICTION, and each outcome names a different world:
+ *
+ *   uniform 0xffbf7f3f   the bytes ran and the fetch starts +16 bytes past the
+ *                        declared start. R=bf G=7f B=3f A=ff is CopyConst
+ *                        executing all four movs, and the patchwork in G/B
+ *                        disappearing is the proof r0.x and r0.y are written
+ *                        at last. F4b-2a then closes by declaring that start.
+ *   R=0x3f, A=0x7f       the FS page is the program, not the shared one: its
+ *                        copy is kIr3FsProbeXY, whose tail reads c0.x/c0.y.
+ *   unchanged 0xffbf??00 the shift is inert too, the +2 is not an address
+ *                        offset, and FIRSTEXECINSTROFFSET becomes the knob.
+ *   black / 0x00000000   the SP does read the +0 slot and we just moved the
+ *                        program out from under it -- which would mean the
+ *                        address IS +0 and the +2 is not a fetch offset at all.
+ */
+#define A306_PROG_SHIFT_B546 16U
+/*
+ * b547 -- THE COMPENSATION MOVES FROM THE ADDRESS INTO THE BYTES.
+ *
+ * b546 moved the program 16 bytes further into the page and the picture MOVED
+ * for the first time since b542: dword 0 went 0xffbfff00 -> 0xffbfffff on all
+ * 120 arm samples, and 61% of the sampled box became values the histogram does
+ * not enumerate -- on screen blue, pink, green, yellow and red, identical on
+ * all 9 passes. All 120 arms still agreed, so the NAME still does not select.
+ *
+ * But b546 has a confound that can be seen without booting it again: it left
+ * offset 0 holding whatever was there before, so "the box changed" cannot be
+ * separated from "we deleted the program from the address the SP reads". The
+ * movement is real; its cause is not named.
+ *
+ * So this boot compensates in the BYTES and leaves the ADDRESS at 0, which is
+ * b545's placement -- the last one whose behaviour is known. The program gets
+ * two leading nops, and the two instructions it is worth watching are now the
+ * only ones that write a channel this project has never seen:
+ *
+ *   instr 0   nop
+ *   instr 1   nop
+ *   instr 2   mov r0.x <- c0.x      B = 0x3f   <- never appeared, any table
+ *   instr 3   mov r0.y <- c0.y      G = 0x7f   <- never appeared, any table
+ *   instr 4   end
+ *
+ * The length stays A306_INSTRLEN = 5, so SP_FS_LENGTH_REG, SP_FS_CTRL_REG0's
+ * LENGTH, the HLSQ INSTRLENGTH and every packet length are untouched. One
+ * variable: the bytes.
+ *
+ * WHY THIS DISCRIMINATES WITHOUT KNOWING THE OFFSET. If the fetch starts at
+ * the declared start, the SP executes nop, nop, mov, mov, end. If it starts
+ * two instructions in, it executes mov, mov, end. BOTH give B=0x3f and G=0x7f.
+ * The boot therefore does not depend on the offset being 16 -- it only asks
+ * whether the bytes we write are the bytes that run, which is the question
+ * F4b-2a has been unable to answer for 33 rounds.
+ *
+ *   B=3f G=7f uniform   the bytes ARE the program. R and A are then unwritten
+ *                       and will read as a multi-valued patchwork: that is
+ *                       expected, not a failure, and it is the mirror image of
+ *                       b542's patchwork in G and B.
+ *   unchanged 0xffbf??00 the pad is inert like everything else, and the FS is
+ *                       not executing any copy this driver writes -- it is
+ *                       reading the VS's kIr3CopyConst, as the arithmetic of
+ *                       b546 suggested.
+ *   anything else       name every value with its count before concluding.
+ *
+ * KNOWN AND ACCEPTED: the same program goes to the shared page, which is the
+ * VERTEX program, so the clip position becomes (c0.x, c0.y, ?, ?) = (0.25,
+ * 0.5) and the box may move or shrink. That is b516 arm 4's predicted
+ * signature and it is a second, independent confirmation if it happens -- the
+ * geometry moving proves the VS is reading the same page.
+ */
+#define A306_PROG_SHIFT_B547 0U     /* compensation is in the BYTES, not the address */
 #define A306_CONSTLEN   4U      /* vec4 constants uploaded per stage      */
 /*
  * b404 -- CONSTFOOTPRINT IS constlen + 1, WHICH IS WHAT fd3 WRITES.
@@ -2526,6 +2998,39 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * So the two are derived from one define. A const-fill decode delivers one
  * component and says 1; a real float32x2 fetch delivers two and says 2.
  */
+/*
+ * b503 -- OFF, and this is a bisection rather than a preference.
+ *
+ * b502's control proved the draw hangs wherever it is pointed: the same
+ * 138-dword stream into a 16 KB page the driver owns, prefilled 0xcdcdcdcd,
+ * returned `fences 3/4 changed 0/4096 first 0xcdcdcdcd` -- F0/F1/F2 landed,
+ * F3 (behind CP_WAIT_FOR_IDLE) did not, no fault, CP unhalted. So the fault is
+ * in the draw and not in surface 2, which had never been tested.
+ *
+ * The next split is the vertex data. With the fetch ON the SP takes x and y
+ * from the buffer through VFD_DECODE; if the decode is misconfigured the
+ * positions are not the floats that were written, and a rasteriser handed a
+ * NaN or an out-of-range position is the classic way to hang a pipe without
+ * faulting it. With the fetch OFF the SP takes the position from c0, a
+ * constant this driver has been writing since b325, and the VFD is out of the
+ * question entirely.
+ *
+ * Every dependent field moves with this one (A306_VS_TOTAL_IN, the program,
+ * the fetch address, VFD_CTL0 and the decode), so it is a whole coherent
+ * configuration and not a single register poked in isolation.
+ *
+ *   control retires, pixels appear   the vertex fetch or decode is the hang
+ *   control still 3/4                the vertex path is exonerated and the
+ *                                    fault is in the state group or the draw
+ *
+ * b503's ANSWER was the second: byte-identical stream (start=6245 w=138) and
+ * byte-identical outcome (3/4) with the fetch off. The vertex path is
+ * exonerated, so this is restored to b380's value. That matters because b508
+ * is trying to REPRODUCE b380 -- the only boot in this project's history that
+ * ever produced fragments -- and a bisection flag left flipped is exactly the
+ * kind of unrecorded difference that makes a reproduction attempt fail for a
+ * reason that has nothing to do with the hypothesis.
+ */
 #define A306_D4_VS_FETCH 1
 #define A306_VS_TOTAL_IN (A306_D4_VS_FETCH ? 2U : 1U)
 /*
@@ -2658,6 +3163,876 @@ static const uint32_t kIr3MovOne[10] = {
 };
 
 /*
+ * b514 -- F4b-2a. kIr3MovOne with exactly ONE dword changed per instruction:
+ * the f32 immediate 0x3f800000 (1.0) becomes 0x3f000000 (0.5).
+ *
+ * Same length, same opcodes, same swizzles, same registers. So when the two
+ * entries of kOp2FsProgs produce different pixels, the program is the only
+ * thing that can explain it -- not a length, not an offset, not a register, not
+ * a constant file. RGBA8 of (0.5,0.5,0.5,0.5) is 0x80808080 under every channel
+ * order, exactly as 1.0 is 0xffffffff, so the prediction does not depend on any
+ * of the things that are still unknown about this pipe.
+ */
+static const uint32_t kIr3MovHalf[10] = {
+	0x3f000000U, 0x20444000U,   /* mov.f32f32 r0.x, 0.5 */
+	0x3f000000U, 0x20444001U,   /* mov.f32f32 r0.y, 0.5 */
+	0x3f000000U, 0x20444002U,   /* mov.f32f32 r0.z, 0.5 */
+	0x3f000000U, 0x20444003U,   /* mov.f32f32 r0.w, 0.5 */
+	0x00000000U, 0x03000000U,   /* end                  */
+};
+
+/*
+ * b519 -- A THIRD value, for the reason arm 9 would otherwise be unfalsifiable.
+ *
+ * 0.25 is 0x3e800000, and RGBA8 of it is 0x40 in every channel, so the dword is
+ * 0x40404040 under every channel order -- the same property 1.0 and 0.5 have.
+ *
+ * It exists because the program that is ALREADY RUNNING produces 0xffffffff.
+ * A control arm that expects 0xffffffff can pass without anything having
+ * happened; a control arm that expects 0x40404040 cannot. This is b514's lesson
+ * ("a test that can pass without the thing it tests happening is not a test")
+ * applied to the control rather than to the measurement.
+ */
+static const uint32_t kIr3MovQuarter[10] = {
+	0x3e800000U, 0x20444000U,   /* mov.f32f32 r0.x, 0.25 */
+	0x3e800000U, 0x20444001U,   /* mov.f32f32 r0.y, 0.25 */
+	0x3e800000U, 0x20444002U,   /* mov.f32f32 r0.z, 0.25 */
+	0x3e800000U, 0x20444003U,   /* mov.f32f32 r0.w, 0.25 */
+	0x00000000U, 0x03000000U,   /* end                   */
+};
+
+/*
+ * b555 -- A FOURTH VALUE, FOR THE SECOND PAGE.
+ *
+ * F4b-2a is closed on mechanism (b554) and open on SCOPE: the SP takes one
+ * fragment program per boot. The question is whether that is a property of the
+ * part or an artefact of every experiment having rewritten ONE address.
+ *
+ * To answer it the second page needs a program whose output this series has
+ * never measured, or the answer could be inherited. 0.125 is 0x3e000000 and
+ * stores as 0x20 per channel under the rounding rule b550 measured (0.25 ->
+ * 0x40, 0.5 -> 0x80: round, not truncate). Neither 0x20202020 nor 0x1f1f1f1f
+ * has appeared in any table since b514.
+ *
+ * Same ten dwords, same five instructions, same registers: no length, offset,
+ * footprint or constant register moves, so the address is the only variable.
+ */
+static const uint32_t kIr3MovEighth[10] = {
+	0x3e000000U, 0x20444000U,   /* mov.f32f32 r0.x, 0.125 */
+	0x3e000000U, 0x20444001U,   /* mov.f32f32 r0.y, 0.125 */
+	0x3e000000U, 0x20444002U,   /* mov.f32f32 r0.z, 0.125 */
+	0x3e000000U, 0x20444003U,   /* mov.f32f32 r0.w, 0.125 */
+	0x00000000U, 0x03000000U,   /* end                    */
+};
+
+/*
+ * THE NAME TABLE -- what makes the draw per-NAME rather than per-index.
+ *
+ * The key is the string QuartzCore asked for (b494's display list), the value is
+ * the program that runs and `expect`, the dword it must produce. `expect` is a
+ * prediction checked against the read-back, so a program that is placed in the
+ * page but never executed cannot pass by finding the right colour already there.
+ */
+struct op2_fs_prog {
+	const char *name;
+	const uint32_t *prog;
+	uint32_t expect;
+};
+static const struct op2_fs_prog kOp2FsProgs[] = {
+	{ "ca_uber_fragment_lp0_cp0_fo0", kIr3MovOne,     0xffffffffU },
+	{ "ca_uber_fragment_lp0_cp0_fo1", kIr3MovHalf,    0x80808080U },
+	{ "ca_uber_fragment_lp0_cp0_fo2", kIr3MovQuarter, 0x40404040U },
+};
+#define OP2_FS_PROG_COUNT (sizeof(kOp2FsProgs) / sizeof(kOp2FsProgs[0]))
+/* Which entry drawPrepare() places at the FS offset. 0 is the old behaviour. */
+/*
+ * b553 -- THE ONE CONSTANT THAT DECIDES THE WHOLE BOOT.
+ *
+ * b552 proved the program is latched by the FIRST DRAW of the boot, not by
+ * the init bind: sixty-five draws fetched index 0's program before the bind
+ * could name anything, and deferring the bind to draw 66 changed nothing.
+ * The first draw is the driver's own fill, which happens before QuartzCore
+ * names its fragment shader -- so at the moment the program is decided there
+ * is no name in the system to select it.
+ *
+ * That leaves one question this boot can answer on its own: is the page's
+ * content AT THAT FIRST DRAW what runs? Everything else stays as b552 left
+ * it -- the deferral, the register, the page, the offset, the arms. The only
+ * change is this initialiser, 0 -> 2.
+ *
+ * PREDICTION. Index 2 is kIr3MovQuarter: 0.25 in all four channels, entry 0
+ * (b551), so the box becomes 0x40404040 -- a dword that has appeared NOWHERE
+ * in this series (not 0xffffffff, not 0x00008040, not 0x80808080). If it
+ * appears, "the page content at the first draw is what runs" is proved with a
+ * third colour and the remaining gap is purely that no name exists that early.
+ * If it does not, then nothing about the bind's timing can ever matter and
+ * F4b-2a's second half has to be answered architecturally.
+ *
+ * Note the deferred bind still writes fo1's program at draw 66. A box of
+ * 0x80808080 would therefore say the bind DID take effect and b552 was wrong;
+ * 0x40404040 says the latch really is the first draw.
+ */
+static uint32_t gOP2FsProg = 2U;
+
+/*
+ * b515 -- which COPY of the fragment program carries the selection.
+ *
+ *   0  the page at offset 984   (b514's arm; the SP did not execute it)
+ *   1  the block-6 upload       (CP_LOAD_STATE, type SHADER)
+ *   2  both
+ *
+ * The driver has written both copies since b343 -- the page from
+ * drawPrepare() and the upload from the stream builder -- and no boot has ever
+ * made them disagree in a way that could be read, because they have always held
+ * the same bytes. b514 made them disagree and the answer was still 0xffffffff,
+ * so one of them is not executed. This knob is how the next boot says which.
+ */
+static uint32_t gOP2FsWhere;
+
+/*
+ * b516 -- the FS's OWN page, for arm 3.
+ *
+ * b515 showed the FS executes neither copy the driver writes: with 0.5 in the
+ * page at 984 AND in the block-6 upload, a full-surface control still produced
+ * 1.0. So the address the FS reads is not OBJ_START + 984, whatever the
+ * SP_FS_OBJ_OFFSET field says -- and that field was decoded by hand, which this
+ * project has already paid for once.
+ *
+ * Arm 3 removes the field from the question: a second page, the program at
+ * OFFSET 0 of it, FS OBJ_OFFSET 0, FS OBJ_START = this page. If the box turns
+ * grey, the FS reads OBJ_START + OBJ_OFFSET and OBJ_OFFSET was the defect. If it
+ * stays white, the FS is reading the shared page regardless and the next
+ * question is the instruction-buffer mode.
+ */
+static void    *gOP2FsPageVirt;
+static uint64_t gOP2FsPagePhys;
+
+/* Set by the KMD before a SHADED draw: prefill the measured window first. */
+static bool gOP2FsArm;
+
+/*
+ * b552 -- HAS A NAME EVER BEEN SELECTED, AND HOW LONG DID THE BIND WAIT?
+ *
+ * b551 proved the name reaches the kernel (prog 1 for fourteen arms, prog 2
+ * for where 9) and that it arrives TOO LATE: the init bind had already named
+ * a page whose content was written before any name existed, and the SP took
+ * that program and never looked again. So the bind has to wait for a name.
+ *
+ * gOP2FsNamed latches on the first successful op2_c3_fs_select(). gOP2WaitN
+ * counts the draws that reached drawInto before that, so the capture can say
+ * the bind really did wait rather than that it happened to run late.
+ */
+static bool gOP2FsNamed;
+static uint32_t gOP2WaitN;
+
+/*
+ * b552 -- the FS page's VIRTUAL address, so the deferred bind can put the
+ * named program on the page immediately before it declares that page. The
+ * physical address alone cannot be written through.
+ */
+static void *gOP2ShaderFsVirt;
+
+/*
+ * b555 -- THE SECOND PAGE, AND THE FLIP.
+ *
+ * F4b-2a's mechanism is closed: the name selects the program (b554), the
+ * program is taken once by the first draw (b552), and what it takes is the
+ * page's content at that draw (b553). What is NOT established is whether
+ * "once" means once per BOOT or once per ADDRESS.
+ *
+ * MOST of the address question was already answered, and this boot must not
+ * pretend otherwise. b554's arms 5, 7, 8, 9 and 10-13 each emit a two-register
+ * re-bind inside the drawing submission that names arm 3's page -- a second
+ * physical address, logged 128 times as `objstart 0xb2d10000` -- and arm 9's
+ * copy of it held fo2's program (0.25) while the arm drew fo1's 0.5. So "a
+ * different page, holding a different program, declared in the drawing
+ * submission" has been measured and did not move the output.
+ *
+ * What b554's re-bind could NOT separate is WHERE in the submission the
+ * declaration lands. That re-bind is emitted AFTER drawPrepare() has already
+ * written SP_FS_OBJ_START = page A, so a fetch latched at the state block's
+ * commit would never see it -- and an in-draw bind is also the shape b520
+ * found wedges this CP. Two instruments are therefore still untested:
+ *
+ *   - a bind in a submission OF ITS OWN (which retires 4/4, b537/b539/b552)
+ *     naming a DIFFERENT page -- b552's named the same page A;
+ *   - the drawing submission's own state block declaring that page, rather
+ *     than a re-bind bolted on after it.
+ *
+ * b555 issues both, and it also makes the comparison PAIRED: the flip happens
+ * at a known arm draw, so every arm has samples on each side of it in the same
+ * boot, and no boot-to-boot variation can explain a difference.
+ *
+ * RESULT (b555, measured). Page B was put in force at arm draw 61 by a bind of
+ * its own that retired 4/4, and carried by the eight slots whose re-bind
+ * declares OBJ_START (64 lines after the flip, all 0x91b32000); the seven slots
+ * that write no OBJ_START inherit that bind, so page B was in force for every
+ * post-flip draw. All 60 still drew 0x80808080. With b554's arms 5-13 (page C,
+ * arm 9 with fo2's program) that is three addresses after the first fetch and
+ * not one dword moved: the address does not reach the SP. The latch is per
+ * BOOT, a property of the part. What is left is structural -- a second pipe or
+ * context, or a re-init -- not another register.
+ *
+ * The stateProbe() write below was made flip-aware too and its line never
+ * printed, because stateProbe() is the F4b-1 probe and is NOT in the path the
+ * sweep draws through. It is kept because it is correct if that path ever
+ * draws, and this note is here so nobody reads its silence as a failure.
+ *
+ * The flip point is 60 arm draws: the sweep is 8 passes of 15 drawing slots
+ * (slot 14 is the guard and is refused before it draws), so 60 is exactly the
+ * boundary between pass 4 and pass 5. That gives four samples of every arm on
+ * each side and makes the comparison PAIRED -- arm by arm, before against
+ * after -- which is the only form that controls for arms that legitimately
+ * differ (arm 6's zero constant block, arm 9's fo2 name).
+ */
+static void    *gOP2FsAltVirt;
+static uint64_t gOP2FsAltPhys;
+static bool     gOP2FsAltOn;        /* the drawing submission declares B   */
+static bool     gOP2FsFlipPending;  /* the bind of its own is still owed   */
+static uint32_t gOP2FsAltLogged;    /* the per-draw declaration, said once */
+static uint32_t gOP2FsAltRefused;   /* the flip declined, and why, once    */
+static uint32_t gOP2ArmN;           /* SUB_SHADED submissions this boot    */
+/* The address op2_c3_shader_bind() declares; 0 means "the FS page". */
+static uint32_t gOP2FsDeclStart;
+
+/*
+ * b556 -- THE ONE DOCUMENTED INVALIDATION THE PORT HAS NEVER SET.
+ *
+ * b555 put three different physical addresses in front of the fragment stage
+ * after its first fetch -- page A with new bytes, page C with fo2's program,
+ * page B with 0.125 -- and the read-back did not move by one dword. The
+ * conclusion drawn there was "the latch is per boot, a property of the part".
+ *
+ * That conclusion has a hole in it, and the reference is what shows the hole:
+ * fd3 changes fragment programs between draws as a matter of course (one
+ * fd3_program_emit per draw, one SP_FS_OBJ_START reloc per program), so on
+ * real a3xx silicon this is not a per-boot property. What this port has never
+ * written is the bit the register database says exists for exactly this:
+ *
+ *   adreno_common.xml, enum a3xx_instrbuffermode:
+ *       BUFFER => execute out of state memory
+ *       CACHE  => use available state memory as local cache
+ *       NOTE that when CACHE mode, also set CACHEINVALID flag!
+ *
+ * a3xx.xml SP_FS_CTRL_REG0 bit 1 = INSTRBUFFERMODE, bit 2 = CACHEINVALID.
+ * This file has written bit 1 set and bit 2 clear since b343 -- BUFFER, no
+ * invalidation -- and b405's CACHE arm cleared bit 1 WITHOUT setting bit 2,
+ * which is the half of the pair the note warns about. So "the fetch is cached
+ * and nothing clears it" has been measured only for a configuration in which
+ * nothing ever asked for the cache to be cleared.
+ *
+ * b556 is that bit. From the flip onwards every write of SP_FS_CTRL_REG0 --
+ * stateProbe()'s and the bind's -- carries CACHE (bit 1 clear) +
+ * CACHEINVALID (bit 2 set), while OBJ_START names page B holding 0.125. One
+ * variable against b555, which is the control: b555 already showed that page B
+ * alone changes nothing, so a movement here is the mode bits.
+ *
+ * IN THE ARM SWEEP ONLY THE BIND'S WRITE IS REACHED, and b556 measured that
+ * rather than assuming it: stateProbe() is the F4b-1 probe, the sweep does not
+ * draw through it, and its `b555 DECL page B` line has never printed in any
+ * boot. The readback after the flip bind (0x05340414) is therefore the proof
+ * that the pair reached the SP, and it is the only writer the verdict may
+ * name. drawPrepare() does not write this register at all -- the mode a draw
+ * executes under is whatever the last bind left, which is why one bind at the
+ * flip governs every later arm.
+ *
+ * The three outcomes are all answers:
+ *   20202020 / 1f1f1f1f  the SP refetched from page B -- the latch is the
+ *                        instruction cache, not the boot, and a driver CAN
+ *                        change fragment programs mid-run.
+ *   80808080             the invalidation did not reach the fetch either, and
+ *                        "one program per boot" survives its last documented
+ *                        counter-example.
+ *   anything else        name it before concluding; the readback line says
+ *                        whether the bits landed in the register at all.
+ */
+static bool gOP2FsCacheInv;
+
+/*
+ * b557 -- the rewrite latch. Set with the flip; it also serves as "this boot
+ * has already fired", because b557 does NOT set gOP2FsAltOn: the declared
+ * address stays page A and only the bytes under it change. The flip bind
+ * reads it to decide which address to declare.
+ */
+static bool gOP2FsRewrite;
+
+/*
+ * The two mode bits, in one place, so the per-draw write and the bind cannot
+ * disagree about them. BUFFER (bit 1) is the value every round before b556
+ * wrote; CACHE (bit 1 clear) with CACHEINVALID (bit 2) is the reference's
+ * documented pair for a program the SP must fetch rather than copy.
+ */
+static uint32_t
+op2_fs_ctrl0_mode(void)
+{
+	return gOP2FsCacheInv ? ((0U << 1) | (1U << 2)) : ((1U << 1) | (0U << 2));
+}
+
+/*
+ * b558 -- THE SAME QUESTION FOR THE VERTEX STAGE.
+ *
+ * SP_VS_CTRL_REG0 (0x22c4) carries the same pair as its FS twin (a3xx.xml
+ * bits 1 and 2, INSTRBUFFERMODE and CACHEINVALID), and this port has written
+ * BUFFER with no invalidation there since b343 as well. b556/b557 settled the
+ * fragment stage; nothing says the vertex stage shares the mechanism, and a
+ * real pipeline needs per-draw vertex programs for the same reason it needs
+ * per-draw fragment ones.
+ *
+ * The instrument is different and it is already measured: A306_D4_VS_FETCH is
+ * 1, so the vertex stage runs kIr3FetchVertex and the geometry comes from the
+ * fetched vertex. b547 and b548 both put kIr3CopyConst on that page by
+ * accident and both measured the same signature -- the clip position collapses
+ * to one point, nothing is rasterised, and every arm reads `changed 0/4096`
+ * with `first 0xa5a5a5a5`, the untouched sentinel. So "the box vanishes" is
+ * not an ambiguous failure here; it is the known signature of the vertex stage
+ * running the OTHER program.
+ *
+ * b558 therefore changes one thing at arm draw 61: the shared page gets
+ * kIr3CopyConst instead of kIr3FetchVertex, the bind declares the same page
+ * with CACHE + CACHEINVALID, and the fragment program is untouched. Box
+ * vanishes -> the vertex stage refetched. Box unchanged -> the vertex program
+ * is latched by whatever mechanism survived the fragment fix.
+ */
+static bool gOP2VsFlip;
+/*
+ * b560 -- AND NOTHING SETS IT ANY MORE. F4b-2b is closed (docs/11 §7.70-71)
+ * and this boot asks a different question, so the only writer of this flag --
+ * b559's tick -- now writes gOP2VsAlt instead. That has a consequence worth
+ * writing down, because it looks like a build failure the first time it is
+ * seen:
+ *
+ *   with no writer, clang -O2 proves gOP2VsFlip is always false, folds
+ *   drawPrepare()'s ternary, and NEVER EMITS kIr3CopyConst. The same folding
+ *   removes the whole `if (gOP2FsFlipPending)` bind block in drawInto(),
+ *   taking its IOLog strings with it -- "b558 FLIP BIND", "b558 VSCTRL0
+ *   readback", "b556 CTRL0 readback".
+ *
+ * So the b560 image is missing strings that every preflight from b556 to b559
+ * REQUIRED, and that absence is correct: a flag with no writer is not a
+ * mechanism, and dead code is not an instrument. The b560 preflight requires
+ * those strings to be ABSENT and kIr3FetchVertex to be present WITHOUT
+ * kIr3CopyConst, which is the same fact stated positively.
+ *
+ * The flag and its two uses are kept so the mechanism can be re-armed -- a
+ * future boot that wants the program question again needs a writer, and it
+ * needs the preflight's negatives inverted to match. Nothing else about it
+ * is live.
+ */
+
+static uint32_t
+op2_vs_ctrl0_mode(void)
+{
+	return gOP2VsFlip ? ((0U << 1) | (1U << 2)) : ((1U << 1) | (0U << 2));
+}
+
+/*
+ * b560 -- F5 TEST 1: THE VERTEX DATA, THROUGH A FRESH ADDRESS.
+ *
+ * The ladder's next rung is the one F4b never touched: not which program the
+ * vertex stage runs, but WHERE IT FETCHES ITS VERTICES FROM. Everything the
+ * port has drawn since b325 has come out of one page, written by
+ * drawPrepare() and fetched from gOP2C3VbPhys, and no boot has ever moved
+ * that address mid-run.
+ *
+ * THE DESIGN IS DECIDED BY A MEASUREMENT, NOT BY TASTE. The obvious test --
+ * rewrite the same page with different vertices -- was run in b435 and it is
+ * a known null:
+ *
+ *   "b435 rewrote the page in place and got twelve draws of the same block,
+ *    so this boot stops reusing an address" (see the A306_D4_FRAMES block).
+ *
+ * b435 submitted twelve draws 400 ms apart, each after refilling the page at
+ * the same address, and the panel showed ONE block: the probe at frame 0's
+ * position read 400 and the probe at frame 11's read 0. b436 changed exactly
+ * one thing -- frame k writes to and fetches from base + k*64 -- and the loop
+ * drew twelve blocks at twelve positions. So on this part the VFD's fetch is
+ * keyed by ADDRESS, the same way b436 measured instruction fetches to be, and
+ * a same-address rewrite is a test that cannot pass.
+ *
+ * So b560 moves the ADDRESS and leaves everything else alone:
+ *
+ *   page A  gOP2C3VbPhys   the quad (0,0)-(64,64) drawPrepare() writes every
+ *                          draw, unchanged, still the fetch target before the
+ *                          threshold
+ *   page B  gOP2VsAltPhys  allocated once, written once, never rewritten: the
+ *                          SAME quad with its right edge at x=32 instead of
+ *                          x=64. Six vertices, same count, same decode, same
+ *                          program, same everything except two floats.
+ *
+ * From arm draw 61 the stream's VFD_FETCH(0) names page B. Nothing rewrites
+ * page B, so no invalidation question arises -- the page is fetched once, as
+ * b436's frames were.
+ *
+ * WHY 32 AND NOT 48. The prediction has to be arithmetic that cannot be
+ * confused with a near miss, and the fill rule is the one place a boundary
+ * could go either way: b430 measured "pixel centre strictly inside the edge",
+ * so x<32 covers columns 0..31 and x<64 covers 0..63. A right edge at 32
+ * halves the footprint -- 2048 dwords against 4096 -- and an off-by-one at
+ * the edge would read 1984, not 4096. The two readings are 2048 dwords apart;
+ * there is no rounding that can bridge them.
+ *
+ * AND THE LEFT EDGE STAYS AT 0 ON PURPOSE. The plugin's arm line compares
+ * `first` -- dword 0 of the window, row 0 col 0 -- against a per-arm expected
+ * colour, and prints MATCH or MISMATCH. A translated quad would leave dword 0
+ * unwritten and turn every post-flip sample into a MISMATCH, which would put
+ * a colour alarm on top of a geometry result and make the log unreadable at a
+ * glance. With the left edge at 0 the colour at dword 0 is untouched, MATCH
+ * keeps its meaning, and the colour becomes the CONTROL: it must not move
+ * while the extent does.
+ *
+ * THE SCALE IS NOT ASSUMED. GRAS_CL_VPORT is written by this file's own
+ * stream builder as XOFFSET 0.0, XSCALE 1.0, YOFFSET 0.0, YSCALE 1.0 (see
+ * vpOne in op2_c3_sysmem_stream_d), so a vertex coordinate IS a window
+ * coordinate: x=32 is column 32. b431's bar agrees -- twelve slots at
+ * x=27..452 measured as columns 27..452. The prediction below is therefore in
+ * pixels with no conversion, and the extent it prints is the check on that.
+ */
+static bool     gOP2VsAlt;          /* fetch page B from this arm on       */
+static void    *gOP2VsAltVirt;
+static uint32_t gOP2VsAltPhys;
+static uint32_t gOP2VsAltSaid;      /* the page-B line, once               */
+
+/*
+ * b561 -- F5 TEST 2a: THE FRAGMENT STAGE SAMPLES.
+ *
+ * F5 test 1 (b560) proved the geometry follows the vertex data at a fresh
+ * address. Test 2 is "change one texel and that pixel changes", and it cannot
+ * be asked yet: the fragment stage has never sampled anything in this port.
+ * kIr3SamTex has been in the file since the cat5 encoding was derived, the
+ * texture page and its three tables were written by b472, and NONE of it has a
+ * caller -- op2_c3_tex_state() was never in a stream and gOP2TexVirt was never
+ * allocated. Every fragment this port has produced is a `mov` immediate.
+ *
+ * So b561 is the prerequisite rung, and it is one variable: from arm draw 61
+ * the FS slot holds kIr3SamTex instead of kIr3MovHalf. The page, the tables
+ * and the TPL1 offset register are a PRECONDITION -- present for the whole
+ * boot, unchanged across the threshold -- because a sample with no tables is
+ * not a sampler test, it is a fetch from nowhere.
+ *
+ * WHY THE FLIP AND NOT A WHOLE-BOOT PROGRAM. The SP takes the fragment program
+ * once, from the page at the first draw (§7.62), so a whole-boot kIr3SamTex
+ * would work but would leave the boot with no control colour at all. b556/b557
+ * measured the way to change it mid-run -- write the bytes where the stage
+ * looks and declare CACHE + CACHEINVALID from a standalone bind -- so the same
+ * mechanism is re-used here unchanged, and the boot keeps a paired
+ * before/after: 0x80808080 from kIr3MovHalf, then whatever the sampler gives.
+ *
+ * THE PREDICTION IS ONE COLOUR. kFsConst's c0.xy is 0.25/0.5, which with a
+ * 16-wide NEAREST/CLAMP_TO_EDGE texture are texel BOUNDARIES (4.0, 8.0), so
+ * the texel read is one of (3,7)/(4,7)/(3,8)/(4,8) -- every one of them in
+ * the white half (x < 8). So a working sampler produces 0xffffffff, and:
+ *
+ *   0xffffffff  TPL1 returned the texel. The path is up.
+ *   0x00000000  it sampled, but from the black half or from nothing: the UV
+ *               or the mip[0] address is wrong. Not a working sampler.
+ *   0x80808080  the program did not change -- the flip failed, and this is a
+ *               null about the swap, not about TPL1.
+ *   no change   the sample wedged the pipe; the control draw says so first.
+ *
+ * 0xffffffff is also what kIr3MovOne produces, so this boot's post-flip
+ * expectation is checked against the paired BEFORE value, not on its own: the
+ * before side must be 0x80808080 and the after side 0xffffffff. A boot where
+ * both sides read 0xffffffff is a null.
+ */
+static bool gOP2FsTex;
+static bool gOP2FsEighth;  /* b562: the known-good control rung is in */
+
+/*
+ * The texture page. Declared here rather than beside its own comment block at
+ * A306_TEX_PAGE_* because op2_c3_fs_arm_tick() -- which runs before any draw --
+ * has to refuse by name when the page is missing, and a global declared below
+ * its first reader is a compile error, not a style question (b560 hit exactly
+ * that with gOP2C3VbPhys).
+ */
+static void    *gOP2TexVirt;
+static uint32_t gOP2C3TexPhys;
+static uint32_t gOP2TexSaid;        /* b561: the texture page line, once */
+/* b567: the green half-alpha texel, read back out of the page, once. */
+static bool     gOP2TexASaid;
+/* b565 -- the second texture page, and the flag that selects it. */
+static void    *gOP2TexBVirt;
+static uint32_t gOP2C3TexBPhys;
+static bool     gOP2TexB;
+/*
+ * b566 -- THE BLEND FLAG. Not a page and not a program: it changes two dwords
+ * in the 0x20c0 packet (MRT0.CONTROL and MRT0.BLEND_CONTROL), which the stream
+ * writes on every draw, so it needs no bind and no invalidation. That is the
+ * whole reason this test is one variable.
+ */
+static bool     gOP2BlendOn;
+/*
+ * b567 -- THE OVERLAP. Two draws per arm instead of one, the second clipped to
+ * the left half by the screen scissor and pointed at the other texture page.
+ * A flag rather than a page: both mechanisms it uses (the scissor global and
+ * mip[0]) are already written on every draw.
+ *
+ * b566's gOP2FsOne, A306_ONE_ARM and A306_BLEND_ARM are gone: this boot has no
+ * alpha-1.0 rung, because the alpha comes from the TEXEL now (0x80 in the
+ * green dword) rather than from a second fragment program. Two macros for one
+ * arm number would have been two places to change it.
+ */
+static bool     gOP2Overlap;
+#define A306_OVERLAP_SPLIT  32U     /* the second quad's right edge, px     */
+#define A306_OVERLAP_ARM    60U     /* two draws, from the next arm draw    */
+#define A306_BLEND_ARM      90U     /* blend on, from the next arm draw     */
+/*
+ * b566 -- RB BLEND, the field F5's composite test needs and this stream has
+ * never written. docs/08 has carried RB_MRT[0].BLEND_CONTROL at 0x20c7 as 0
+ * since the register map was written, and 0 means "no blend": the RB writes the
+ * fragment's colour and never reads what is already there. The layout is
+ * a3xx.xml's (RB_MRT array at 0x20c4, stride 4, CONTROL at +0, BLEND_CONTROL at
+ * +3), not a reconstruction:
+ *
+ *   RB_MRT[0].CONTROL       0x20c4  READ_DEST_ENABLE(3) BLEND(4) BLEND2(5)
+ *   RB_MRT[0].BLEND_CONTROL 0x20c7  RGB_SRC_FACTOR(0..4) RGB_OPCODE(5..7)
+ *                                   RGB_DEST_FACTOR(8..12) ALPHA_SRC(16..20)
+ *                                   ALPHA_OPCODE(21..23) ALPHA_DEST(24..28)
+ *                                   CLAMP_ENABLE(29)
+ *
+ * SRC_ALPHA(6) / ONE_MINUS_SRC_ALPHA(7) with ADD(0) is GL's usual
+ * src*a + dst*(1-a). It is chosen because the program this boot runs from arm
+ * 61 has alpha 0.5, so the result must land STRICTLY BETWEEN the fragment's
+ * colour and the destination's -- a value no single-writer path can produce.
+ * ADD is 0 for both RGB and alpha, so those two fields are zero and only the
+ * four factors and CLAMP_ENABLE are packed.
+ *
+ * A306_MRT0_CONTROL is defined HERE rather than beside its own long comment
+ * further down, because these two words are built from it and the tick logs
+ * them; a macro must precede its user, which is b563's error and was this
+ * boot's first build error in the same shape.
+ */
+#define A306_MRT0_CONTROL       ((12U << 8) | (0x0fU << 24))
+#define A306_MRT0_BLEND_MIX     ((6U << 0) | (7U << 8) | \
+                                 (6U << 16) | (7U << 24) | (1U << 29))
+#define A306_MRT0_CONTROL_BLEND (A306_MRT0_CONTROL | (1U << 3) | \
+                                 (1U << 4) | (1U << 5))
+
+/*
+ * b550 -- the FRAGMENT shader page's physical address. Moved up here by b555
+ * so op2_c3_fs_arm_tick() can print it; set unconditionally in
+ * drawPrepare(), so it cannot vary by arm.
+ */
+static uint32_t gOP2ShaderFsPhys;
+#define A306_FS_ALT_ARM 60U
+/* b562: the known-good control sits between the two, so the sampler's
+ * transition is read against a colour measured in THIS boot. */
+#define A306_FS_TEX_ARM 90U
+/* b565: the texture changes at this arm draw, so the sampler rung splits into
+ * "page A" (the control) and "page B" (the four changed texels). */
+#define A306_TEX_B_ARM  90U
+/* b565 -- the four texels the coordinate can reach, each a different colour so
+ * the colour that comes back NAMES the texel. Defined here because the tick
+ * logs them and the fill below uses them. */
+#define A306_TEX_B_RED      0xff0000ffU   /* (3,7) R=ff                */
+#define A306_TEX_B_GREEN    0xff00ff00U   /* (4,7) G=ff                */
+#define A306_TEX_B_BLUE     0xffff0000U   /* (3,8) B=ff                */
+#define A306_TEX_B_MAGENTA  0xffff00ffU   /* (4,8) R=ff B=ff           */
+#define A306_TEX_B_X0       3U
+#define A306_TEX_B_Y0       7U
+
+
+/*
+ * b540 -- SELECT AT INIT: ONE BIND, BEFORE THE FIRST DRAW OF THE BOOT.
+ *
+ * The bind has now been measured in both places a drawing submission allows.
+ * Inside a draw (arm 13, b520/b521) it wedges the CP at fences 0/4. In a
+ * submission of its own (b537/b539) it retires 4/4 eight times out of eight
+ * and the next draw still writes 0xffffffff.
+ *
+ * Those two results together say the submission boundary is not what matters.
+ * What is left is ORDER: by the time arm 15's bind ran, fourteen arms had
+ * already drawn and the SP had fetched its program from that address, and
+ * b436 measured this GPU's fetches to be cached per address -- the same
+ * address with new contents returns the old bytes. A bind issued after the
+ * fetch cannot undo it. A bind issued before any fetch is the only one the
+ * cache has no answer for.
+ *
+ * So the same bind, same address, same stream, is issued once here -- at the
+ * top of the first drawInto of the boot, before anything has been drawn.
+ */
+static bool gOP2InitBound;
+
+extern "C" void
+op2_c3_fs_where(uint32_t where)
+{
+	gOP2FsWhere = where;
+}
+
+extern "C" void
+op2_c3_fs_arm(bool armed)
+{
+	gOP2FsArm = armed;
+}
+
+/*
+ * b472 -- THE FIRST TEXTURE INSTRUCTION THIS DRIVER HAS EVER EXECUTED.
+ *
+ * Ten dwords, five instructions, exactly kIr3FsProbe's length, so
+ * SP_FS_LENGTH_REG, the OBJ_OFFSET, the HLSQ footprint and every packet
+ * length in the submission are untouched. The program is the only variable.
+ *
+ *   mov.f32f32 r1.x, c0.x           the UV, from the constant file
+ *   mov.f32f32 r1.y, c0.y
+ *   sam.f32    r0.xyzw, r1.xy, s#0, t#0
+ *   end
+ *   nop                             never reached; pads to five
+ *
+ * WHY THE UV COMES THROUGH A GPR AND NOT STRAIGHT FROM THE CONSTANT.
+ * `#cat5-src1` in ir3-cat5.xml is `#reg-gpr` and nothing else -- cat5 has no
+ * constant source form at all, unlike cat1. So a texture coordinate must be
+ * in a register before the fetch, and the two movs are not decoration.
+ *
+ * WHY r1 AND NOT r0. r0 is the fragment output (SP_FS_MRT[0] names regid
+ * (0,0)), so the sample has to write it and the coordinate must live
+ * somewhere else. r1 is never read by anything else in this program.
+ *
+ * THE ENCODING, DERIVED FROM ir3-cat5.xml + ir3-common.xml:
+ *
+ *   bit  0      FULL          1   destination is f32
+ *   bits 1:8    SRC1          #reg-gpr r1.xy -> (GPR 1 << 2) | SWIZ 0 = 4
+ *                              placed at bit 1, so dword0 = (1<<0)|(4<<1) = 9
+ *   bits 9:16   SRC2          0   NUM_SRC is 1 for `sam` and O is clear
+ *   bit  18     pattern 0     from #instruction-cat5-tex
+ *   bits 19:20  BASE_HI       00  asserted by #instruction-cat5-tex-base
+ *   bits 21:24  SAMP          s#0
+ *   bits 25:31  TEX           t#0
+ *   bits 32:39  DST           #reg-gpr r0.xyzw -> 0
+ *   bits 40:43  WRMASK        0xf
+ *   bits 44:46  TYPE          1 = f32        (#type)
+ *   bit  47     BASE_LO       0              (asserted)
+ *   bit  48    3D, 49 A, 50 SV, 51 S2EN_BINDLESS, 52 O, 53 P   all 0
+ *   bits 54:58  opcode        00011 = `sam`  (#instruction-cat5-tex pattern)
+ *   bit  59 JP, 60 SY         0
+ *   bits 61:63  cat5          101
+ *
+ *   dword0 = 0x00000009
+ *   dword1 = 0xf<<40 | 1<<44 | 3<<54 | 5<<61 = 0xa0c01f00
+ *
+ * `end` is kIr3FsProbe's own dword pair, byte for byte.
+ *
+ * NO DELAY SLOTS AFTER THE SAMPLE, AND THAT IS DERIVED, NOT ASSUMED.
+ * ir3_delay.c:92 -- "As far as we know, shader outputs don't need any delay",
+ * the branch that returns 0 for a consumer of OPC_END. A texture producer
+ * also returns 0 unconditionally (`is_sy_producer(assigner) -> return 0`),
+ * because cat5 dependencies are expressed with the (sy) bit on the CONSUMER
+ * and not with nops. `end` reads no register, so there is no consumer to
+ * carry (sy). If r0 comes back as zero everywhere on this boot, the missing
+ * (sy) on `end` is the first thing to test -- it is the one convention here
+ * that the reference states only as "as far as we know".
+ */
+static const uint32_t kIr3SamTex[10] = {
+	0x00000000U, 0x20244004U,   /* mov.f32f32 r1.x, c0.x                 */
+	0x00000001U, 0x20244005U,   /* mov.f32f32 r1.y, c0.y                 */
+	0x00000009U, 0xa0c01f00U,   /* sam.f32 r0.xyzw, r1.xy, s#0, t#0      */
+	0x00000000U, 0x03000000U,   /* end                                   */
+	0x00000000U, 0x00000000U,   /* nop -- padding to five, unreachable   */
+};
+
+/*
+ * b555 -- COUNT THE ARM DRAWS AND DECIDE WHEN TO MOVE THE ADDRESS.
+ *
+ * Called by the KMD once per SUB_SHADED, immediately after op2_c3_fs_arm(true)
+ * and therefore BEFORE drawSurface() builds the stream -- which is what makes
+ * the flip apply to the draw it is counted on rather than to the one after it.
+ *
+ * The count is of SUBMISSIONS, not of drawInto() calls: the fill draws that
+ * b532 issues are nested inside an arm's own drawInto with the arm flag still
+ * set, so a counter inside drawInto would count up to 160 draws for one arm.
+ * OP2AGX is the only place that knows a submission from a draw.
+ *
+ * A guard that fires says so: with no page B there is nothing to declare, and
+ * a silent flip would make this boot a null about an address that was never
+ * changed.
+ */
+extern "C" void
+op2_c3_fs_arm_tick(void)
+{
+	gOP2ArmN++;
+	if (gOP2FsAltOn || gOP2VsAlt) {
+		return;
+	}
+	/*
+	 * b567 -- F5 TEST 3b, THE OVERLAP. Three transitions; the first two are
+	 * changes that apply to every rung after them, so they are not
+	 * variables between rungs:
+	 *
+	 *   arm draw 1    FS page <- kIr3SamTex     one bind, all rungs
+	 *                 mip[0]  <- page B         one draw, all rungs
+	 *   arm draw 61   two draws per arm         the overlap
+	 *   arm draw 91   blend ON                  the test
+	 *
+	 * Arms 1..60 are ONE draw of page B over the whole box. From 61 the box
+	 * is drawn twice: page B over the whole box, then page A -- green at
+	 * alpha 0x80 -- clipped to x < 32. The overlap is x 0..31 and it is the
+	 * only place the two draws meet, so one frame carries all three regions:
+	 *
+	 *   rung 1  whole box     0xffff00ff   magenta, page B
+	 *   rung 2  left/right    0x8000ff00 / 0xffff00ff   the last quad
+	 *   rung 3  left/right    0x??7f807f / 0xffff00ff   the MIX
+	 *
+	 * The mix is computed per channel, not typed: with src_alpha = 0x80 =
+	 * 128/255 and dst = magenta, R and B are 255*(255-128)/255 = 127 and G
+	 * is 255*128/255 = 128 -- both exact, so the RGB of the mix is fixed at
+	 * B=0x7f G=0x80 R=0x7f whatever rounding the RB uses. Alpha is NOT
+	 * exact (128^2/255^2 does not land on an 8-bit boundary), so the verdict
+	 * masks it and says why.
+	 */
+	if (!gOP2FsTex) {
+		if (gOP2ShaderFsVirt == NULL || gOP2ShaderFsPhys == 0U ||
+		    gOP2C3TexPhys == 0U || gOP2C3TexBPhys == 0U) {
+			if (gOP2FsAltRefused++ == 0U) {
+				IOLog("OP2 GPU8916 F4b-2b: b567 REFUSED at arm "
+				    "draw %u: FS page %p/0x%08x, tex A 0x%08x "
+				    "tex B 0x%08x -- the sampler is not "
+				    "installed\n",
+				    (unsigned)gOP2ArmN, gOP2ShaderFsVirt,
+				    (unsigned)gOP2ShaderFsPhys,
+				    (unsigned)gOP2C3TexPhys,
+				    (unsigned)gOP2C3TexBPhys);
+			}
+			return;
+		}
+		memcpy(gOP2ShaderFsVirt, kIr3SamTex, A306_INSTRLEN * 8U);
+		op2_flush_dcache((vm_offset_t)gOP2ShaderFsVirt, PAGE_SIZE);
+		gOP2FsTex = true;
+		gOP2FsCacheInv = true;
+		gOP2FsRewrite = true;
+		gOP2FsFlipPending = true;
+		/*
+		 * b567 -- and the PAGE, at the same arm. Both are "the whole
+		 * rung samples page B", and both are one-shot. A tick that set
+		 * only the program would leave mip[0] on page A until the
+		 * overlap branch re-called drawPrepare(), which would make rung
+		 * 1 a reading of page A's green and the transition at 61 a
+		 * reading of two changes instead of one.
+		 */
+		gOP2TexB = true;
+		IOLog("OP2 GPU8916 F4b-2b: b567 FS SAMPLER at arm draw %u: page "
+		    "0x%08x <- kIr3SamTex, mip[0] <- page B 0x%08x. Every rung "
+		    "samples, so arm 6 (CONST@128, texel 12) must stay BLACK in "
+		    "all of them; arms 1..%u must be 0xffff00ff over the whole "
+		    "box\n",
+		    (unsigned)gOP2ArmN, (unsigned)gOP2ShaderFsPhys,
+		    (unsigned)gOP2C3TexBPhys, (unsigned)A306_OVERLAP_ARM);
+		return;
+	}
+	if (!gOP2Overlap) {
+		if (gOP2ArmN <= A306_OVERLAP_ARM) {
+			return;
+		}
+		gOP2Overlap = true;
+		IOLog("OP2 GPU8916 F4b-2b: b567 OVERLAP ON at arm draw %u "
+		    "(after %u): two draws per arm -- page B over the whole box, "
+		    "then page A clipped to x<%u. Expect the LEFT HALF "
+		    "0xffff00ff -> 0x8000ff00 and the right half unchanged. A "
+		    "left half still 0xffff00ff means the second draw did not "
+		    "land; a WHOLE box 0x8000ff00 means the screen scissor did "
+		    "not clip\n",
+		    (unsigned)gOP2ArmN, (unsigned)A306_OVERLAP_ARM,
+		    (unsigned)A306_OVERLAP_SPLIT);
+		return;
+	}
+	if (!gOP2BlendOn) {
+		if (gOP2ArmN <= A306_BLEND_ARM) {
+			return;
+		}
+		gOP2BlendOn = true;
+		IOLog("OP2 GPU8916 F4b-2b: b567 BLEND ON at arm draw %u (after "
+		    "%u): MRT0.CONTROL 0x%08x, MRT0.BLEND_CONTROL 0x%08x. "
+		    "Expect the LEFT HALF 0x8000ff00 -> 0x??7f807f (B=7f G=80 "
+		    "R=7f, alpha not exact) and the right half unchanged at "
+		    "0xffff00ff\n",
+		    (unsigned)gOP2ArmN, (unsigned)A306_BLEND_ARM,
+		    (unsigned)A306_MRT0_CONTROL_BLEND,
+		    (unsigned)A306_MRT0_BLEND_MIX);
+	}
+}
+
+/*
+ * A local compare rather than strcmp: this file includes no string header, and
+ * a missing declaration for strcmp in a kext is a build failure at best. The
+ * names are short, equal-length prefixes of each other, so the loop is also
+ * exactly the semantics wanted -- full equality, no prefix match.
+ */
+static bool
+op2_c3_streq(const char *a, const char *b)
+{
+	while (*a != '\0' && *a == *b) {
+		a++;
+		b++;
+	}
+	return *a == *b;
+}
+
+/*
+ * Resolve a name to a program index and select it. Returns -1 for a name the
+ * table does not carry, and leaves the selection untouched in that case -- a
+ * refusal must not change what the next draw would run.
+ */
+extern "C" int
+op2_c3_fs_select(const char *name)
+{
+	if (name == NULL || name[0] == '\0') {
+		return -1;
+	}
+	for (uint32_t i = 0; i < OP2_FS_PROG_COUNT; i++) {
+		if (op2_c3_streq(name, kOp2FsProgs[i].name)) {
+			gOP2FsProg = i;
+			/*
+			 * b552 -- a name now exists. The init bind waits for
+			 * this, so the first fetch carries a named program
+			 * instead of index 0's default.
+			 */
+			gOP2FsNamed = true;
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+/*
+ * b554 -- NAME A PROGRAM WITHOUT DRAWING.
+ *
+ * This is the whole of b554's kernel side. It is op2_c3_fs_select() plus a log
+ * line, and the log line is the experiment: `draws` is how many draws had
+ * already reached drawInto when the name arrived. b553 proved the program is
+ * decided by the page's content at the first draw of the boot, so the number
+ * that decides this rung is whether that count is 0.
+ *
+ * It is printed BEFORE the selection is applied, because op2_c3_fs_select()
+ * sets gOP2FsNamed and a count taken afterwards could not distinguish "no draw
+ * had happened yet" from "a draw had happened and was already named".
+ */
+extern "C" int
+op2_c3_fs_declare(const char *name)
+{
+	uint32_t draws = gOP2WaitN;
+	bool wasNamed = gOP2FsNamed;
+	bool wasBound = gOP2InitBound;
+	int idx = op2_c3_fs_select(name);
+
+	IOLog("OP2 GPU8916 F4b-2a: b554 DECLARE \"%s\" -> prog %d, "
+	    "%u draw(s) before this name (named %u, initbound %u), "
+	    "expect %08x\n",
+	    (name != NULL) ? name : "(null)", idx, (unsigned)draws,
+	    (unsigned)wasNamed, (unsigned)wasBound,
+	    (idx >= 0) ? (unsigned)kOp2FsProgs[idx].expect : 0U);
+	return idx;
+}
+
+extern "C" uint32_t
+op2_c3_fs_expect(void)
+{
+	return kOp2FsProgs[gOP2FsProg].expect;
+}
+
+extern "C" const char *
+op2_c3_fs_name(void)
+{
+	return kOp2FsProgs[gOP2FsProg].name;
+}
+
+/*
  * b401 -- THE CONSTANT READ LAST, INTO A BYTE THAT WAS JUST WRITTEN.
  *
  * b400 RESULT: the constant read first, three immediates after it, stored
@@ -2732,6 +4107,82 @@ static const uint32_t kIr3FsProbe[10] = {
 	0x00000004U, 0x20244003U,   /* mov.f32f32 r0.w, c1.x  (CONST 1)      */
 	0x00000000U, 0x03000000U,   /* end                                   */
 };
+
+/*
+ * b543 -- THE PROGRAM WE WRITE, IN EVERY COPY, READING TWO CONSTANTS THAT
+ * THE PROGRAM CURRENTLY RUNNING DOES NOT READ.
+ *
+ * WHY THIS BOOT EXISTS. b542 moved kFsConst c0 and the surface's R channel
+ * followed it on three points (c0.z = 1.0 -> 0xff, 0.75 -> 0xbf, 0.0 -> 0x00
+ * from the kFsConstZero arm). So the fragment stage is executing SOMETHING
+ * that reads the constant file. Under the 'BGRA' format the shader's
+ * component 2 lands in R, so the measured mapping is r0.z -> R and
+ * r0.w -> A -- and those are exactly the two registers kIr3FsProbe reads
+ * from constants. The two channels that did NOT move are the two the probe
+ * fills with the immediate 1.0. Two for two on the tail, two for two missed
+ * on the head: either the probe is executing and its immediate moves are not
+ * landing, or a program with the same tail is executing and none of our
+ * bytes are running at all. A boot that only moves constants cannot tell
+ * those apart, because every candidate produces a permutation of the same
+ * four values.
+ *
+ * WHAT CHANGES. Two dwords: r0.z now reads c0.x (SWIZ 0, low dword
+ * 0x00000000) and r0.w now reads c0.y (SWIZ 1, low dword 0x00000001), where
+ * the probe read c0.z (SWIZ 2) and c1.x (CONST 1). c0.x = 0.25 and
+ * c0.y = 0.50 -- the two values the block already carries and that appear
+ * NOWHERE in either measured table, because b542 proved only c0.z reaches
+ * the surface.
+ *
+ *   instruction                before            after
+ *   mov r0.z, c0.z / c0.x      0x00000002        0x00000000
+ *   mov r0.w, c1.x / c0.y      0x00000004        0x00000001
+ *
+ * The length is unchanged at A306_INSTRLEN, so SP_FS_LENGTH_REG, the
+ * OBJ_OFFSET, the HLSQ footprint and every packet length in the submission
+ * are untouched.
+ *
+ * WHERE IT IS WRITTEN. All three copies of the fragment program carry these
+ * bytes: the FS page (drawPrepare), the block-6 state-memory upload
+ * (stateProbe) and the shader bind's own upload (op2_c3_shader_bind). The
+ * third is the one b515 flagged as unjudgeable -- "nobody could tell whether
+ * it mattered, because the page carried the same bytes" -- and it is the last
+ * CP_LOAD_STATE in front of the bind, so if any copy reaches the SP this is
+ * the one that would win. Writing all three is what makes a null result mean
+ * "none of our copies is the program" instead of "the wrong copy moved".
+ *
+ * THE ONE COPY LEFT ALONE IS THE CONTROL. op2_c3_shader_bind_fd3 (arm 13's
+ * bind) still uploads kIr3CopyConst. If arm 13 alone differs from the other
+ * fourteen, the bind's upload is the program; if every arm agrees, it is not.
+ *
+ * PREDICTION. R = 0x3f (0.25 x 255 = 63.75, so 0x3f or 0x40) and A = 0x7f
+ * (0.50 x 255 = 127.5, so 0x7f or 0x80), in the surface histogram AND in the
+ * fill histogram, on every arm except possibly 13. R staying 0xbf and A
+ * staying 0xff means a fourth copy of the program exists and the search moves
+ * to it. A and R moving together is the proof that the bytes we wrote are the
+ * bytes that ran; either one alone would be one instruction landing.
+ */
+/*
+ * b547 -- kIr3FsProbeXY with the two leading nops that the fetch appears to
+ * skip. Ten dwords, five instructions: the length registers do not move, so
+ * the program is the only variable. The nop is 0x00000000/0x00000000, the same
+ * encoding kIr3SamTex already uses for its padding.
+ */
+static const uint32_t kIr3FsPad2XY[10] = {
+	0x00000000U, 0x00000000U,   /* nop                                    */
+	0x00000000U, 0x00000000U,   /* nop                                    */
+	0x00000000U, 0x20244000U,   /* mov.f32f32 r0.x, c0.x   B = 0x3f        */
+	0x00000001U, 0x20244001U,   /* mov.f32f32 r0.y, c0.y   G = 0x7f        */
+	0x00000000U, 0x03000000U,   /* end                                     */
+};
+
+static const uint32_t kIr3FsProbeXY[10] = {
+	0x3f800000U, 0x20444000U,   /* mov.f32f32 r0.x, 1.0                  */
+	0x3f800000U, 0x20444001U,   /* mov.f32f32 r0.y, 1.0                  */
+	0x00000000U, 0x20244002U,   /* mov.f32f32 r0.z, c0.x  (SWIZ 0)  b543 */
+	0x00000001U, 0x20244003U,   /* mov.f32f32 r0.w, c0.y  (SWIZ 1)  b543 */
+	0x00000000U, 0x03000000U,   /* end                                   */
+};
+
 
 /*
  * c0 for the vertex shader: (0, 0, 0, 1) is the centre of clip space, so a
@@ -2814,6 +4265,25 @@ static const uint32_t kVsConst[16] = {
 	0x43708000U, 0x43d5c000U, 0x00000000U, 0x3f800000U,
 	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
 };
+/*
+ * The two UVs, in the low half of c0.
+ *
+ * They are 4.5/16 and 12.5/16, not 4/16 and 12/16. With NEAREST filtering a
+ * coordinate of exactly 0.25 lands on the boundary between texel 3 and texel
+ * 4, and "which side of a boundary" is not a thing to leave to rounding on
+ * the first boot of a new block. 4.5/16 is the centre of texel 4 and
+ * 12.5/16 the centre of texel 12, both a full texel from any edge.
+ *
+ *   0.28125 = 9/32  = 1.125  * 2^-2  -> 0x3e900000
+ *   0.78125 = 25/32 = 1.5625 * 2^-1  -> 0x3f480000
+ */
+#define A306_TEX_UV_WHITE_X     0x3e900000U
+#define A306_TEX_UV_BLACK_X     0x3f480000U
+/*
+ * b472 -- moved here from below the texture block. These two are used by
+ * kFsConst, 240 lines ABOVE where they were defined, and a macro must be
+ * defined before use: the working tree did not compile. Values unchanged.
+ */
 static const uint32_t kFsConst[16] = {
 	/*
 	 * b387 -- four DIFFERENT channel values, not (1,0,0,1).
@@ -2856,7 +4326,58 @@ static const uint32_t kFsConst[16] = {
 	 *   a 50% alpha over an unknown background is a blend, and a blend
 	 *   that comes out looking like the background is a false negative
 	 */
-	0x3e800000U, 0x3f000000U, 0x3f800000U, 0x3f800000U,
+	/*
+	 * b472 -- c0.xy IS NOW THE TEXTURE COORDINATE, not a colour.
+	 *
+	 * The value is unchanged in shape and changed in meaning: the FS is
+	 * `mov r1.xy, c0.xy; sam r0, r1.xy`, so the constant no longer says
+	 * what colour to write, it says WHERE TO READ IT. 0.28125 is the
+	 * centre of texel 4, which is in the texture's white half, so the
+	 * draw still produces 0xffffffff and every count in this file that
+	 * expects white still means what it meant.
+	 *
+	 * c0.z and c0.w are kept at 1.0 although nothing reads them now. A
+	 * program that reads two components of a four-component block is not
+	 * a reason to change the other two, and a value that is unchanged is
+	 * one less difference to explain if the boot goes wrong.
+	 */
+	/*
+	 * b542 -- THE CONSTANT BLOCK BECOMES THE EXPERIMENT.
+	 *
+	 * b541 measured that the box is a patchwork: four values in 256
+	 * changed dwords, R = 1.0 and A = 1.0 in every one of them, and G
+	 * and B each taking 0.0 or 1.0 independently (red x138, yellow
+	 * x59, magenta x41, one intermediate x2). No program in this
+	 * driver produces that, and the question the next boot has to
+	 * answer is whether the block below reaches the output at all --
+	 * because if it does, the patchwork is a constant being dithered,
+	 * and if it does not, the per-pixel source is something nobody has
+	 * named yet.
+	 *
+	 * So c0 becomes four DISTINCT values, none of them 0 or 1:
+	 *
+	 *   0.25 0x3e800000 -> 0x40      (was 0.28125, the white texel)
+	 *   0.50 0x3f000000 -> 0x80      (was 0.28125)
+	 *   0.75 0x3f400000 -> 0xbf      (was 1.0)
+	 *   1.00 0x3f800000 -> 0xff      (unchanged on purpose: alpha stays
+	 *                                1.0 if c0.w is what feeds it, so a
+	 *                                blend cannot be mistaken for a
+	 *                                colour that did not arrive)
+	 *
+	 * THE PREDICTION IS SET MEMBERSHIP, NOT ARITHMETIC. Today the box
+	 * holds 0xffff0000 / 0xffffff00 / 0xffff00ff / 0xffffff29 and
+	 * nothing else. If any channel reads c0, one of 0x40, 0x80 or 0xbf
+	 * appears in the histogram, and which channel it appears in names
+	 * the swizzle. If the histogram is unchanged, the block does not
+	 * reach the output and the search moves off the constants entirely.
+	 *
+	 * c0.xy also changes which texel a sampler would read -- 0.25 is
+	 * texel 4 (the white half) and 0.5 is texel 8 (the first black
+	 * one) -- so a sampler in the path shows up as a change in the
+	 * white/black balance, which is a second, independent witness in
+	 * the same direction.
+	 */
+	0x3e800000U, 0x3f000000U, 0x3f400000U, 0x3f800000U,
 	/*
 	 * b421: c1.x was 0, and a zero read is indistinguishable from an
 	 * empty constant file -- the same reason b387 replaced (1,0,0,1)
@@ -2866,6 +4387,70 @@ static const uint32_t kFsConst[16] = {
 	 */
 	0x3f800000U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
 };
+
+/*
+ * b437 -- the erase colour, and the reason it is a constant block rather than
+ * a new shader or a clear packet.
+ *
+ * Nothing in this driver can remove a pixel. Every draw so far has only added
+ * white, which is why b436's twelve frames produced a row instead of motion:
+ * a frame can be drawn somewhere new, but the previous one cannot be taken
+ * away. Until it can, "animation" is just accumulation at a higher rate.
+ *
+ * There are three ways to erase on this chip and two of them are ruled out
+ * here. RB_COPY_CLEAR (A306_D4_CLEAR) is a GMEM copy-clear and this target is
+ * sysmem. A CP_MEM_WRITE per pixel is 1,320 writes for one 30x44 block, i.e.
+ * 3,960 dwords -- the entire ring for a single erase.
+ *
+ * What is left is the fragment shader's own output, and the one thing that
+ * makes it cheap: the FS constants are emitted INLINE in the ring
+ * (op2_c3_load_state, CP_STATE_SRC_DIRECT), not fetched from the constant
+ * page. So a different colour is a different set of ring bytes, and the CP
+ * re-reads the ring on every submission -- fourteen different streams have
+ * now run correctly, so that is measured, not assumed. No new address, no
+ * cache hazard, no invalidate.
+ *
+ * The prediction does not depend on knowing what the FS does with zero. The
+ * measurement is "the count of 0xffffffff in this rectangle", and ANY output
+ * other than 0xffffffff is an erase. If the RB discards an alpha-0 fragment
+ * the white survives and the boot says so -- which is the other thing worth
+ * learning, and it is distinguishable.
+ */
+static const uint32_t kFsConstZero[16] = {
+	/*
+	 * b472 -- the erase is now "sample the black half of the texture",
+	 * so this block is a coordinate too: 0.78125 is the centre of texel
+	 * 12. The predicate the damage model uses is unchanged -- the erase
+	 * must write 0x00000000 and the texel at texel 12 is 0x00000000 --
+	 * but the way it is produced is entirely different, which is the
+	 * point of the boot.
+	 *
+	 * If the TP ignores the coordinate and always returns texel 0, this
+	 * block returns WHITE, and the signature is unmistakable: the erase
+	 * would paint white and `damage` would report the whole vacated
+	 * rectangle as undamaged.
+	 */
+	A306_TEX_UV_BLACK_X, A306_TEX_UV_BLACK_X, 0U, 0U,
+	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+};
+
+/*
+ * b438 -- which constant block the NEXT submission's FS load names, as a byte
+ * offset into the constant page. 0 is kFsConst (white), 128 is kFsConstZero.
+ *
+ * b437 selected a pointer instead, in the shader bind, and measured nothing:
+ * A306_D4_BIND_IN_DRAW is 0, so that bind is never emitted in a drawing
+ * stream, and the pointer was read by nothing. The live stream loads its
+ * constants by SS_INDIRECT from gOP2ConstPhys at the HEAD of every
+ * submission -- which is also why b403's wedge does not apply here: that
+ * boot put a CP_LOAD_STATE immediately in FRONT OF THE DRAW and lost it.
+ *
+ * 128 is free: the FS block is bytes 0..63 and the VS block 64..127. A
+ * different offset is used rather than rewriting offset 0 in place because
+ * b436 measured this GPU's fetches to be cached per address -- the same
+ * address with new contents returns the old data.
+ */
+static uint32_t gOP2C3FsConstOff;
 
 struct op2_c3_state {
 	bool     ran;
@@ -2894,6 +4479,14 @@ struct op2_c3_state {
 
 /* The shader page's physical address, set by 2b, used by every draw. */
 static uint32_t gOP2ShaderPhys;
+
+/*
+ * b550 -- the FRAGMENT shader page's physical address. DECLARED ABOVE, next
+ * to the b555 page-B globals, because op2_c3_fs_arm_tick() prints it in the
+ * flip line and that function sits earlier in the file than this block did.
+ * The reason it is a global at all is unchanged: op2_c3_shader_bind() is a
+ * static free function and cannot read fShaderFsPhys.
+ */
 
 /*
  * b420 -- the constant block's physical address, for SS_INDIRECT.
@@ -2927,8 +4520,215 @@ static uint32_t gOP2ConstPhys;
  * named in this file, so the only new thing is that the bytes come from
  * memory the GPU reads rather than from a constant the CP carried.
  */
+/*
+ * ===========================================================================
+ * b472 -- THE TEXTURE PATH. TP/TL, WHICH HAS NEVER EXECUTED IN THIS DRIVER.
+ * ===========================================================================
+ *
+ * Every draw this project has ever submitted has had exactly one way to
+ * produce a colour: the fragment shader copies a constant. That is why the
+ * last twelve boots could tune a frame time and why none of them could draw
+ * anything a compositor needs -- a window is a textured, blended,
+ * interpolated quad, and two of those three blocks do not exist here at all.
+ *
+ * This boot brings up the first of them: TP (texture processor) sampling.
+ * The design deliberately reuses the whole live path -- the same vertex
+ * fetch, the same quad, the same 480-wide panel fills, the same damage
+ * verification that has been green since b469 -- and changes exactly one
+ * thing: where the fragment shader's colour comes from.
+ *
+ *   before   FS = mov r0.xyzw, c0.xyzw        the colour IS the constant
+ *   b472     FS = mov r1.xy, c0.xy; sam r0, r1.xy, s#0, t#0
+ *                                             the colour IS the texel the
+ *                                             constant names
+ *
+ * That makes the existing verification the test. `fills: 409,920 of
+ * 0xffffffff` and `damage 0/138/6` are already written, already exact, and
+ * already green; if they stay green the texture delivered the texels and if
+ * they do not, the way they break names the fault (see the log lines).
+ *
+ * EVERY CONSTANT BELOW IS DERIVED FROM THE REFERENCE, NOT RECALLED.
+ *
+ * Registers      a3xx.xml: TPL1_TP_FS_TEX_OFFSET 0x2342 is
+ *                  SAMPLEROFFSET 0:7, MEMOBJOFFSET 8:15, BASETABLEPTR 16:31
+ *                and the descriptors are NOT registers -- they are HLSQ
+ *                state blocks, loaded with CP_LOAD_STATE.
+ *
+ * State blocks   adreno_pm4.xml, the a3xx CP_LOAD_STATE enum:
+ *                  SB_FRAG_TEX = 2, SB_FRAG_MIPADDR = 3, SB_FRAG_SHADER = 6
+ *                which is also the second, independent confirmation that
+ *                this driver's CP_STATE_BLOCK_VS/FS (4/6) are right.
+ *
+ * What goes where
+ *                fd3_emit.c emit_textures() is the whole mechanism, and it is
+ *                three CP_LOAD_STATEs plus the TEX_OFFSET register:
+ *
+ *                  samplers   block SB_FRAG_TEX, type ST_SHADER,
+ *                             DST_OFF 16, 2 dwords a unit
+ *                  texconst   block SB_FRAG_TEX, type ST_CONSTANTS,
+ *                             DST_OFF 16, 4 dwords a unit
+ *                  mipaddrs   block SB_FRAG_MIPADDR, type ST_CONSTANTS,
+ *                             DST_OFF 14*16, 1 dword a unit
+ *
+ *                and then TEX_OFFSET = 16 | 16<<8 | (14*16)<<16.
+ *
+ *                The three unit sizes disagree (2, 4 and 1 dwords) and the
+ *                unit size is a property of the BLOCK, not of the type. That
+ *                is not a guess: fd3 writes both the packet length and
+ *                NUM_UNIT, and they agree at 2, 4 and 1. Port the arithmetic,
+ *                not a remembered constant.
+ *
+ * TRANSPORT: SS_INDIRECT, NOT SS_DIRECT. fd3 uses SS_DIRECT here, but this
+ * driver measured that SS_DIRECT does not deliver in the submission that
+ * draws (b419/b420) and that SS_INDIRECT does (b423). The descriptors are
+ * therefore placed in the same constant page HLSQ has already been proved to
+ * fetch from, and named. The packet is 3 dwords instead of 6, 10 and 16.
+ *
+ * THE ONE THING THIS BOOT CANNOT DERIVE: whether the SP re-fetches its
+ * program when SP_FS_OBJ_START changes. It does not need to -- the program
+ * page is replaced in place, at the same offset, and no offset register
+ * moves, so the boot is the same shape as every other program swap this file
+ * has done (b393, b400, b409). The risk is recorded in the runner instead.
+ */
+
+/*
+ * The texture. 16x16 RGBA8, row-major, 64 bytes a row -- LINEAR tiling, so
+ * the bytes in the page ARE the image and a wrong pitch or a wrong address
+ * shows up as a wrong colour rather than as nothing.
+ *
+ * Left half (x < 8) is white, right half is black, and both halves are
+ * uniform in y so the V coordinate is not load-bearing. Those two colours
+ * are chosen because they are exactly what the live path already expects:
+ * the draw is 0xffffffff and the erase is 0x00000000, so the compositor's
+ * damage model needs no change at all.
+ */
+#define A306_TEX_W              16U
+#define A306_TEX_H              16U
+#define A306_TEX_PITCH          (A306_TEX_W * 4U)        /* 64 bytes     */
+#define A306_TEX_BYTES          (A306_TEX_PITCH * A306_TEX_H)
+#define A306_TEX_WHITE_DW       0xffffffffU
+#define A306_TEX_BLACK_DW       0x00000000U
+#define A306_TEX_SPLIT          8U                       /* first black x */
+/*
+ * b567 -- ONE GREEN TEXEL AT 50% ALPHA, and it is the whole reason the
+ * composite can be measured with the pages that already exist.
+ *
+ * A blend needs a source whose alpha is not 1.0, or the second draw simply
+ * replaces the first and the "overlap" is the last quad. Page B's four texels
+ * are all opaque and kIr3MovHalf (0x80808080) is a different PROGRAM, which
+ * would cost a bind per draw. Changing one texel of page A costs one dword and
+ * no program at all: the fragment colour becomes green at alpha 0.5, so
+ * SRC_ALPHA / ONE_MINUS_SRC_ALPHA mixes it with whatever the first draw left.
+ *
+ * GREEN, AND THE REASON IS THE PREDICTION, NOT THE PANEL. The destination is
+ * page B's magenta (R=ff, G=00, B=ff), whose zero channel is GREEN -- so the
+ * source that is farthest from it in every channel is green, and the midpoint
+ * is near-grey: no single-writer path in this driver can produce a grey out of
+ * a magenta and a green draw. White would have mixed to a pink two channels
+ * away from the destination, which a mis-scaled factor could still produce.
+ *
+ * It is also the one colour for which the byte order of the texel does not
+ * matter: 0x8000ff00 is R=00 G=ff B=00 under byte 0 = R AND under byte 0 = B,
+ * and the mix of two colours whose R and B are equal is the same dword under
+ * either convention. b565 could not settle the byte order -- magenta is
+ * symmetric in R and B -- so this boot does not ask it to.
+ *
+ * It is written at the coordinate the sampler is now KNOWN to read -- (4,8),
+ * from b565's answer -- rather than at all four the boundary allowed.
+ */
+#define A306_TEX_A_HALF_DW      0x8000ff00U  /* green, alpha 0x80 */
+
+/*
+ * The sampler, two dwords (A3XX_TEX_SAMP, a3xx.xml).
+ *
+ *   dword0  CLAMPENABLE 0, MIPFILTER_LINEAR 0, XY_MAG NEAREST(0),
+ *           XY_MIN NEAREST(0), WRAP_S/T/R CLAMP_TO_EDGE(1), ANISO 1X(0),
+ *           CUBEMAPSEAMLESSFILTOFF 1
+ *   dword1  LOD_BIAS 0, MAX_LOD 0.125, MIN_LOD 0.125
+ *
+ * NEAREST on both filters and CLAMP_TO_EDGE on all three axes is the least
+ * machinery that can return a texel: no bilinear blend, no mip selection,
+ * no wrap arithmetic. MIN_LOD/MAX_LOD are 0.125 rather than 0 for the reason
+ * fd3_sampler_state_create gives -- the hardware needs a slightly positive
+ * LOD clamp to decide between min and mag filtering of level 0, and a zero
+ * clamp is a decision it cannot make. 0.125 in ufixed radix 6 is 8.
+ *
+ * CUBEMAPSEAMLESSFILTOFF is fd3's default (it is set when the state is NOT
+ * seamless) and is carried because it is fd3's value, not because a 2D
+ * texture reads it.
+ */
+#define A306_TEXSAMP0           ((1U << 24) | (1U << 6) | (1U << 9) | \
+                                 (1U << 12))
+#define A306_TEXSAMP1           (((8U & 0x3ffU) << 22) | ((8U & 0x3ffU) << 12))
+
+/*
+ * The texture descriptor, four dwords (A3XX_TEX_CONST, a3xx.xml).
+ *
+ *   dword0  TILE_MODE LINEAR(0), SRGB 0, SWIZ X/Y/Z/W = 0/1/2/3,
+ *           MIPLVLS 0 (one level), MSAATEX 1X, FMT TFMT_8_8_8_8_UNORM
+ *           = 0x33, NOCONVERT 0, TYPE 2D(1)
+ *   dword1  PITCHALIGN 2, WIDTH 16, HEIGHT 16
+ *   dword2  INDX 0, PITCH 64 (bytes), SWAP WZYX(0)
+ *   dword3  0 -- not an array, not 3D, not a buffer
+ *
+ * SWIZ 0/1/2/3 is identity and SWAP WZYX is 0, and both are what
+ * fd3_tex_swiz/fd3_pipe2tex produce for R8G8B8A8_UNORM: the format's own
+ * channel order IS the sample's channel order, so nothing is permuted and a
+ * wrong colour cannot be blamed on a swap on this boot.
+ *
+ * PITCHALIGN is `log2(pitchalign / 16)` per the field's own doc, so a
+ * 64-byte row is log2(4) = 2. INDX is the entry in the mip table, and the
+ * table starts at BASETABLEPTR, so texture 0 is INDX 0.
+ */
+#define A306_TEXCONST0          ((1U << 30) | (0x33U << 22) | \
+                                 (0U << 4) | (1U << 7) | (2U << 10) | \
+                                 (3U << 13))
+#define A306_TEXCONST1          ((2U << 28) | (A306_TEX_W << 14) | \
+                                 A306_TEX_H)
+#define A306_TEXCONST2          ((A306_TEX_PITCH & 0x3ffffU) << 12)
+#define A306_TEXCONST3          0U
+
+/*
+ * TPL1_TP_FS_TEX_OFFSET (0x2342): SAMPLEROFFSET 16, MEMOBJOFFSET 16,
+ * BASETABLEPTR 14 * 16 = 224. The 16 is fd3's FRAG_TEX_OFF, and the 14 is
+ * A3XX_MAX_MIP_LEVELS -- the size of one texture's slice of each table, which
+ * is what makes the sampler table, the descriptor table and the mip table
+ * agree on where texture 0 lives.
+ */
+#define A306_TEX_OFF            16U
+#define A306_MAX_MIP_LEVELS     14U
+#define A306_TPL1_FS_TEX_OFFSET \
+    (A306_TEX_OFF | (A306_TEX_OFF << 8) | \
+     ((A306_MAX_MIP_LEVELS * A306_TEX_OFF) << 16))
+
+/*
+ * Where the descriptors sit in the constant page, in BYTES. The FS block is
+ * 0..63, the VS block 64..127 and the erase block 128..191, and the FS's own
+ * constant loads never reach past 255 (NUM_UNIT 8 = 128 bytes from either
+ * offset). 256 is the first byte nothing else names.
+ */
+#define A306_TEX_PAGE_SAMP      256U
+#define A306_TEX_PAGE_CONST     264U
+#define A306_TEX_PAGE_MIP       280U
+
 static void *gOP2VbVirt;
 static uint32_t gOP2C3VbPhys;
+
+/*
+ * b472 -- the texture, in a page the TP can read.
+ *
+ * The same reason the vertex and constant pages exist: the image is kernel
+ * data and its physical address is not something this driver can name, while
+ * the mip table takes an address. One page holds a 16x16 RGBA8 image with
+ * 3,072 bytes to spare, and the page is re-filled on every call so the
+ * contents stay a boot-time input rather than something that survives a
+ * previous boot.
+ *
+ * gOP2C3TexPhys is also the gate: when it is 0 the page could not be
+ * allocated, and the drawing stream refuses to name a descriptor whose mip
+ * table would point at address 0 -- which is a fault this boot did not ask
+ * about. The FS still runs and stores whatever the TP returns for nothing.
+ */
 
 /*
  * b431 -- A PROGRESS BAR, BUILT AT RUNTIME.
@@ -3041,6 +4841,47 @@ op2_c3_vb_diamond(uint32_t *vb)
 }
 
 /*
+ * b511 -- A QUAD THAT COVERS THE TARGET, at the target's origin.
+ *
+ * Every other layout in this file is in PANEL pixels: the bar sits at
+ * (27,600) and the diamond at (280,280), because until b510 the draw's
+ * target was the panel. b510 pointed it at surface 2 -- 1242x2208 at
+ * pitch 5120 -- while the geometry stayed at the 64x64 default, so the
+ * bar at row 600 was outside a 64-row scissor and every fragment was
+ * clipped. The reading was `fences 4/4 changed 0/4096`: the draw retired
+ * and wrote nothing, which is the CORRECT result for that stream and not
+ * a new fault. (The control draw was clipped the same way, so it too
+ * retired with the page untouched.)
+ *
+ * This layout covers the target's own first 64x64 pixels, so the window
+ * the measurement already uses -- box*box dwords from the target's base
+ * -- is exactly the region the draw writes. Nothing else changes: same
+ * stream, same fragment program, same 0xffffffff, same fences.
+ *
+ * 64 is written as a literal because A306_DRAW_BOX_MAX is defined far
+ * below this point, next to the F4b code that owns it. The static
+ * assertion below is what keeps the two in step.
+ */
+static uint32_t
+op2_c3_vb_quad(uint32_t *vb)
+{
+	const float w = 64.0f, h = 64.0f;
+	uint32_t n = 0U;
+
+	/* (0,0) TL, TR, BL -- then TR, BR, BL */
+	n = op2_c3_vb_tri(vb, n, 0.0f, 0.0f, w, 0.0f, 0.0f, h);
+	n = op2_c3_vb_tri(vb, n, w, 0.0f, w, h, 0.0f, h);
+	return n;
+}
+
+/*
+ * Which layout drawPrepare() fills. Zero is the old behaviour, so every
+ * existing caller is unchanged; drawSurface() sets it for the length of
+ * its two submissions and clears it afterwards.
+ */
+static uint32_t gOP2DrawQuad;
+
+/*
  * b433 -- THE SCOREBOARD, ALL TWELVE.
  *
  * b431's bar was eleven solid slots and a ring, because the twelfth stage --
@@ -3066,6 +4907,289 @@ op2_c3_vb_diamond(uint32_t *vb)
 #define A306_D4_BAR_EDGE         2U
 
 /*
+ * b434 -- where the SECOND submission's bar goes, and whether it happens.
+ *
+ * 680 is chosen so the two bars cannot be confused: bar 1 covers rows
+ * 600..643, bar 2 covers 680..723, and the 36-row gap is wider than any
+ * rounding a viewport or a fill rule could produce. The panel is 854 rows, so
+ * 723 leaves 130 rows below it untouched -- if anything appears at row 724
+ * the second draw is not drawing what this file built.
+ */
+#define A306_D4_BAR2_Y          680U
+#define A306_D4_RUN2            1
+
+/*
+ * b435 -- THE FRAME LOOP.
+ *
+ * b434 proved the ring can be reused: two submissions in one boot. This asks
+ * the next question, which is not "two" but "many, over time": twelve more
+ * submissions, one every 400 ms, each drawing one block, each measured on its
+ * own.
+ *
+ * The position is the bottom of the panel because that is the only band the
+ * console cannot reach in this boot. The text block starts at row 360 and
+ * grows down with every IOLog; two bars already occupy 600-643 and 680-723.
+ * 740-783 is clear, and the loop logs twice, so the console gains ~2 lines and
+ * stays around row 495.
+ *
+ * 400 ms is chosen so the result is watchable: twelve blocks appearing one at
+ * a time over 4.8 seconds is the first thing this driver will have done that
+ * can be seen happening rather than seen after.
+ *
+ * Ring budget, checked rather than assumed: 138 dwords per stream, 2 already
+ * submitted (WPTR 374), 12 more = 2,030 of the 4,096 the CP can address. No
+ * wrap, so op2_gpu_ring_append never refuses and a stop would mean something
+ * else went wrong.
+ */
+/*
+ * b437 turns the loop off and asks the erase question on its own. The loop is
+ * one define away and its result (b436) is recorded; running it again here
+ * would add 4.8 s and twelve submissions to a boot whose subject is three.
+ */
+#define A306_D4_FRAMES           0U
+#define A306_D4_ERASE            0
+/*
+ * b439 -- THE ANIMATION. Ten frames; each frame erases the block the previous
+ * one drew and draws the next one one slot to the right.
+ *
+ * Every piece of this exists and is measured separately: a fresh vertex
+ * address per submission (b436), an erase colour at page offset 128 (b438),
+ * the ring reused nineteen times (b434/b435). What has never happened is the
+ * sequence -- erase, then draw, then do it again -- and the sequence is the
+ * only thing that makes a moving picture rather than a row of blocks.
+ *
+ * Ten frames, not twelve: nineteen submissions of 138 dwords is 2,622 on top
+ * of the controls' 374, and the CP can only address 4,096. Twelve would still
+ * fit, but the margin would be 100 dwords and a single extra packet would
+ * turn "motion" into "no room in the ring" -- a failure that would read as
+ * the animation being broken.
+ */
+#define A306_D4_PRIM             1
+#define A306_D4_NOHALT           1
+#define A306_D4_WITNESS          0
+#define A306_D4_FILL             1
+#define A306_D4_ANIM_FRAMES      10U
+#define A306_D4_FRAME_Y         740U
+/*
+ * b441 -- THE DELAY GOES TO ZERO, and the loop measures itself.
+ *
+ * b439 and b440 both ran their frames 400 ms apart, which means the frame rate
+ * of this driver has never been measured -- it has been *set*, by this
+ * constant. Every number the two boots produced is independent of it, so the
+ * only thing 400 ms ever did was hide the answer.
+ *
+ * The GPU's share of a frame is about 100 us: two draws of 1,320 fragments
+ * against a <26 M/s scanned budget, which is ~2,640 fragments per frame. So if
+ * the measured per-submission cost is anywhere near 400 ms the ring and the
+ * rasteriser are both irrelevant and the cost is in the driver's own
+ * handshake -- two IODelay(100) per submission, a halt/unhalt, and a fence
+ * poll.
+ *
+ * PREDICTION
+ *
+ *   every submission still 4/4 and still exactly 1,320 fragments -- removing
+ *   a delay cannot change what was drawn
+ *   the wrap still happens at wptr 2,996 and 1,104, rptr 0 both times
+ *   avg per submission 200 us to 2 ms
+ *   lap 2 (pad 2,992) no slower than lap 1 (pad 1,100): the pad is walked by
+ *   the CP at CP speed, not rasterised
+ *
+ *   RATE    avg <= 2,000 us and everything else unchanged. The frame rate is
+ *           the driver's handshake, not the GPU, and the next lever is the two
+ *           100 us delays and the halt/unhalt around every submission.
+ *   SLOW    avg > 2,000 us. Something in the poll is quantised to milliseconds
+ *           and the fence wait, not the delay, is the ceiling.
+ *   STALLED anything that was exact at 400 ms and is not exact at 0 -- which
+ *           would mean the gaps were doing work the code does not name.
+ */
+#define A306_D4_FRAME_MS          0U
+/*
+ * b436 -- one 64-byte line per frame, and why it is an address and not a flush.
+ *
+ * b435 rebuilt the vertex page in place every 400 ms and got twelve draws of
+ * the SAME block: twelve times 1,320 fragments, one visible block at frame 0's
+ * position, probe 400 at frame 0 and 0 at frame 11. The twelve streams were
+ * byte-identical -- same BUF_BASE, same count, same state -- so the only thing
+ * that changed was the contents of the page, and the GPU drew what it had
+ * already fetched.
+ *
+ * The vertex fetch is cached. So this boot stops asking the same address to
+ * mean something new: frame k gets its own 64-byte line, `base + k * 64`, and
+ * each line is fetched exactly once in the whole boot. A 48-byte block fits in
+ * 64, and twelve of them fit in 768 bytes of the same page.
+ *
+ * If all twelve blocks appear, the cache is per-address and the fix is an
+ * address per frame. If frame 0 appears alone again, the cache is not
+ * per-address and the fix is a CP cache invalidate -- which this driver has
+ * never emitted and would be its own boot.
+ */
+#define A306_D4_FRAME_STRIDE     64U
+#define A306_D4_FRAME_FENCE_DW 108U
+#define A306_D4_FRAME_FENCE_V  (A306_D4_BASE + 600U)
+/*
+ * b467 -- THE ARENA. Sustained motion does not fit in a page.
+ *
+ * The compositor has been a four-frame script: three blocks, erase the old
+ * rectangle and draw the new one, twenty-four quads at stride 64 from 1,280,
+ * ending at 2,880 and clearing the fill block's quad at 3,000 inside one
+ * 4 KiB page. Four frames is a demonstration, not a loop.
+ *
+ * Making it a loop is not a matter of raising a frame count. The fetch is
+ * cached per ADDRESS (b453: same address plus new contents draws the old
+ * vertices), so every quad needs its own line, and 48 frames x 3 blocks x 2
+ * submissions is 288 quads -- 18,432 bytes at stride 64. One page holds 64.
+ *
+ * So the page becomes an arena of eight, and the compositor moves to a base
+ * above everything the older blocks use:
+ *
+ *     0 .. 1,216      the b439 animation's nineteen slots
+ *     1,280 .. 2,880  the four-frame compositor (retired by this boot)
+ *     3,000 .. 3,048  the fill block's quad
+ *     4,096 ..        the sustained compositor, 288 quads, ends at 22,528
+ *
+ * and 32,768 total, which leaves 10 KB spare.
+ *
+ * THE FLUSH HAD TO CHANGE WITH IT. Every writer cleaned the whole 4 KiB page
+ * for a 48-byte quad, and at a base of 4,096 that flush would have covered
+ * none of the compositor's quads at all -- a stale line fetched with no
+ * evidence anywhere in the log. Narrowing it to the quad's own cache line is
+ * both the fix and, at one line instead of sixty-four, cheaper than what it
+ * replaces. Same shape as the ring flush, one boot later.
+ */
+#define A306_D4_VB_PAGES            8U
+#define A306_D4_VB_ALLOC            (A306_D4_VB_PAGES * PAGE_SIZE)
+#define A306_D4_VB_SUSTAIN_BASE     4096U
+#define A306_D4_SUSTAIN_FRAMES      48U
+
+/*
+ * b468 -- THE INSTRUMENT COMES OFF THE HOT PATH.
+ *
+ * b467 measured a frame at 2,548 us and the GPU work in it at 1,704 us, and
+ * accounted for the difference as six panel counts at 137 us each. That was a
+ * SUBTRACTION between two different blocks of the log, and this project has
+ * been wrong about a subtraction four times (b452, b459, b465, b466). So b468
+ * does not assume it: it counts on one frame in A306_D4_SUSTAIN_SAMPLE, times
+ * the counted and the uncounted frames separately, and reports the cost of one
+ * count as a MEASURED difference inside a single loop.
+ *
+ * Eight is chosen so the run still samples seven frames (0, 8, ..., 40, plus
+ * the last at 47), which is 21 rectangle pairs for the trail assertion -- far
+ * more than the four-frame script ever had -- while 41 of 48 frames run at the
+ * loop's own speed.
+ */
+#define A306_D4_SUSTAIN_SAMPLE      8U
+
+/*
+ * b440 -- THE WRAP. The ceiling b439 ran into without touching it.
+ *
+ * b439 made a moving picture out of nineteen submissions and finished with
+ * WPTR at 2,996. The CP could only address A306_RB_CP_DWORDS = 4,096 then
+ * (16,384 since b461), so
+ * op2_gpu_ring_append refuses the twenty-ninth and logs "ring full". Motion
+ * is therefore capped at 29 submissions -- about fourteen frames -- and no
+ * amount of drawing work changes that. The ring has to wrap.
+ *
+ * The driver has never wrapped, and three boots died trying (b316 "RPTR=128,
+ * zero fences", b317 "wptr=51, zero fences", b318 "start=112, fences 0/3").
+ * Those were not wraps. They were WPTR written BELOW RPTR with the gap
+ * between them still holding old streams, so the CP computed a delta of
+ * nearly the whole ring and walked stale packets on the way round. The
+ * recorded rule -- "WPTR never goes backwards" -- is the right rule for a
+ * driver that leaves gaps. It is the wrong rule for a circular buffer.
+ *
+ * The CP's work is (WPTR - RPTR) mod 4,096. That arithmetic is correct if and
+ * only if every dword between RPTR and WPTR was written, in order, with
+ * something safe. So the wrap is not "write zero and hope": it is PAD the
+ * remaining dwords to the end of the ring with a one-dword no-op, THEN write
+ * WPTR = 0. The pad is what makes the modular delta equal the real work.
+ *
+ * A zero dword is a type-0 packet with count 0 -- the no-op this ring's own
+ * tail has been full of since b316, which is why those boots' zero-filled
+ * tails never executed anything.
+ *
+ * PREDICTION
+ *
+ *   wptr before wrap  2,996        (b439's last write)
+ *   pad               1,100 dwords of zero, ring[2996..4095]
+ *   RPTR after drain  0            it must wrap, not stop at 4,096
+ *   submissions       12 (6 frames, erase + draw)
+ *   every one         4/4 fences, +1,320 fragments
+ *   final wptr        1,656        (12 x 138, measured from 0)
+ *   panel             ONE block at slot 3, the walk going backwards
+ *                     from slot 9 to slot 3
+ *
+ *   WRAPPED     12/12 4/4, every increment 1,320, RPTR reads < 64, wptr 1,656.
+ *               The ring is circular and motion is unbounded.
+ *   NO WRAP     "ring full" or "ring inconsistent" from the append, or RPTR
+ *               still reading >= 2,996. RPTR is monotonic on this hardware
+ *               and the re-arm needs CP_RB_RPTR written as well.
+ *   STALE       fences 4/4 but fragments wrong or pixels outside the box. The
+ *               pad was not clean and the CP executed something on the way
+ *               round -- the b316 failure, now with a probe that can see it.
+ */
+#define A306_D4_WRAP             1
+#define A306_D4_WRAP_FRAMES      6U
+
+/*
+ * b450 -- the wedge instruments. Both are failure-path only: on a clean boot
+ * they cost a branch and nothing else, so a clean boot is still a clean
+ * measurement of everything else and also counts toward b449's clean streak.
+ *
+ *   A306_D4_WALK 1  on a fence timeout, walk the stream the CP was reading
+ *                   and print every packet boundary with the offset the CP
+ *                   stopped at. Answers "boundary or mid-payload".
+ *   A306_D4_REVIVE 1 on the same timeout, try CP_ME_CNTL=0 and then
+ *                   halt/unhalt, and print whether either brings the fences
+ *                   back. Answers "is a wedge fatal or recoverable".
+ *
+ * The register line (rb_cntl / wptr_delay / rb_base) is NOT gated: three
+ * reads at the head of the panel block, once a boot, and it tests the race
+ * theory b449's header named and then never checked.
+ */
+#define A306_D4_WALK             1
+
+/*
+ * b453 -- the compositor. Off is a control: with it clear the boot is b452
+ * plus a relabel, which is what makes "the frame is composed" attributable to
+ * the block and not to the boot.
+ */
+#define A306_D4_COMPOSE          1
+
+/*
+ * b457 -- pad the ring with one type-3 CP_NOP instead of N executable zero
+ * dwords. Clear is the b456 behaviour and a control: same boot, same block,
+ * one pad.
+ *
+ * KEPT AT 0. b457 set this to 1 and the CP wedged on the first submission
+ * after the first padded wrap, reproducibly: RPTR stopped 80 dwords into a
+ * 138-dword stream, INSIDE a packet, `me=0x20000000`, and neither revive
+ * stage cleared it. b456 had run the same block at the same WPTRs with 1100
+ * and 2992 ZERO dwords and printed `rptr 0` after both, so the variable is
+ * the pad's content and not its length. The value stays here because it is
+ * the record of what was tried, and because a future boot may want to
+ * re-test the type-3 form against a different pad size.
+ */
+#define A306_D4_NOP_PAD          0
+
+/*
+ * b458 -- pad with a type-2 skip plus a header-only type-3 NOP in the last
+ * dword. This is the packet the daily log's b456 plan actually named; b457
+ * tested the type-3 form of the same idea instead, and b457's result does not
+ * predict this one.
+ *
+ * KEPT AT 0. b458 set it to 1 and the CP wedged at the same dword b457 died
+ * at -- rptr 80 of 138, INSIDE a packet, me=0x20000000 -- while b456 had run
+ * the same block at the same WPTRs with zero pads and stayed clean. So the
+ * variable is not which skip encoding: it is executed vs skipped. Both forms
+ * are closed, and both were closed by measurement.
+ *
+ * The value stays for the same reason A306_D4_NOP_PAD does: it is the record,
+ * and the two headers it wrote (8000044b, 800002bf) are the arithmetic a
+ * future boot would want to reuse if the desync is ever understood.
+ */
+#define A306_D4_TYPE2_PAD        0
+
+/*
  * One quad as two triangles. Only the bar uses it now -- the diamond is two
  * triangles that are not a rectangle -- but it is the shape any future layout
  * will want, so it stays beside the bar that needs it.
@@ -3077,8 +5201,18 @@ op2_c3_vb_quad(uint32_t *vb, uint32_t n, float x0, float y0, float x1, float y1)
 	return op2_c3_vb_tri(vb, n, x1, y0, x1, y1, x0, y1);
 }
 
+/*
+ * b434 -- `y` is an argument now, not A306_D4_BAR_Y.
+ *
+ * The second submission has to draw something the first one did not, or its
+ * delta is zero and the measurement cannot say whether the ring was reused or
+ * the draw was silently dropped. Moving the same twelve-block bar down the
+ * panel is the smallest change that makes the second draw's pixels its own:
+ * every vertex is the same vertex, every count is the same count, and the only
+ * thing the hardware sees differently is where they land.
+ */
 static uint32_t
-op2_c3_vb_bar(uint32_t *vb)
+op2_c3_vb_bar(uint32_t *vb, uint32_t y)
 {
 	uint32_t n = 0U, s;
 
@@ -3086,7 +5220,7 @@ op2_c3_vb_bar(uint32_t *vb)
 		const uint32_t x0 = A306_D4_BAR_X +
 		    s * (A306_D4_BAR_W + A306_D4_BAR_GAP);
 		const uint32_t x1 = x0 + A306_D4_BAR_W;
-		const uint32_t y0 = A306_D4_BAR_Y;
+		const uint32_t y0 = y;
 		const uint32_t y1 = y0 + A306_D4_BAR_H;
 
 		if (s < A306_D4_BAR_DONE) {
@@ -3110,6 +5244,130 @@ op2_c3_vb_bar(uint32_t *vb)
  * probes always describe the thing that was drawn.
  */
 #define A306_D4_LAYOUT_BAR      1
+
+/*
+ * b435 -- one block, at slot k, at the loop's row.
+ *
+ * Six vertices, not seventy-two: the loop draws ONE block per frame, so
+ * VFD_INDEX_MAX is 5 rather than 71. That is deliberate. The rule this file
+ * keeps relearning is that a field which has only ever held one value is
+ * unexercised, and VFD_INDEX_MAX has held 71 for two boots running. A second
+ * value that still produces the right count is worth more than a second boot
+ * at the same value.
+ */
+static uint32_t
+op2_c3_vb_frame(uint32_t *vb, uint32_t k)
+{
+	const uint32_t x0 = A306_D4_BAR_X +
+	    k * (A306_D4_BAR_W + A306_D4_BAR_GAP);
+	const uint32_t y0 = A306_D4_FRAME_Y;
+
+	return op2_c3_vb_quad(vb, 0U, x0, y0, x0 + A306_D4_BAR_W,
+	    y0 + A306_D4_BAR_H);
+}
+
+/*
+ * b472 -- the texture image, built by code rather than memcpy'd from a
+ * literal, for the same reason the vertex page is: a layout that is computed
+ * cannot disagree with the descriptor that describes it. The pitch, the
+ * width, the split column and the two colours are one set of defines, and
+ * A306_TEXCONST1 is derived from A306_TEX_W -- so a texture that is 16 wide
+ * and a descriptor that says 16 wide are the same number, not two numbers
+ * that happen to match.
+ *
+ * The image is row-major with a 64-byte stride and 4 bytes a texel, which is
+ * what TILE_MODE LINEAR means and what PITCH 64 says. Every texel left of
+ * A306_TEX_SPLIT is 0xffffffff and every texel at or right of it is
+ * 0x00000000, uniform in y -- so the V coordinate cannot change the result
+ * and the boot does not depend on the sign or the origin of V.
+ */
+static void
+op2_c3_tex_fill(uint32_t *tex)
+{
+	for (uint32_t y = 0; y < A306_TEX_H; y++) {
+		uint32_t *row = tex + (y * A306_TEX_W);
+
+		for (uint32_t x = 0; x < A306_TEX_W; x++) {
+			row[x] = (x < A306_TEX_SPLIT) ?
+			    A306_TEX_WHITE_DW : A306_TEX_BLACK_DW;
+		}
+	}
+	/*
+	 * b567 -- the one texel the composite needs, at the coordinate b565
+	 * MEASURED rather than at the 2x2 block the boundary allowed: the
+	 * colour that came back named (4,8), so (4,8) is the dword this
+	 * writes -- A306_TEX_B_X0 + 1, A306_TEX_B_Y0 + 1. Writing the block's
+	 * lower-left corner instead would have left the sampled texel at the
+	 * page's own white and made a correct blend read as "no second draw".
+	 * Everything else on this page is unchanged, so the page still reads
+	 * "white for x < split" and the b561 line stays true apart from this
+	 * single dword, which the tick names.
+	 */
+	{
+		const uint32_t idx = (A306_TEX_B_Y0 + 1U) * A306_TEX_W +
+		    (A306_TEX_B_X0 + 1U);
+
+		tex[idx] = A306_TEX_A_HALF_DW;
+		/*
+		 * b567 -- READ IT BACK, once. This value is a STORE OF AN
+		 * IMMEDIATE, so the four bytes 0x8000ff00 never appear
+		 * contiguously in the kernel and no preflight can see them: a
+		 * stale build and this one are indistinguishable by `strings`.
+		 * Reading the dword out of the page after the store is a
+		 * measurement of the WRITER, not of the reader (the reader is
+		 * the colour the arm table reports), but it is what separates
+		 * "the texel was wrong" from "the blend was wrong" in one
+		 * line -- and the whole mix depends on this one dword.
+		 */
+		if (!gOP2TexASaid) {
+			gOP2TexASaid = true;
+			IOLog("OP2 GPU8916 F4b-2b: b567 TEXEL A at dword %u "
+			    "(x=%u y=%u) = 0x%08x -- the second draw's "
+			    "fragment, green at alpha 0x80\n",
+			    idx, A306_TEX_B_X0 + 1U, A306_TEX_B_Y0 + 1U,
+			    tex[idx]);
+		}
+	}
+}
+
+/*
+ * b565 -- F5 TEST 2b. THE SAME TEXTURE WITH FOUR TEXELS CHANGED.
+ *
+ * The sampler reads u = c0.x = 0.25 and v = c0.y = 0.5, and BOTH are texel
+ * boundaries (0.25 * 16 = 4.0, 0.5 * 16 = 8.0). Which side of a boundary a
+ * NEAREST sampler rounds to is a centering convention this driver does not
+ * set, so the texel it reads is one of FOUR: (3,7), (4,7), (3,8), (4,8).
+ *
+ * That is why this page changes a 2x2 block and not one texel. The four are
+ * the complete set of texels consistent with the coordinate, so changing all
+ * four keeps the test single-variable -- "the texels at the sampled
+ * coordinate" -- while removing an ambiguity that would otherwise make a
+ * correct sampler look like a null on three of its four possible answers.
+ *
+ * AND THEY ARE FOUR DIFFERENT COLOURS, which turns the ambiguity into an
+ * instrument: the colour that comes back NAMES the texel, so this boot reads
+ * the coordinate out of the hardware instead of assuming the convention.
+ *
+ * Everything else is identical to page A, including texel (12,7) -- the one
+ * arm 6 reads through kFsConstZero -- so arm 6 must stay BLACK on both pages
+ * and remains the control that says the sampler is reading a coordinate.
+ *
+ * Byte order is RGBA8 little-endian: byte 0 R, byte 1 G, byte 2 B, byte 3 A.
+ */
+
+static void
+op2_c3_tex_fill_b(uint32_t *tex)
+{
+	op2_c3_tex_fill(tex);
+	tex[(A306_TEX_B_Y0 + 0U) * A306_TEX_W + A306_TEX_B_X0 + 0U] =
+	    A306_TEX_B_RED;
+	tex[(A306_TEX_B_Y0 + 0U) * A306_TEX_W + A306_TEX_B_X0 + 1U] =
+	    A306_TEX_B_GREEN;
+	tex[(A306_TEX_B_Y0 + 1U) * A306_TEX_W + A306_TEX_B_X0 + 0U] =
+	    A306_TEX_B_BLUE;
+	tex[(A306_TEX_B_Y0 + 1U) * A306_TEX_W + A306_TEX_B_X0 + 1U] =
+	    A306_TEX_B_MAGENTA;
+}
 
 
 /*
@@ -3181,6 +5439,587 @@ op2_c3_load_state_indirect(uint32_t *ring, uint32_t w, uint32_t block,
 	    ((block & 7U) << 19) | ((numUnit & 0x3ffU) << 22);
 	ring[w++] = (srcPhys & ~3U) | (type & 3U);
 	return w;
+}
+
+/*
+ * b472 -- THE WHOLE TEXTURE BIND, IN FOUR PACKETS AND FIFTEEN DWORDS.
+ *
+ * This is fd3_emit.c's emit_textures() plus the TEX_OFFSET register that
+ * fd3_emit_restore() writes once, and the only thing changed is the
+ * transport: fd3 carries the descriptors in the ring (SS_DIRECT) and this
+ * driver names them in the constant page (SS_INDIRECT), because b420
+ * measured that SS_DIRECT does not deliver in the submission that draws and
+ * b423 measured that SS_INDIRECT does. That is a substitution of a proved
+ * mechanism for an unproved one, not a change of the state being described.
+ *
+ * The three loads differ in exactly the three ways the block enum says they
+ * do, and each of the three numbers is copied from the reference's own
+ * arithmetic rather than reasoned about:
+ *
+ *   samplers  block SB_FRAG_TEX     ST_SHADER     DST 16   NUM 1   -> 2 dwords
+ *   texconst  block SB_FRAG_TEX     ST_CONSTANTS  DST 16   NUM 1   -> 4 dwords
+ *   mipaddrs  block SB_FRAG_MIPADDR ST_CONSTANTS  DST 224  NUM 14  -> 14 dwords
+ *
+ * The unit size differs per block -- 2, 4 and 1 dwords -- which looks like a
+ * mistake and is not: fd3 writes both the CP_LOAD_STATE packet length and
+ * NUM_UNIT for each of the three, and they agree at 2, 4 and 1. A unit is
+ * whatever the block is made of, not a fixed number of dwords.
+ *
+ * The 224 is BASETABLE_SZ * FRAG_TEX_OFF = 14 * 16, and the same product is
+ * TPL1_TP_FS_TEX_OFFSET's BASETABLEPTR below. They are the same number
+ * because they are the same address seen from two sides -- the table's base
+ * and the offset the table is loaded at -- and writing them from one
+ * expression is what stops them disagreeing.
+ */
+static uint32_t
+op2_c3_tex_state(uint32_t *ring, uint32_t w, uint32_t constPhys)
+{
+	if (constPhys == 0U) {
+		return w;
+	}
+	/* samplers: 2 dwords a unit, one unit */
+	w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS_TEX,
+	    CP_STATE_TYPE_SHADER, A306_TEX_OFF, 1U,
+	    constPhys + A306_TEX_PAGE_SAMP);
+	/* texture descriptor: 4 dwords a unit, one unit */
+	w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS_TEX,
+	    CP_STATE_TYPE_CONSTANTS, A306_TEX_OFF, 1U,
+	    constPhys + A306_TEX_PAGE_CONST);
+	/* mip address table: 1 dword a unit, fourteen units */
+	w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS_MIPADDR,
+	    CP_STATE_TYPE_CONSTANTS,
+	    A306_MAX_MIP_LEVELS * A306_TEX_OFF, A306_MAX_MIP_LEVELS,
+	    constPhys + A306_TEX_PAGE_MIP);
+	{
+		const uint32_t v = A306_TPL1_FS_TEX_OFFSET;
+
+		w = op2_c3_type0(ring, w, 0x2342U, &v, 1);
+	}
+	return w;
+}
+
+#define A306_DRAW_TGT_BYTES    16384U /* the control target: 64x64 at 256 B */
+#define A306_DRAW_TGT_PATTERN  0xcdcdcdcdU
+
+/*
+ * b500 -- the draw's pages, obtainable on demand.
+ *
+ * A draw needs three things this driver allocates: the page the vertex program
+ * lives in (which also carries kIr3MovOne at offset 984, where
+ * op2_c3_shader_bind points the FS), the page the fragment and vertex
+ * constants are copied into, and the vertex buffer the VFD fetches from.
+ * Until now stateProbe() was the only place that made them, which was fine
+ * while stateProbe was the only place that drew.
+ *
+ * F4b's draw runs at -commit instead, and on that boot stateProbe never runs
+ * at all -- the b499 log has no C3S line -- so every one of those addresses
+ * would be 0 and the draw would be b428's fault exactly: SP_VS_OBJ_START and
+ * VFD_FETCH pointed at address 0, no vertex produced, the draw retires, and
+ * nothing in the log says why.
+ *
+ * This is b496's lesson in a new place. A PRECONDITION THAT IS A MEASUREMENT
+ * ("the pages exist") must be obtainable by whoever needs it, not by whoever
+ * happened to ask first. So the three allocations move here unchanged and in
+ * the same order, and both callers ask for them.
+ *
+ * Idempotent: each block allocates only when its pointer is NULL, and the
+ * contents are re-copied on every call so the programs stay a boot-time input.
+ *
+ * The return value covers only the two failures that were fatal before, the
+ * shader page and the constant page. The vertex page's absence was never
+ * fatal here and still is not: a caller about to draw checks gOP2C3VbPhys
+ * itself and refuses by name, because a fetch from address 0 would measure a
+ * fault that boot did not ask about.
+ */
+bool
+OP2GPU8916::drawPrepare(void)
+{
+	/*
+	 * b343 -- the program in real memory.
+	 *
+	 * fd3 executes shaders out of state memory, not out of the
+	 * CP_LOAD_STATE upload: it points SP_VS_OBJ_START_REG at the shader's
+	 * BO (fd3_program.c:274, OUT_RELOC(ring, vp->bo, 0, 0, 0)) and leaves
+	 * INSTRBUFFERMODE at its default of BUFFER (fd3_program.c:98,
+	 * `vpbuffer = BUFFER`).
+	 *
+	 * This file had the BUFFER *offsets* -- SHADEROBJOFFSET 0 for the VS
+	 * and 128-5 for the FS, which is exactly fd3's fsoff -- but wrote the
+	 * CACHE mode bit and left both OBJ_START registers at 0. So the SP
+	 * was told to execute a program at physical address 0. Nothing faults,
+	 * the draw retires, and no vertex is ever produced: the shape of every
+	 * boot in this project.
+	 *
+	 * The five instructions go in a page the GPU can reach, because
+	 * kIr3CopyConst is kernel text and its physical address is not
+	 * something this driver can name. They are copied at BOTH offsets the
+	 * SP can be told to use -- 0 (the VS's) and (128-5)*8 = 984 (the FS's)
+	 * -- which is free because both stages run the same program.
+	 */
+	if (fShaderVirt == NULL) {
+		fShaderVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
+		    &fShaderPhys);
+		if (fShaderVirt == NULL) {
+			IOLog("OP2 GPU8916 C3S: no shader page\n");
+			return false;
+		}
+	}
+	/*
+	 * b428 -- which five instructions the VERTEX stage runs. kIr3CopyConst
+	 * takes the position from c0; kIr3FetchVertex takes x and y from r1,
+	 * where VFD_DECODE(0).REGID now points. Both are ten dwords, so the
+	 * SP_VS_LENGTH_REG, the OBJ_OFFSET and the HLSQ footprint written
+	 * below are the same numbers either way -- the program is the only
+	 * thing this switch moves.
+	 *
+	 * The FS is deliberately NOT switched: it keeps kIr3FsProbe on its
+	 * own page (b400), so the colour path stays exactly as b427 measured
+	 * it and the fill is still 0xffffffff.
+	 */
+	/*
+	 * b516 -- arm 4 puts the SELECTED program at offset 0, the VS's slot.
+	 *
+	 * drawPrepare's own note has said it since b343: the program goes to
+	 * both offsets "because both stages run the same program". If the FS
+	 * reads offset 0, then every "fragment program" this project has
+	 * claimed to change was a copy nobody reads, and the white box is the
+	 * VS program's own r0. Arm 4 is the direct test: the geometry moves
+	 * with it (the VS is that program now), so the answers are "grey" or
+	 * "nothing drawn", and those are different statements.
+	 */
+	const uint32_t *sel = kOp2FsProgs[gOP2FsProg].prog;
+
+	/*
+	 * b546 -- at +16, not at +0. See A306_PROG_SHIFT_B546: the fetch starts
+	 * two instructions past whatever address this driver declares, and the
+	 * only compensation that does not depend on knowing the units of the
+	 * entry field is to move the bytes. Offset 0 is deliberately left
+	 * untouched, so a black box means the SP really does read it.
+	 */
+	/*
+	 * b548 -- THE VERTEX PROGRAM GOES BACK. b547 wrote the FS's padded
+	 * program here too, and because this page is what the VERTEX stage
+	 * executes (A306_D4_VS_FETCH is 1, so it is kIr3FetchVertex), the clip
+	 * position collapsed and NOT ONE PIXEL was drawn: all 120 arm samples
+	 * read `changed 0/4096` and `first 0xa5a5a5a5`, the untouched sentinel,
+	 * in both the surface and the fill.
+	 *
+	 * That null is the strongest positive result in this series: changing
+	 * these bytes changed what the vertex stage did, so the bytes we write
+	 * here ARE the program. What it could not answer is the FRAGMENT
+	 * question -- with no geometry there are no fragments to colour, so
+	 * b547 destroyed its own instrument. This line puts it back.
+	 */
+	/*
+	 * b558 -- from arm draw 61 the vertex stage is handed the OTHER
+	 * program. The bytes are the variable, the address is not: the bind
+	 * still declares fShaderPhys, and the mode pair is what asks the SP
+	 * to fetch them again.
+	 */
+	memcpy(fShaderVirt,
+	    gOP2VsFlip ? kIr3CopyConst :
+	    (gOP2FsWhere == 4U) ? sel :
+	    (A306_D4_VS_FETCH ? kIr3FetchVertex : kIr3CopyConst),
+	    A306_INSTRLEN * 8U);
+	/*
+	 * b514 -- F4b-2a. The FS program is now whatever the NAME selected
+	 * (kOp2FsProgs[gOP2FsProg]), not the fixed kIr3MovOne. Everything else
+	 * about this copy is unchanged: same offset 984, same ten dwords, so
+	 * every length/offset register in the submission is untouched and the
+	 * program is the only variable.
+	 *
+	 * b515 -- unless the arm puts the selection in the UPLOAD instead. Then
+	 * this copy keeps kIr3MovOne deliberately: the two copies must DIFFER
+	 * or the boot cannot say which one the SP read. Arm 2 writes both, and
+	 * is the control that proves 0.5 can reach the output at all.
+	 */
+	memcpy((void *)((uintptr_t)fShaderVirt +
+	    (128U - A306_INSTRLEN) * 8U),
+	/*
+	 * b561 -- from arm draw 61 this slot holds the SAMPLER instead of
+	 * an immediate. Same ten dwords, so every length and offset
+	 * register in the submission is untouched and the program is the
+	 * only variable -- the same property kIr3MovHalf and kIr3MovOne
+	 * have had since b514, which is what makes the colour attributable.
+	 *
+	 * b563 -- THIS SLOT IS DEAD FOR THE FRAGMENT STAGE, and has been
+	 * since b396 gave it a page of its own. The bind declares
+	 * fShaderFsPhys with SHADEROBJOFFSET 0, so the FS reads
+	 * fShaderFsVirt + 0 and never this offset. b561 and b562 wrote
+	 * here, which is why neither moved the colour; the live write is in
+	 * op2_c3_fs_arm_tick(). Kept because the shared page is still the
+	 * vertex stage's and a reader should see what the old arrangement
+	 * was rather than an unexplained hole.
+	 */
+	    gOP2FsTex ? kIr3SamTex :
+	    gOP2FsEighth ? kIr3MovEighth :
+	    (gOP2FsWhere == 1U || gOP2FsWhere == 3U || gOP2FsWhere == 4U ||
+	        gOP2FsWhere == 5U || gOP2FsWhere == 7U ||
+	        gOP2FsWhere == 8U || gOP2FsWhere == 9U ||
+	        gOP2FsWhere >= 10U)
+	        ? kIr3MovOne : sel,
+	    A306_INSTRLEN * 8U);
+	/*
+	 * b549 -- THE ADDRESS THE BIND DECLARES, WRITTEN WITH OUR BYTES.
+	 *
+	 * b548 settled two things at once: the vertex stage executes the shared
+	 * page from instruction 2 (the pad put the two constant moves there and
+	 * the clip position became exactly (c0.x, c0.y, undefined, undefined) --
+	 * no pixels at all, 120/120 arms at first 0xa5a5a5a5), and the fragment
+	 * stage reads NONE of its own three copies (the same pad on the FS page,
+	 * the block-6 upload and the bind upload moved the box by zero values:
+	 * R=0xbf, A=0xff, B/G the 00/ff patchwork, byte for byte b542-b545).
+	 *
+	 * What is left is the address the bind declares. op2_c3_shader_bind sets
+	 * fsObjStart = shaderPhys with SHADEROBJOFFSET 123, i.e. shared + 984 --
+	 * and +984 holds kIr3MovOne. With the entry two instructions in, the
+	 * fragment fetch would land at shared + 1000.
+	 *
+	 * So: write the padded program at +1000, and change NOTHING else. The
+	 * vertex program at +0 and MovOne at +984 stay exactly as they are, so
+	 * the box cannot collapse and the only variable is this write.
+	 *
+	 * PREDICTION. If the FS reads the address the bind declares, its fetch
+	 * lands on instruction 0 of this program and B goes to 0x3f with G to
+	 * 0x7f -- neither value has appeared in any table this project has
+	 * taken. If nothing moves, the declared address is dead for the fragment
+	 * stage as well, and the only page left is the one the vertex stage
+	 * uses.
+	 */
+	memcpy((void *)((uintptr_t)fShaderVirt +
+	    (128U - A306_INSTRLEN) * 8U + A306_PROG_SHIFT_B546),
+	    kIr3FsPad2XY, A306_INSTRLEN * 8U);
+	/*
+	 * b516 -- arm 3's own page. Written only when that arm is selected, so
+	 * no other arm pays for the allocation or can be explained by it.
+	 */
+	if (gOP2FsWhere == 3U || gOP2FsWhere == 5U || gOP2FsWhere == 7U ||
+	    gOP2FsWhere == 8U || gOP2FsWhere == 9U || gOP2FsWhere >= 10U) {
+		if (gOP2FsPageVirt == NULL) {
+			gOP2FsPageVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
+			    &gOP2FsPagePhys);
+			if (gOP2FsPageVirt == NULL) {
+				IOLog("OP2 GPU8916 F4b-2a: no FS page for arm 3\n");
+				return false;
+			}
+		}
+		memcpy(gOP2FsPageVirt, sel, A306_INSTRLEN * 8U);
+		op2_flush_dcache((vm_offset_t)gOP2FsPageVirt, PAGE_SIZE);
+	}
+	/*
+	 * b523 -- THE CONTROL FOR b522's PANIC. THE PAGE WRITE IS REMOVED.
+	 *
+	 * b522 wrote the page the FS executes with the name-selected program
+	 * (logged, 17 times, with the right program) and the output did not
+	 * move -- so the fetch is cached per address. But that boot then took a
+	 * kernel data abort AFTER a successful control draw, and two
+	 * explanations fit: a latent fault in the render path that b520/b521
+	 * never reached because their pipe wedged at arm 13, or the page write
+	 * itself.
+	 *
+	 * This boot is that same kernel with the write gone and arm 13 still
+	 * retired. ONE variable.
+	 *
+	 *   it panics too   the fault is pre-existing, the wedge was hiding
+	 *                   it, and b522's measurement stands unchanged.
+	 *   it does not     the write is the cause, and b522's result has to
+	 *                   be re-read before anything is built on it.
+	 *
+	 * The b522 source is preserved in the b522 image and in docs/11 7.29.
+	 */
+	op2_flush_dcache((vm_offset_t)fShaderVirt, PAGE_SIZE);
+	gOP2ShaderPhys = (uint32_t)fShaderPhys;
+	/*
+	 * b550 -- the FS page, published the same way and in the same place,
+	 * so the bind declares a page that was filled on this very call.
+	 */
+	gOP2ShaderFsPhys = (uint32_t)fShaderFsPhys;
+	/*
+	 * b552 -- and its VIRTUAL address, because the deferred init bind has
+	 * to write the named program onto this page immediately before it
+	 * declares it. A physical address cannot be written through.
+	 */
+	gOP2ShaderFsVirt = fShaderFsVirt;
+
+	/*
+	 * b420 -- the fragment constants in a page HLSQ can reach, for the
+	 * indirect form of CP_LOAD_STATE. Allocated once and cached; the
+	 * contents are re-copied on every call because kFsConst is the
+	 * experiment's input and may change between boots.
+	 */
+	if (gOP2ConstVirt == NULL) {
+		uint64_t constPhys = 0;
+
+		gOP2ConstVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
+		    &constPhys);
+		if (gOP2ConstVirt == NULL) {
+			IOLog("OP2 GPU8916 C3S: no constant page\n");
+			return false;
+		}
+		gOP2ConstPhys = (uint32_t)constPhys;
+	}
+	memcpy(gOP2ConstVirt, kFsConst, 16U * 4U);
+	/*
+	 * b423 -- the VS block at offset 64 of the same page. Two blocks in
+	 * one page rather than a second allocation: the FS's 16 dwords are
+	 * bytes 0..63, so 64 is the next free dword and the page is already
+	 * proved reachable by HLSQ (b420). The VS block is kVsConst, the
+	 * same 16 dwords the state submission has been uploading by
+	 * SS_DIRECT -- which b422 showed the VS is not reading.
+	 */
+	memcpy((void *)((uintptr_t)gOP2ConstVirt + 64U), kVsConst, 16U * 4U);
+	/*
+	 * b518 -- arm 6's SECOND fragment constant block, at byte 128.
+	 *
+	 * b438 built this for the erase and it is the one instrument in this
+	 * file that can ask a question about the FRAGMENT STAGE rather than
+	 * about a page. kFsConst c0.xy is 0.25/0.5, which are texel
+	 * BOUNDARIES (0.25*16 = 4.0, 0.5*16 = 8.0), so the texel read is one
+	 * of (3,7)/(4,7)/(3,8)/(4,8) -- all of them x<8, the white half;
+	 * kFsConstZero c0.xy is 0.78125, texel 12, in the black half. So a
+	 * fragment program that READS c0 changes
+	 * colour when this block is the one the load names -- and one that
+	 * does not (kIr3MovOne and kIr3MovHalf are both immediates) cannot.
+	 *
+	 * That is exactly the question b514-b517 left open. Every arm so far
+	 * changed an INSTRUCTION PAGE and nothing moved, which is consistent
+	 * with two very different worlds: the SP is executing a latched
+	 * program nobody can replace, or the white is not the fragment
+	 * program's output at all. This arm moves no instruction. It moves
+	 * the DATA a const-reading program would read, and it does so at a
+	 * DIFFERENT ADDRESS (page + 128, not page + 0), so b436's per-address
+	 * fetch cache cannot answer for it.
+	 *
+	 * b476 already measured this on the panel path: the zero block at 128
+	 * turned a white rect black and the count of 0xffffffff fell. So the
+	 * mechanism works on this silicon and the prediction is not a guess.
+	 */
+	if (gOP2FsWhere == 6U) {
+		memcpy((void *)((uintptr_t)gOP2ConstVirt + 128U),
+		    kFsConstZero, 16U * 4U);
+	}
+	/*
+	 * b561 -- F5 TEST 2a: THE TEXTURE PAGE AND ITS THREE TABLES.
+	 *
+	 * Everything below existed as code since b472 and had NO CALLER: the
+	 * page was never allocated, the tables were never written, and
+	 * op2_c3_tex_state() was never in a stream. So TPL1 has never returned
+	 * a texel in this port, and "change one texel and that pixel changes"
+	 * could not be asked until the sampler produced anything at all.
+	 *
+	 * THE PAGE. 16x16 RGBA8, 64 bytes a row, left half white and right half
+	 * black, both uniform in y -- so the U coordinate is the only one that
+	 * can be wrong and the V coordinate is not load-bearing. It is a page
+	 * of its own, not a corner of the vertex or constant page: a fetch that
+	 * read a neighbour's bytes would look exactly like a texture bug.
+	 *
+	 * THE MIP TABLE IS A LIST OF RAW ADDRESSES, and that is read out of the
+	 * reference rather than reasoned about: fd3_emit.c emits one
+	 * OUT_RELOC(ring, rsc->bo, slice->offset, 0, 0) per level and pads the
+	 * rest with zeros, so entry 0 is the texture's own address and the
+	 * other thirteen are 0. A single-level texture needs exactly that.
+	 *
+	 * THE SAMPLER AND THE DESCRIPTOR are A306_TEXSAMP0/1 and
+	 * A306_TEXCONST0..3, whose derivations are at their defines. They go in
+	 * the constant page at 256/264/280 because op2_c3_tex_state() loads them
+	 * by SS_INDIRECT from there -- the same mechanism b423 measured as the
+	 * only one that delivers in the submission that draws.
+	 */
+	if (gOP2TexVirt == NULL) {
+		uint64_t texPhys = 0;
+
+		gOP2TexVirt = IOMallocContiguous(A306_TEX_BYTES, PAGE_SIZE,
+		    &texPhys);
+		if (gOP2TexVirt != NULL) {
+			gOP2C3TexPhys = (uint32_t)texPhys;
+			op2_c3_tex_fill((uint32_t *)gOP2TexVirt);
+			op2_flush_dcache((vm_offset_t)gOP2TexVirt,
+			    A306_TEX_BYTES);
+		}
+	}
+	/*
+	 * b565 -- page B: the same 16x16 image with the four texels the
+	 * coordinate can reach changed to four distinct colours. A separate
+	 * allocation, not an offset in page A, because b435 measured that a
+	 * rewrite at an address the part has already read is a null -- the
+	 * fetch is keyed by ADDRESS.
+	 */
+	if (gOP2TexBVirt == NULL && gOP2C3TexPhys != 0U) {
+		uint64_t texBPhys = 0;
+
+		gOP2TexBVirt = IOMallocContiguous(A306_TEX_BYTES, PAGE_SIZE,
+		    &texBPhys);
+		if (gOP2TexBVirt != NULL) {
+			gOP2C3TexBPhys = (uint32_t)texBPhys;
+			op2_c3_tex_fill_b((uint32_t *)gOP2TexBVirt);
+			op2_flush_dcache((vm_offset_t)gOP2TexBVirt,
+			    A306_TEX_BYTES);
+		}
+	}
+	if (gOP2C3TexPhys != 0U) {
+		uint32_t *t = (uint32_t *)((uintptr_t)gOP2ConstVirt +
+		    A306_TEX_PAGE_SAMP);
+		uint32_t *d = (uint32_t *)((uintptr_t)gOP2ConstVirt +
+		    A306_TEX_PAGE_CONST);
+		uint32_t *m = (uint32_t *)((uintptr_t)gOP2ConstVirt +
+		    A306_TEX_PAGE_MIP);
+		uint32_t i;
+
+		t[0] = A306_TEXSAMP0;
+		t[1] = A306_TEXSAMP1;
+		d[0] = A306_TEXCONST0;
+		d[1] = A306_TEXCONST1;
+		d[2] = A306_TEXCONST2;
+		d[3] = A306_TEXCONST3;
+		/*
+		 * b565 -- mip[0] follows the SELECTION, the same way the FS
+		 * page follows the program name. This line runs on every
+		 * drawPrepare, so a tick that only set the flag would be
+		 * overwritten here; the table is written from one expression
+		 * so the two cannot disagree.
+		 */
+		m[0] = (gOP2TexB && gOP2C3TexBPhys != 0U) ?
+		    gOP2C3TexBPhys : gOP2C3TexPhys;
+		for (i = 1U; i < A306_MAX_MIP_LEVELS; i++) {
+			m[i] = 0U;
+		}
+		if (gOP2TexSaid++ == 0U) {
+			IOLog("OP2 GPU8916 F4b-2b: b561 TEX page 0x%08x, %ux%u "
+			    "RGBA8 pitch %u, left half white (x<%u) right half "
+			    "black; mip[0] 0x%08x; sampler/descriptor at "
+			    "const+%u/+%u, mip at +%u. c0.xy is 0.25/0.5 -- "
+			    "texel BOUNDARIES (4.0, 8.0), so the texel read "
+			    "is one of (3,7)/(4,7)/(3,8)/(4,8), all white\n",
+			    (unsigned)gOP2C3TexPhys, A306_TEX_W, A306_TEX_H,
+			    A306_TEX_PITCH, A306_TEX_SPLIT,
+			    (unsigned)m[0], A306_TEX_PAGE_SAMP,
+			    A306_TEX_PAGE_CONST, A306_TEX_PAGE_MIP);
+		}
+	}
+	op2_flush_dcache((vm_offset_t)gOP2ConstVirt, PAGE_SIZE);
+	/*
+	 * b518 -- which block the NEXT submission's fragment load names.
+	 * Set here, per call, because drawPrepare() runs immediately before
+	 * every draw and gOP2C3FsConstOff is a global the other paths also
+	 * write: leaving it at 128 would silently move the panel paths'
+	 * constants too.
+	 */
+	gOP2C3FsConstOff = (gOP2FsWhere == 6U) ? 128U : 0U;
+
+	/*
+	 * b428 -- the vertex buffer, in a page the VFD can fetch from.
+	 *
+	 * A page for sixteen bytes, for the same reason the constants got one:
+	 * The vertex data is kernel memory and its physical address is not something
+	 * this driver can name, while VFD_FETCH(0) takes an address. The page
+	 * is allocated once and re-filled on every call, so the positions stay
+	 * a boot-time input like kVsConst.
+	 *
+	 * The whole page is flushed, not the sixteen bytes: the VFD reads at
+	 * the granularity of its own fetch, and a line that is half-written is
+	 * a fetch that depends on what happened to be in the cache.
+	 *
+	 * Allocation failure is not fatal here -- the caller checks
+	 * gOP2C3VbPhys and refuses to draw, because a fetch from address 0
+	 * would measure a fault this boot did not intend to ask about.
+	 */
+	if (gOP2VbVirt == NULL) {
+		uint64_t vbPhys = 0;
+
+		/*
+		 * b467 -- eight pages, not one. See A306_D4_VB_PAGES: the
+		 * sustained compositor needs 288 quads at stride 64 and a
+		 * page holds 64 of them.
+		 */
+		gOP2VbVirt = IOMallocContiguous(A306_D4_VB_ALLOC, PAGE_SIZE,
+		    &vbPhys);
+		if (gOP2VbVirt != NULL) {
+			gOP2C3VbPhys = (uint32_t)vbPhys;
+		}
+	}
+	if (gOP2VbVirt != NULL) {
+		/*
+		 * b431 -- the page is filled by code now, not memcpy'd from
+		 * a literal. The count is a runtime value for the same
+		 * reason: a layout that changes with the progress has a
+		 * vertex count that changes with it, and VFD_INDEX_MAX has
+		 * to follow or the last slot is silently clipped.
+		 */
+		if (gOP2DrawQuad != 0U) {
+			/*
+			 * b511 -- the layout has to match the target, and the
+			 * log below has to say which one ran: a line that
+			 * always claims "bar at (27,600)" while the page
+			 * holds a quad at the origin is the same class of
+			 * defect as a flag the decode does not print.
+			 */
+			gOP2C3Verts = op2_c3_vb_quad((uint32_t *)gOP2VbVirt);
+		} else {
+			gOP2C3Verts = A306_D4_LAYOUT_BAR ?
+			    op2_c3_vb_bar((uint32_t *)gOP2VbVirt, A306_D4_BAR_Y) :
+			    op2_c3_vb_diamond((uint32_t *)gOP2VbVirt);
+		}
+		op2_flush_dcache((vm_offset_t)gOP2VbVirt, PAGE_SIZE);
+	}
+	/*
+	 * b560's second vertex page USED TO BE ALLOCATED HERE, and it is gone
+	 * because nothing fetches it any more. b560 (F5 test 1) moved
+	 * VFD_FETCH to a page holding the quad with its right edge at x=32 and
+	 * closed the rung; b561 asks a different question and leaves the
+	 * geometry alone, so an allocation whose only reader was that boot's
+	 * tick would be a page this file fills and never uses -- and its log
+	 * line ("Nothing fetches it until arm draw 60") would be FALSE, which
+	 * is worse than no line at all.
+	 *
+	 * The mechanism is not lost: §7.72-73 records it, gOP2VsAlt and
+	 * gOP2VsAltPhys still exist as its record, and the stream's fetch
+	 * address still tests them -- so re-arming it is an allocation and a
+	 * writer, not a rewrite.
+	 */
+	if (gOP2DrawQuad != 0U) {
+		IOLog("OP2 GPU8916 C3S: b511 vb page 0x%08x, %u vertices, "
+		    "QUAD at (0,0) 64x64 covering the target\n",
+		    gOP2C3VbPhys, gOP2C3Verts);
+	} else {
+	IOLog("OP2 GPU8916 C3S: b476 vb page 0x%08x, %u vertices, %u of %u "
+	    "slots solid, bar %ux%u at (%u,%u)\n",
+	    gOP2C3VbPhys, gOP2C3Verts, A306_D4_BAR_DONE,
+	    A306_D4_BAR_SLOTS, A306_D4_BAR_W, A306_D4_BAR_H,
+	    A306_D4_BAR_X, A306_D4_BAR_Y);
+	}
+
+	/*
+	 * b501 -- the control target. A page the driver owns, drawn into by the
+	 * same stream before the surface is touched, so that a hang can be
+	 * attributed. See DrawResult's ctl fields for the two readings.
+	 *
+	 * Prefilled with a sentinel rather than zeroed: zero is a legitimate
+	 * pixel value (b392 measured 00000000 among the fragment program's
+	 * outputs), so "the draw wrote nothing" and "the draw wrote black" are
+	 * the same reading against a zeroed page and different ones against
+	 * this.
+	 */
+	if (fDrawTgtVirt == NULL) {
+		uint64_t t = 0;
+
+		fDrawTgtVirt = IOMallocContiguous(A306_DRAW_TGT_BYTES,
+		    PAGE_SIZE, &t);
+		if (fDrawTgtVirt != NULL) {
+			fDrawTgtPhys = t;
+		}
+	}
+	if (fDrawTgtVirt != NULL) {
+		uint32_t *q = (uint32_t *)fDrawTgtVirt;
+		uint32_t i;
+
+		for (i = 0; i < A306_DRAW_TGT_BYTES / 4U; i++) {
+			q[i] = A306_DRAW_TGT_PATTERN;
+		}
+		op2_flush_dcache((vm_offset_t)fDrawTgtVirt,
+		    A306_DRAW_TGT_BYTES);
+	}
+
+	return true;
 }
 
 bool
@@ -3369,127 +6208,12 @@ OP2GPU8916::stateProbe(void)
 		w = op2_c3_type0(ring, w, A3XX_SP_SP_CTRL_REG, &sp, 1);
 	}
 	/*
-	 * b343 -- the program in real memory.
-	 *
-	 * fd3 executes shaders out of state memory, not out of the
-	 * CP_LOAD_STATE upload: it points SP_VS_OBJ_START_REG at the shader's
-	 * BO (fd3_program.c:274, OUT_RELOC(ring, vp->bo, 0, 0, 0)) and leaves
-	 * INSTRBUFFERMODE at its default of BUFFER (fd3_program.c:98,
-	 * `vpbuffer = BUFFER`).
-	 *
-	 * This file had the BUFFER *offsets* -- SHADEROBJOFFSET 0 for the VS
-	 * and 128-5 for the FS, which is exactly fd3's fsoff -- but wrote the
-	 * CACHE mode bit and left both OBJ_START registers at 0. So the SP
-	 * was told to execute a program at physical address 0. Nothing faults,
-	 * the draw retires, and no vertex is ever produced: the shape of every
-	 * boot in this project.
-	 *
-	 * The five instructions go in a page the GPU can reach, because
-	 * kIr3CopyConst is kernel text and its physical address is not
-	 * something this driver can name. They are copied at BOTH offsets the
-	 * SP can be told to use -- 0 (the VS's) and (128-5)*8 = 984 (the FS's)
-	 * -- which is free because both stages run the same program.
+	 * b500 -- the three pages, asked for by name. See drawPrepare() for why
+	 * this is a function and not three blocks of allocation here.
 	 */
-	if (fShaderVirt == NULL) {
-		fShaderVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
-		    &fShaderPhys);
-		if (fShaderVirt == NULL) {
-			IOLog("OP2 GPU8916 C3S: no shader page\n");
-			return false;
-		}
+	if (!drawPrepare()) {
+		return false;
 	}
-	/*
-	 * b428 -- which five instructions the VERTEX stage runs. kIr3CopyConst
-	 * takes the position from c0; kIr3FetchVertex takes x and y from r1,
-	 * where VFD_DECODE(0).REGID now points. Both are ten dwords, so the
-	 * SP_VS_LENGTH_REG, the OBJ_OFFSET and the HLSQ footprint written
-	 * below are the same numbers either way -- the program is the only
-	 * thing this switch moves.
-	 *
-	 * The FS is deliberately NOT switched: it keeps kIr3FsProbe on its
-	 * own page (b400), so the colour path stays exactly as b427 measured
-	 * it and the fill is still 0xffffffff.
-	 */
-	memcpy(fShaderVirt,
-	    A306_D4_VS_FETCH ? kIr3FetchVertex : kIr3CopyConst,
-	    A306_INSTRLEN * 8U);
-	memcpy((void *)((uintptr_t)fShaderVirt +
-	    (128U - A306_INSTRLEN) * 8U), kIr3MovOne, A306_INSTRLEN * 8U);
-	op2_flush_dcache((vm_offset_t)fShaderVirt, PAGE_SIZE);
-	gOP2ShaderPhys = (uint32_t)fShaderPhys;
-
-	/*
-	 * b420 -- the fragment constants in a page HLSQ can reach, for the
-	 * indirect form of CP_LOAD_STATE. Allocated once and cached; the
-	 * contents are re-copied on every call because kFsConst is the
-	 * experiment's input and may change between boots.
-	 */
-	if (gOP2ConstVirt == NULL) {
-		uint64_t constPhys = 0;
-
-		gOP2ConstVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
-		    &constPhys);
-		if (gOP2ConstVirt == NULL) {
-			IOLog("OP2 GPU8916 C3S: no constant page\n");
-			return false;
-		}
-		gOP2ConstPhys = (uint32_t)constPhys;
-	}
-	memcpy(gOP2ConstVirt, kFsConst, 16U * 4U);
-	/*
-	 * b423 -- the VS block at offset 64 of the same page. Two blocks in
-	 * one page rather than a second allocation: the FS's 16 dwords are
-	 * bytes 0..63, so 64 is the next free dword and the page is already
-	 * proved reachable by HLSQ (b420). The VS block is kVsConst, the
-	 * same 16 dwords the state submission has been uploading by
-	 * SS_DIRECT -- which b422 showed the VS is not reading.
-	 */
-	memcpy((void *)((uintptr_t)gOP2ConstVirt + 64U), kVsConst, 16U * 4U);
-	op2_flush_dcache((vm_offset_t)gOP2ConstVirt, PAGE_SIZE);
-
-	/*
-	 * b428 -- the vertex buffer, in a page the VFD can fetch from.
-	 *
-	 * A page for sixteen bytes, for the same reason the constants got one:
-	 * The vertex data is kernel memory and its physical address is not something
-	 * this driver can name, while VFD_FETCH(0) takes an address. The page
-	 * is allocated once and re-filled on every call, so the positions stay
-	 * a boot-time input like kVsConst.
-	 *
-	 * The whole page is flushed, not the sixteen bytes: the VFD reads at
-	 * the granularity of its own fetch, and a line that is half-written is
-	 * a fetch that depends on what happened to be in the cache.
-	 *
-	 * Allocation failure is not fatal here -- the caller checks
-	 * gOP2C3VbPhys and refuses to draw, because a fetch from address 0
-	 * would measure a fault this boot did not intend to ask about.
-	 */
-	if (gOP2VbVirt == NULL) {
-		uint64_t vbPhys = 0;
-
-		gOP2VbVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE, &vbPhys);
-		if (gOP2VbVirt != NULL) {
-			gOP2C3VbPhys = (uint32_t)vbPhys;
-		}
-	}
-	if (gOP2VbVirt != NULL) {
-		/*
-		 * b431 -- the page is filled by code now, not memcpy'd from
-		 * a literal. The count is a runtime value for the same
-		 * reason: a layout that changes with the progress has a
-		 * vertex count that changes with it, and VFD_INDEX_MAX has
-		 * to follow or the last slot is silently clipped.
-		 */
-		gOP2C3Verts = A306_D4_LAYOUT_BAR ?
-		    op2_c3_vb_bar((uint32_t *)gOP2VbVirt) :
-		    op2_c3_vb_diamond((uint32_t *)gOP2VbVirt);
-		op2_flush_dcache((vm_offset_t)gOP2VbVirt, PAGE_SIZE);
-	}
-	IOLog("OP2 GPU8916 C3S: b433 vb page 0x%08x, %u vertices, %u of %u "
-	    "slots solid, bar %ux%u at (%u,%u)\n",
-	    gOP2C3VbPhys, gOP2C3Verts, A306_D4_BAR_DONE,
-	    A306_D4_BAR_SLOTS, A306_D4_BAR_W, A306_D4_BAR_H,
-	    A306_D4_BAR_X, A306_D4_BAR_Y);
 
 	/*
 	 * b396 -- the fragment program at offset 0 of its OWN page.
@@ -3523,6 +6247,43 @@ OP2GPU8916::stateProbe(void)
 		}
 	}
 	/*
+	 * b555 -- PAGE B: A DIFFERENT ADDRESS, WRITTEN ONCE.
+	 *
+	 * The flip declares this page instead of the one above from a known arm
+	 * draw onwards. Its content is a constant of the boot -- written here
+	 * and never again -- so that a change in the read-back can only be the
+	 * address and cannot be the bytes. That is the opposite of page A,
+	 * which drawPrepare's caller rewrites on every draw with the named
+	 * program, and it is why the two are separate allocations rather than
+	 * two offsets in one.
+	 *
+	 * The constants are unaffected: the declaration keeps CONSTOBJECTOFFSET
+	 * 128 and SHADEROBJOFFSET 0, exactly as page A's, so a black box would
+	 * mean the program did not load rather than that c0 went missing.
+	 */
+	if (gOP2FsAltVirt == NULL) {
+		gOP2FsAltVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
+		    &gOP2FsAltPhys);
+		if (gOP2FsAltVirt == NULL) {
+			gOP2FsAltPhys = 0;
+			IOLog("OP2 GPU8916 F4b-2a: b555 NO PAGE B -- the flip "
+			    "will refuse and say so; this boot measures "
+			    "nothing about the address\n");
+		} else {
+			memcpy(gOP2FsAltVirt, kIr3MovEighth,
+			    A306_INSTRLEN * 8U);
+			op2_flush_dcache((vm_offset_t)gOP2FsAltVirt,
+			    PAGE_SIZE);
+			IOLog("OP2 GPU8916 F4b-2a: b555 PAGE B 0x%08x holds "
+			    "kIr3MovEighth 0.125 (dwords %08x %08x), page A "
+			    "0x%08x, flip after %u arm draws\n",
+			    (unsigned)gOP2FsAltPhys,
+			    kIr3MovEighth[0], kIr3MovEighth[1],
+			    (unsigned)fShaderFsPhys,
+			    (unsigned)A306_FS_ALT_ARM);
+		}
+	}
+	/*
 	 * b400/b401 -- kIr3FsProbe, not kIr3CopyConst: the FS page carries the
 	 * probe program (b401: three immediates then the constant read last).
 	 * The VS page above still carries kIr3CopyConst, so the two stages no
@@ -3530,7 +6291,52 @@ OP2GPU8916::stateProbe(void)
 	 * test. The length is unchanged at A306_INSTRLEN, so no length or
 	 * offset register moves.
 	 */
-	memcpy(fShaderFsVirt, kIr3FsProbe, A306_INSTRLEN * 8U);
+	/*
+	 * b546 -- the same +16 shift on the FS's own page. If this is the page
+	 * the SP reads, the box becomes R=0x3f A=0x7f (kIr3FsProbeXY's tail
+	 * reads c0.x and c0.y), which is a different answer from the shared
+	 * page's 0xffbf7f3f and therefore separates the two candidates.
+	 */
+	/*
+	 * b551 -- THE NAME SELECTS THE PROGRAM, ON THE PAGE THE SP ACTUALLY
+	 * READS.
+	 *
+	 * b550 proved the register is honoured: the FS page's kIr3FsPad2XY,
+	 * entered at instruction 2, produced B=c0.x=0x40 and G=c0.y=0x80 in
+	 * every enumerated dword. So this page is live. The one thing still
+	 * fixed is its CONTENT -- b550 wrote the same five instructions for
+	 * every draw, so the name could not matter and all sixteen arms drew
+	 * the same colour.
+	 *
+	 * gOP2FsProg is set by op2_c3_fs_select() from the name QuartzCore
+	 * asked for, and OP2AGX calls it immediately before drawSurface, so
+	 * at this point it names THIS draw's program. Writing
+	 * kOp2FsProgs[gOP2FsProg].prog here is one variable: the page's
+	 * contents follow the name instead of a constant.
+	 *
+	 * THE ENTRY IS +2 INSTRUCTIONS, SO THE PREDICTION IS NOT `expect`.
+	 * All three table programs are mov x, mov y, mov z, mov w, end --
+	 * entered at 2 they execute the Z and W movs and leave B and G
+	 * unwritten. So:
+	 *
+	 *   fo1 (kIr3MovHalf,    0.5)  -> R = 0x80, A = 0x80
+	 *   fo2 (kIr3MovQuarter, 0.25) -> R = 0x40, A = 0x40
+	 *   fo0 (kIr3MovOne,     1.0)  -> R = 0xff, A = 0xff
+	 *
+	 * `expect` in the table still says 0x80808080 etc. -- it describes the
+	 * program run from instruction 0, so the arm table will print a
+	 * MISMATCH for a CORRECT answer. The verdict reads R and A, never
+	 * `first` against `expect`.
+	 *
+	 * Every arm sends fo1 except arm 9, which sends fo2. The answer is
+	 * therefore two colours differing by exactly the ratio the table
+	 * names, and neither is 0xffffffff (the untouched box) nor 0x00008040
+	 * (b550's). A boot where every arm agrees is not a null about the
+	 * name -- it says the page write is not being seen, which is a
+	 * different and equally useful finding.
+	 */
+	memcpy((void *)((uintptr_t)fShaderFsVirt + A306_PROG_SHIFT_B547),
+	    kOp2FsProgs[gOP2FsProg].prog, A306_INSTRLEN * 8U);
 	op2_flush_dcache((vm_offset_t)fShaderFsVirt, PAGE_SIZE);
 	{
 		/*
@@ -3617,8 +6423,23 @@ OP2GPU8916::stateProbe(void)
 		 * that can say whether any CP_LOAD_STATE on this part has ever
 		 * been executed.
 		 */
+		/*
+		 * b556 -- the mode pair is now a function of the flip. Before
+		 * it, BUFFER with CACHEINVALID clear: the value b343-b555
+		 * wrote. From the flip on, CACHE + CACHEINVALID, so the SP is
+		 * told the cached copy is stale on the same draw that first
+		 * names page B. See op2_fs_ctrl0_mode() for why the bit that
+		 * was never written is the one worth writing.
+		 *
+		 * THIS SITE IS NOT IN THE ARM SWEEP'S PATH -- stateProbe() is
+		 * the F4b-1 probe, and the sweep's draws never reach it (its
+		 * `b555 DECL page B` line has never printed). The write that
+		 * b556 measured is the bind's; this one is correct for the
+		 * path that does draw through here, and the verdict names only
+		 * the bind.
+		 */
 		const uint32_t v[3] = {
-			(0U << 0) | (1U << 1) | (0U << 2) | (1U << 4) |
+			(0U << 0) | op2_fs_ctrl0_mode() | (1U << 4) |
 			    (1U << 10) | (1U << 18) | (1U << 20) | (1U << 21) |
 			    ((A306_INSTRLEN & 0xffU) << 24),          /* FS_CTRL0 */
 			(A306_CONSTLEN & 0x3ffU) |
@@ -3648,8 +6469,51 @@ OP2GPU8916::stateProbe(void)
 		 * b396: it points at the FS's own page now, whose offset 0 is
 		 * the program, and SHADEROBJOFFSET is 0 to match. Until this
 		 * boot the FS shared the VS's page with its program at +984.
+		 *
+		 * b555 -- AND FROM THE FLIP ONWARDS, IT POINTS AT PAGE B.
+		 *
+		 * This is the declaration the SP sees immediately before it
+		 * executes, so it is the one that has to move: b550 measured
+		 * that the fragment stage runs the program at the address this
+		 * register names, and b552 measured that the same address with
+		 * new bytes does not move it. A different address is the one
+		 * question neither of those asked.
+		 *
+		 * The line is printed once, on the first draw that carries the
+		 * new value, because a verdict that reads "unchanged" from a
+		 * stream that never wrote page B would be a verdict about a
+		 * build that was not this one.
+		 *
+		 * IT DOES NOT FIRE FOR THE SWEEP, and b555 proved that by not
+		 * printing it: stateProbe() is the F4b-1 probe, and the arm
+		 * sweep does not draw through it. The writers that matter for a
+		 * DRAWING submission are op2_c3_shader_bind() and the eight
+		 * slots' own re-bind. The ternary is kept because it is correct
+		 * if this path ever draws; the silence is not a failure.
 		 */
-		const uint32_t v = (uint32_t)fShaderFsPhys;
+		const uint32_t v = (gOP2FsAltOn && gOP2FsAltPhys != 0U)
+		    ? (uint32_t)gOP2FsAltPhys : (uint32_t)fShaderFsPhys;
+
+		if (gOP2FsAltOn && gOP2FsAltPhys != 0U &&
+		    gOP2FsAltLogged == 0U) {
+			gOP2FsAltLogged = 1U;
+			IOLog("OP2 GPU8916 F4b-2a: b555 DECL page B 0x%08x in "
+			    "the drawing submission (page A is 0x%08x, arm "
+			    "draws seen %u)\n", (unsigned)v,
+			    (unsigned)fShaderFsPhys, (unsigned)gOP2ArmN);
+			/*
+			 * b556 -- the mode bits are declared in the SAME
+			 * submission as the address, and said separately, so
+			 * "the address moved and the mode did not" cannot be
+			 * read as one thing.
+			 */
+			if (gOP2FsCacheInv) {
+				IOLog("OP2 GPU8916 F4b-2a: b556 DECL "
+				    "CACHE|CACHEINVALID in the drawing "
+				    "submission (mode bits 0x%08x)\n",
+				    (unsigned)op2_fs_ctrl0_mode());
+			}
+		}
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG + 1U, &v, 1);
 	}
 	{
@@ -3657,7 +6521,8 @@ OP2GPU8916::stateProbe(void)
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OUTPUT_REG, &v, 1);
 	}
 	{
-		const uint32_t v = A306_INSTRLEN;
+		/* b544 -- the FS instruction count, the one variable this boot. */
+		const uint32_t v = A306_FS_LEN_NOW;
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_LENGTH_REG, &v, 1);
 	}
 	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[3], A306_S2_SP_CFG);
@@ -3683,7 +6548,7 @@ OP2GPU8916::stateProbe(void)
 	 * after the uploads.
 	 */
 	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
-	    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, kIr3FsProbe, 10);
+	    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, kIr3FsPad2XY, 10);
 	w = op2_c3_fence(ring, w, statusPhys, kFenceDw[6], A306_S2_FS_SHADER);
 
 	/*
@@ -3739,7 +6604,7 @@ OP2GPU8916::stateProbe(void)
 	IODelay(100);
 	op2_barrier();
 
-	op2_wr(fGPU, AXXX_CP_RB_WPTR, w);
+	op2_ring_publish(fGPU, w, "sub-a");
 	IODelay(100);
 	op2_barrier();
 
@@ -3852,6 +6717,17 @@ OP2GPU8916::stateProbe(void)
 /* Fence words 32..35: clear of C3S's 16..23 so both stay readable. */
 static const uint32_t kDrawFenceDw[A306_D2_FENCES] = { 32, 33, 34, 35 };
 
+/*
+ * b536 -- the bind-only submission's own four fence words, 36..39.
+ *
+ * Clear of C3S's 16..23 and of the draw's 32..35, in both directions: a bind
+ * that wedges must not be able to overwrite the draw's evidence, and a draw
+ * that lands must not make a wedged bind look retired. The status page is 384
+ * dwords, so this is free space.
+ */
+#define A306_D5_BIND_DW         36U
+#define A306_D5_BIND_VAL        0x60000000U
+
 #define A306_D2_FENCE_ALL       0x0000ffffU   /* "every group ran" */
 
 /*
@@ -3915,12 +6791,80 @@ OP2GPU8916::drawState(void)
 	op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
 	IODelay(100);
 	op2_barrier();
-	(void)op2_gpu_rewind(fGPU);
+	{
+		uint32_t rwBefore, rwAfter, rwCntl;
+
+		/*
+		 * b463 -- NO REWIND. START WHERE THE CP IS.
+		 *
+		 * b462 measured what op2_gpu_rewind actually does here:
+		 * `rewind 136 -> 144, cntl 0x0800000e, wptr 0`. The
+		 * read-modify-write around CP_RB_RPTR_WR is honoured as a
+		 * register write and ignored as a pointer write -- RPTR went
+		 * 136 -> 144, i.e. it advanced, it did not reset. C3S shows
+		 * the same thing (`11 -> 16`) and has all along.
+		 *
+		 * So the helper's name is a lie on this CP, and its
+		 * `CP_RB_WPTR = 0` is the b316 hazard written down: WPTR
+		 * below RPTR with the gap still holding old streams. At
+		 * 4,096 that gap is (0 - 136) mod 4096 = 3,960 dwords of
+		 * stale walk which happens to end on 0 and is then
+		 * overwritten by the real submit -- harmless, and invisible
+		 * for as long as the ring stayed 4,096. At 16,384 the same
+		 * gap is 16,248 dwords and the CP ends up at RPTR=16,416,
+		 * past the end of the ring, BUSY, with no fence landed
+		 * (b461).
+		 *
+		 * b463 TRIED THAT FIX AND IT DOES NOT WORK EITHER. Starting
+		 * the stream at RPTR made the arithmetic exactly right --
+		 * `start 136`, `RPTR=229 WPTR=229`, i.e. the CP walked
+		 * precisely the 93 dwords -- and the draw still landed 0/4
+		 * with AHB_ERR moved from its resting 0x9c to 0x33100940.
+		 * So this stream depends on being at ring[0] for a reason
+		 * the probe does not state, and moving it is not a one-line
+		 * change.
+		 *
+		 * Hence: the rewind call is restored and the ring stays at
+		 * 4,096. This path works by modulo luck and that luck is
+		 * part of the boot; the ring size cannot grow until this
+		 * placement is reworked properly. See the b463 record.
+		 */
+		rwBefore = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+		(void)op2_gpu_rewind(fGPU);
+		rwAfter = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+		rwCntl = op2_rd(fGPU, AXXX_CP_RB_CNTL);
+		/*
+		 * b462 -- WHAT THE REWIND ACTUALLY DID.
+		 *
+		 * b461 moved the ring to 16,384 dwords and this submission --
+		 * the first in the boot that rewinds and then writes a fresh
+		 * stream at ring[0] -- left the CP BUSY with RPTR=16,416,
+		 * 32 dwords PAST the end of the ring, and no fence landed.
+		 * C2's scratch test and C3S's 8/8 fences both pass at
+		 * 16,384, so the ring is not broken; this path is.
+		 *
+		 * C3S prints the same pair and shows the rewind landing on
+		 * 16 rather than 0 -- the CP consumes the sacrificial head.
+		 * So the value here is not assumed: if it is not small, the
+		 * rewind did not latch and the 93-dword delta the submit
+		 * relies on was never the delta the CP used. If it IS small,
+		 * the rewind worked and the CP walked 16,416 dwords from a
+		 * start it should have stopped at, which is a different bug
+		 * and a different fix.
+		 */
+		IOLog("OP2 GPU8916 C3D: rewind %u -> %u, cntl 0x%08x, "
+		    "wptr %u\n", rwBefore, rwAfter, rwCntl,
+		    op2_rd(fGPU, AXXX_CP_RB_WPTR));
+	}
 
 	/*
 	 * The template b313 proved: 16 sacrificial dwords (the line a rewind
 	 * loses) and then a type-0 primer, because the first packet the CP
 	 * executes after a rewind must be a type-0 register write.
+	 *
+	 * b463 tried writing the stream at RPTR instead of ring[0] and it did
+	 * not work; see the note above. The head stays and the stream stays at
+	 * ring[0], which is the layout every boot in this project has measured.
 	 */
 	w = 0;
 	{
@@ -4082,7 +7026,7 @@ OP2GPU8916::drawState(void)
 	op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
 	IODelay(100);
 	op2_barrier();
-	op2_wr(fGPU, AXXX_CP_RB_WPTR, w);
+	op2_ring_publish(fGPU, w, "sub-b");
 	IODelay(100);
 	op2_barrier();
 	op2_wr(fGPU, AXXX_CP_ME_CNTL, 0);
@@ -4254,6 +7198,24 @@ static const uint32_t kPointFenceDw[A306_D3_FENCES] = { 40, 41, 42, 43 };
 #define A306_D4_PANEL_FENCE_DW  88U
 
 /*
+ * b434 -- the second submission's own four fences, at 104..107.
+ *
+ * A second submission needs its own words, not because the first one's are
+ * still being read but because reusing them would make the two streams
+ * indistinguishable: a fence value of 0xc3d40191 in dword 88 says "a stream
+ * with fence base 400 retired here", and if both streams wrote it the boot
+ * could not tell one landing from two. Distinct slots and distinct values
+ * make "4/4" mean the second stream and nothing else.
+ *
+ * 104 is clear of everything the comment above lists, and of the 96..99 the
+ * drain probe uses in the branch below the panel probe (which returns before
+ * reaching it, so the two never coexist -- but a slot that is only free
+ * because of a return is a slot that will be reused by accident later).
+ */
+#define A306_D4_PANEL_FENCE2_DW 104U
+#define A306_D4_PANEL_FENCE2_V  (A306_D4_BASE + 500U)
+
+/*
  * b424 -- the target's geometry, as data instead of four independent macros.
  *
  * The stream below has to describe a target in five places (FBDIM, BUF_INFO's
@@ -4288,6 +7250,32 @@ static const op2_c3_geom kGeomPanel = { A306_PANEL_W,   A306_PANEL_H,
 					A306_PANEL_PITCH };
 /* Which target the next submission describes. Reset to 64x64 after any use. */
 static const op2_c3_geom *gOP2C3Geom = &kGeom64;
+
+/*
+ * b511 -- the geometry of whatever is actually being drawn into, filled in
+ * by drawSurface() from the surface's own width/height/bytesPerRow and
+ * pointed at for the length of that submission. It is a separate object
+ * rather than a mutated kGeom64 because kGeom64 is the control draw's
+ * target and the two submissions must not be able to disagree about it.
+ */
+static op2_c3_geom gOP2DrawGeom;
+
+/*
+ * b448 -- a scissor override for one submission, 0 meaning "the whole target".
+ *
+ * Every draw this driver has ever issued carried a scissor covering the entire
+ * target, so the field has only ever held ONE value -- which by this project's
+ * own rule means it is unexercised. b447 measured a full-screen fill at 22 ms
+ * and 18 M/s, and the driver at 281 us per submission, so the only way a UI
+ * gets a usable frame rate is by touching less than the whole panel. That
+ * needs the scissor to actually clip, and nobody has asked it to.
+ *
+ * The bottom-right corner is what moves; the top-left stays (0,0). That is
+ * enough for a dirty rect anchored at the origin, and it keeps the experiment
+ * to one variable: the SIZE of the region, not its position.
+ */
+static uint32_t gOP2C3ScissorW = 0U;
+static uint32_t gOP2C3ScissorH = 0U;
 
 /*
  * RB_MODE_CONTROL (0x20c0): GMEM_BYPASS, RENDER_MODE = RB_RENDERING_PASS(0),
@@ -4594,7 +7582,12 @@ static const op2_c3_geom *gOP2C3Geom = &kGeom64;
  *
  * COMPONENT_ENABLE 0xf = write RGBA.
  */
-#define A306_MRT0_CONTROL       ((12U << 8) | (0x0fU << 24))
+/*
+ * b566 -- RB BLEND. The definitions are ABOVE op2_c3_fs_arm_tick(), because
+ * the tick logs the words it writes and a macro must precede its user (b563).
+ * docs/08 has carried RB_MRT[0].BLEND_CONTROL at 0x20c7 as 0 since the map was
+ * written, and 0 is "no blend". The layout is a3xx.xml's RB_MRT array.
+ */
 /*
  * VGT_DRAW_INITIATOR: PRIM_TYPE 9 = DI_PT_POINTLIST, SOURCE_SELECT 2 =
  * DI_SRC_SEL_AUTO_INDEX, VIS_CULL 0 = ignore, INDEX_SIZE 0 = none,
@@ -4756,6 +7749,34 @@ static const op2_c3_geom *gOP2C3Geom = &kGeom64;
                                          * and the page scan at 768..1023 */
 #define A306_D4_SAMPLE_N        16U
 #define A306_CP_EVENT_ZPASS_DONE 21U
+
+/*
+ * b435 -- read a status-page dword the GPU wrote, with its cache line
+ * invalidated first.
+ *
+ * op2_c3_sysmem_run ends with op2_flush_dcache(st32, 512). 512 bytes is lines
+ * 0..7, i.e. dwords 0..127, which is exactly the fences at 48..111. The sample
+ * counters live at dword 384 -- byte 1,536, line 24, twelve lines past the end
+ * of that flush -- so every read of them since b380 has been served from the
+ * CPU's cache and the flush has never reached them.
+ *
+ * It has not shown up as a wrong number yet, and b434 is the reason it could
+ * not: both of its submissions produced 15,840 fragments, so a stale read and
+ * a fresh read print the same value. That is the shape of an instrument that
+ * cannot fail -- and the frame loop below would inherit it exactly, because
+ * twelve frames that each draw 1,320 fragments read 1,320 twelve times whether
+ * this is fixed or not.
+ *
+ * So it is fixed before anything is built on it. If b435's control reads
+ * something other than 31,680 for the two bar draws, that is the old value
+ * being stale and this being the first honest read of it.
+ */
+static uint32_t
+op2_c3_status_rd(volatile uint32_t *st, uint32_t dw)
+{
+	op2_flush_dcache((vm_offset_t)(st + dw), 64);
+	return st[dw];
+}
 
 
 struct op2_c3_point {
@@ -4957,7 +7978,7 @@ OP2GPU8916::drawPoint(void)
 	op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
 	IODelay(100);
 	op2_barrier();
-	op2_wr(fGPU, AXXX_CP_RB_WPTR, w);
+	op2_ring_publish(fGPU, w, "sub-c");
 	IODelay(100);
 	op2_barrier();
 	op2_wr(fGPU, AXXX_CP_ME_CNTL, 0);
@@ -5833,6 +8854,7 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_D4_VFD_FETCH_ATTR      0x01000407U
 #define A306_D4_VFD_DECODE_ATTR     0x28004043U
 
+
 /*
  * PC_PRIM_VTX_CNTL (0x21ec) is not a primtype register, and 2c's 9 is not a
  * primtype. a3xx.xml gives it:
@@ -5993,6 +9015,31 @@ op2_gpu_ring_append(volatile uint32_t *gpu, uint32_t need, uint32_t *rptr)
 	uint32_t rp = op2_rd(gpu, AXXX_CP_RB_RPTR);
 
 	/*
+	 * b530 -- THE RANGE CHECK HAS TO COME BEFORE THE ADDITION.
+	 *
+	 * `wptr + need > A306_RB_CP_DWORDS` is an unsigned sum of a value that
+	 * is supposed to be inside the ring. When WPTR has left the ring the
+	 * sum wraps: 0xFFFFFF00 + 780 is 0x2C, which is not greater than 16384,
+	 * so this function returned 0xFFFFFF00 as a valid append position and
+	 * the caller wrote the stream at `ring + 0xFFFFFF00`. That is a wild
+	 * kernel write, and it is the same shape as the b515 sentinel: a bound
+	 * that is checked in a form the fault can step around.
+	 *
+	 * Both pointers are therefore range-checked as they are, before any
+	 * arithmetic, and a pointer outside the ring is refused with its value
+	 * on the record. The recovery belongs one level up, in
+	 * op2_c3_ring_resync(), because it needs to know the ring is being
+	 * re-established rather than merely that this append did not fit.
+	 */
+	if (wptr >= A306_RB_CP_DWORDS || rp >= A306_RB_CP_DWORDS) {
+		IOLog("OP2 GPU8916 C3Y: b530 ring pointer out of range: "
+		    "WPTR=%u RPTR=%u ring %u - refusing the append\n",
+		    wptr, rp, A306_RB_CP_DWORDS);
+		*rptr = rp;
+		return ~0U;
+	}
+
+	/*
 	 * WPTR should be at or ahead of RPTR. If it is not, the ring is in a
 	 * state this driver did not intend -- report it rather than pick one
 	 * and hope, because appending behind RPTR is the wrap that caused all
@@ -6003,7 +9050,7 @@ op2_gpu_ring_append(volatile uint32_t *gpu, uint32_t need, uint32_t *rptr)
 		    "- appending at RPTR\n", wptr, rp);
 		wptr = rp;
 	}
-	if (wptr + need > A306_RB_CP_DWORDS) {
+	if (need > A306_RB_CP_DWORDS - wptr) {
 		IOLog("OP2 GPU8916 C3Y: ring full: WPTR=%u + %u > %u\n",
 		    wptr, need, A306_RB_CP_DWORDS);
 		*rptr = rp;
@@ -6011,6 +9058,80 @@ op2_gpu_ring_append(volatile uint32_t *gpu, uint32_t need, uint32_t *rptr)
 	}
 	*rptr = rp;
 	return wptr;
+}
+
+/*
+ * b528 -- EVERY PUBLISH OF WPTR GOES THROUGH HERE, AND SAYS SO.
+ *
+ * b527 took zero wraps, so nothing inside op2_c3_ring_wrap ran and the boot
+ * could not say how the ring reached WPTR=74244 on a 16384-dword ring. The
+ * answer has to be upstream: op2_gpu_ring_append REFUSES an append that does
+ * not fit and does not touch the pointer, so the value that killed the ring
+ * was written by one of the callers below -- and until now not one of them was
+ * on the record.
+ *
+ * Each site keeps its own label, so a log line names the publisher rather than
+ * merely reporting that some publisher existed:
+ *
+ *   sub-a, sub-b, sub-c   the three staged submission paths
+ *   sysmem-a, sysmem-b    op2_c3_sysmem_run's two publishes
+ *   timed                 op2_c3_timed_run
+ *   rect                  the panel rectangle counter
+ *   ib                    the C3 indirect-buffer submit
+ *
+ * The first 24 publishes print unconditionally -- the start of the ring's life
+ * is where the progression is readable -- and an out-of-range publish prints
+ * always, however many there have been. That is the one line this boot exists
+ * to catch: a WPTR past A306_RB_CP_DWORDS, which the CP can never consume and
+ * which op2_c3_ring_wrap will then decline to wrap for the rest of the boot.
+ *
+ * Instrumentation only: the write still happens, unchanged, after the log.
+ */
+static void
+op2_ring_publish(volatile uint32_t *gpu, uint32_t w, const char *who)
+{
+	static uint32_t n;
+	uint32_t rp = op2_rd(gpu, AXXX_CP_RB_RPTR);
+	int bad = (w > A306_RB_CP_DWORDS);
+
+	if (bad || n < 24U) {
+		IOLog("OP2 GPU8916 C3Y: b528 PUBLISH %s w %u rptr %u ring %u%s\n",
+		    who, w, rp, A306_RB_CP_DWORDS, bad ? " OUT-OF-RANGE" : "");
+		n++;
+	}
+	op2_wr(gpu, AXXX_CP_RB_WPTR, w);
+
+	/*
+	 * b530 -- DOES THE REGISTER KEEP WHAT WE WROTE?
+	 *
+	 * b528 put every publish on the record and proved none of them was out
+	 * of range, yet the register later reads 74244 on a 16384-dword ring --
+	 * and 74244 is the SAME NUMBER in b526, b527 and b529, three boots with
+	 * different histories. A value that does not depend on history is not a
+	 * value our appends produced.
+	 *
+	 * The only way to settle that is to read the register back after
+	 * writing it. If it returns what we wrote, the register is ours and the
+	 * later 74244 was written by something else (the CP writing back
+	 * despite CP_RB_CNTL.NO_UPDATE, which is the remaining candidate). If it
+	 * returns something else, then every `start` this driver has ever
+	 * computed came from a register that does not hold what we put in it,
+	 * and the ring accounting has been wrong at the source the whole time.
+	 *
+	 * Eight reports, because the first divergence is the finding and the
+	 * rest are the same fault repeating.
+	 */
+	{
+		static uint32_t drift;
+		uint32_t back = op2_rd(gpu, AXXX_CP_RB_WPTR);
+
+		if (back != w && drift < 8U) {
+			IOLog("OP2 GPU8916 C3Y: b530 DRIFT %s wrote %u read %u "
+			    "rptr %u (%u)\n", who, w, back,
+			    op2_rd(gpu, AXXX_CP_RB_RPTR), drift + 1U);
+			drift++;
+		}
+	}
 }
 
 /*
@@ -6074,7 +9195,7 @@ op2_c3_shader_bind(uint32_t *ring, uint32_t w, uint32_t shaderPhys)
 	}
 
 	const uint32_t vs[3] = {
-		(0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
+		(0U << 0) | op2_vs_ctrl0_mode() | (1U << 4) | (1U << 10) |
 		    (0U << 20) | (1U << 21) |
 		    ((A306_INSTRLEN & 0xffU) << 24),          /* VS_CTRL0 */
 		(A306_CONSTLEN & 0x3ffU) |
@@ -6083,13 +9204,93 @@ op2_c3_shader_bind(uint32_t *ring, uint32_t w, uint32_t shaderPhys)
 		(0U << 0) | (0xFCU << 8),                         /* VS_PARAM */
 	};
 	const uint32_t vso[2] = { 0U, shaderPhys };   /* OBJ_OFFSET, OBJ_START */
+	/*
+	 * b516 -- arm 3 points the FS at its own page with OBJ_OFFSET 0, which
+	 * is the only arm where the hand-decoded SHADEROBJOFFSET field is not
+	 * part of the question.
+	 */
+	/*
+	 * b536 -- arm 14 is arm 3's BYTES, delivered in a different
+	 * SUBMISSION. Same OBJ_OFFSET 0, same OBJ_START = the FS's own page,
+	 * same kIr3CopyConst in the block-6 upload, same page contents. The
+	 * only thing that moves is where the stream ends: arm 3's bind is
+	 * inside the drawing submission, arm 14's is a submission of its own
+	 * with no draw in it.
+	 *
+	 * That is why 14 is added HERE rather than given its own addressing:
+	 * a second change would leave the boot unable to say which one
+	 * mattered, and arm 3 already measured the address.
+	 */
+	/*
+	 * b550 -- THE REGISTER FINALLY AGREES WITH THE BYTES.
+	 *
+	 * This is the defect 7.53 named and nobody had fixed: drawPrepare writes
+	 * SP_FS_OBJ_START = fShaderFsPhys, and then THIS function -- which runs
+	 * after it -- overwrites that register with the SHARED page. So every
+	 * boot from b343 on declared the shared page to the fragment stage, and
+	 * the FS's own page was filled but never named. b543 and b548 both
+	 * changed that page and measured a null about a register that had
+	 * already been overwritten.
+	 *
+	 * The address is also the last one left: b549 wrote the padded program
+	 * at shared + 1000, which is where the bind's own declaration
+	 * (SHADEROBJOFFSET 123, entry +2) says the fetch lands, and the output
+	 * did not move by one value. Page, block-6 upload, bind upload, shared
+	 * +984, shared +1000 -- all excluded. What was never tried is declaring
+	 * the page the FS's bytes are actually in.
+	 *
+	 * fsObjOff goes to 0 to match: the program is at offset 0 of that page,
+	 * not at 123.
+	 *
+	 * PREDICTION. The FS page holds kIr3FsPad2XY (nop, nop, mov r0.x<-c0.x,
+	 * mov r0.y<-c0.y, end). Entered at instruction 2 -- the entry this
+	 * project measured in b547 -- it writes B = c0.x and G = c0.y, and
+	 * leaves R and A unwritten.
+	 *
+	 * c0 is (0.25, 0.5, 0.75, 1.0), so the two channels become 0.25 and
+	 * 0.5. WHICH BYTES those land on is not decidable from anything this
+	 * project has measured, and the prediction must not pretend it is:
+	 *
+	 *   0.25 -> 0x40 rounded, 0x3f truncated
+	 *   0.50 -> 0x80 rounded, 0x7f truncated
+	 *   0.75 -> 0xbf BOTH ways  <-- the only value we have ever seen
+	 *
+	 * R = 0xbf in every table since b542 is consistent with either rule,
+	 * so a boot that produces (0x3f, 0x7f) and a boot that produces
+	 * (0x40, 0x80) are both "the register was honoured". What they are
+	 * NOT is a mixture: B and G must obey the SAME rule, so 0x3f with
+	 * 0x80 is not this program and has to be reported as such.
+	 *
+	 * Either way the signature is unmistakable: B and G stop being the
+	 * 00/ff patchwork and become two uniform values near a quarter and a
+	 * half, while R and A stay the patchwork. No table this project has
+	 * taken contains such a dword.
+	 *
+	 * If nothing moves, the FS's address register is inert and the
+	 * fragment stage is not addressable at all, which is a far stronger
+	 * statement than any null so far.
+	 *
+	 * GUARD: the page is allocated by drawPrepare, and this bind runs before
+	 * the first draw. A zero physical address is not a page, so fall back to
+	 * the shared page rather than point the SP at 0.
+	 */
+	const uint32_t fsObjOff = 0U;
+	/*
+	 * b555 -- gOP2FsDeclStart is how the flip's own bind names page B
+	 * without a second copy of this function. It is set immediately
+	 * before that one call and cleared immediately after, so the init
+	 * bind and every arm's bind keep the value b550 measured.
+	 */
+	const uint32_t fsObjStart =
+	    (gOP2FsDeclStart != 0U) ? gOP2FsDeclStart :
+	    ((gOP2ShaderFsPhys != 0U) ? gOP2ShaderFsPhys : shaderPhys);
 	const uint32_t fsc[3] = {
-		(0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
+		(0U << 0) | op2_fs_ctrl0_mode() | (1U << 4) | (1U << 10) |
 		    (1U << 18) | (1U << 20) | (1U << 21) |
 		    ((A306_INSTRLEN & 0xffU) << 24),          /* FS_CTRL0 */
 		(A306_CONSTLEN & 0x3ffU) |
 		    (A306_CONSTFOOTPRINT << 10) | (63U << 24),   /* FS_CTRL1 */
-		(128U << 16) | ((128U - A306_INSTRLEN) << 25),    /* OBJ_OFFSET */
+		(128U << 16) | (fsObjOff << 25),                 /* OBJ_OFFSET */
 	};
 	const uint32_t len = A306_INSTRLEN;
 	const uint32_t hlsq[2] = {
@@ -6103,10 +9304,127 @@ op2_c3_shader_bind(uint32_t *ring, uint32_t w, uint32_t shaderPhys)
 	w = op2_c3_type0(ring, w, A3XX_SP_VS_OBJ_OFFSET_REG, vso, 2);
 	w = op2_c3_type0(ring, w, A3XX_SP_VS_LENGTH_REG, &len, 1);
 	w = op2_c3_type0(ring, w, A3XX_SP_FS_CTRL_REG0, fsc, 3);
-	w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG + 1U, &shaderPhys, 1);
-	w = op2_c3_type0(ring, w, A3XX_SP_FS_LENGTH_REG, &len, 1);
+	w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG + 1U, &fsObjStart, 1);
+	{
+		/* b544 -- same value as drawPrepare: the FS count is one register. */
+		const uint32_t fslen = A306_FS_LEN_NOW;
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_LENGTH_REG, &fslen, 1);
+	}
 	w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, hlsq, 2);
 
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS, CP_STATE_TYPE_SHADER,
+	    0, A306_INSTRLEN, kIr3CopyConst, 10);
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS, CP_STATE_TYPE_CONSTANTS,
+	    0, 8, kVsConst, 16);
+	/*
+	 * b515 -- the SECOND copy of the fragment program. Until now this
+	 * always uploaded kIr3CopyConst and nobody could tell whether it
+	 * mattered, because the page carried the same bytes. It is the arm-1
+	 * carrier: with gOP2FsWhere == 1 or 2 the selected program goes here
+	 * and the page keeps kIr3MovOne, so the boot can say which copy the SP
+	 * executed. b516 narrows the condition: arms 3 and 4 must leave this
+	 * copy at kIr3CopyConst, or their result could be explained by it.
+	 */
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS, CP_STATE_TYPE_SHADER,
+	    0, A306_INSTRLEN,
+	    (gOP2FsWhere == 1U || gOP2FsWhere == 2U)
+	        ? kOp2FsProgs[gOP2FsProg].prog : kIr3FsPad2XY,
+	    10);
+	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS, CP_STATE_TYPE_CONSTANTS,
+	    A306_FS_CONST_DSTOFF, 8, kFsConst, 16);
+
+	return w;
+}
+
+/*
+ * b521 -- the same bind, in fd3's order. ONE variable: the sequence.
+ *
+ * b520 measured two things (docs/11 §7.27):
+ *
+ *   - none of the bind's DECLARATIONS makes the SP reload: arms 10, 11 and
+ *     12 (HLSQ stage control, SP_FS_CTRL_REG0/1, both) sit exactly on the
+ *     arm-9 baseline with the pipe retiring every fence;
+ *   - the bind AS THIS DRIVER ISSUES IT wedges the CP permanently -- arm 13
+ *     read fences 0/4 and all 39 later draws read 0/0.
+ *
+ * What b520 deliberately held constant is the order, and it is inverted
+ * against the reference. From fd3_program.c (25.0.7), the non-binning
+ * branch, read rather than remembered:
+ *
+ *   HLSQ_CONTROL_0..3            four dwords; SPSHADERRESTART + CONSTFULLUPDATE
+ *   HLSQ_VS_CONTROL, FS_CONTROL  one 2-dword packet
+ *   SP_VS_LENGTH_REG
+ *   SP_VS_CTRL_REG0, 1, PARAM    three dwords
+ *   SP_VS_OBJ_OFFSET_REG, 2      OFFSET then OBJ_START -- the VS latch, last
+ *   SP_FS_LENGTH_REG
+ *   SP_FS_CTRL_REG0, 1           two dwords, NOT three
+ *   SP_FS_OBJ_OFFSET_REG, 2      OFFSET then OBJ_START -- the FS latch, last
+ *
+ * This driver issues: CTRL_REG0 (+OBJ_OFFSET bundled as dword 3) -> OBJ_START
+ * -> LENGTH -> HLSQ. The latch is therefore written BEFORE the length it is
+ * supposed to commit, and the stage control arrives after everything else.
+ * A latch written before its data is not a latch, and on this part it looks
+ * like it deadlocks the CP rather than being ignored.
+ *
+ * This is the same values in fd3's sequence and nothing else. The three
+ * inversions move together because this is the reference implementation, not
+ * a bisection of it: a partial reorder can still deadlock and would then say
+ * nothing about whether a correct bind can work in a draw at all. If it
+ * works, the three moves get separated afterwards.
+ *
+ * op2_c3_shader_bind() is untouched, so the init stream and every baseline
+ * arm stay reproducible across the two boots. Only arm 13 calls this.
+ */
+static uint32_t
+op2_c3_shader_bind_fd3(uint32_t *ring, uint32_t w, uint32_t shaderPhys,
+    uint32_t fsObjOff, uint32_t fsObjStart)
+{
+	const uint32_t hc[4] = {
+		A306_HLSQ0_KICK, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+	};
+	const uint32_t hlsq[2] = {
+		(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
+		    ((A306_INSTRLEN & 0xffU) << 24),          /* VS: const 0   */
+		(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+		    ((A306_INSTRLEN & 0xffU) << 24),          /* FS: const 128 */
+	};
+	const uint32_t vs[3] = {
+		(0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
+		    (0U << 20) | (1U << 21) |
+		    ((A306_INSTRLEN & 0xffU) << 24),          /* VS_CTRL0 */
+		(A306_CONSTLEN & 0x3ffU) |
+		    (A306_CONSTFOOTPRINT << 10) |
+		    (A306_VS_TOTAL_IN << 24),                 /* VS_CTRL1 */
+		(0U << 0) | (0xFCU << 8),                         /* VS_PARAM */
+	};
+	const uint32_t fsc[2] = {
+		(0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
+		    (1U << 18) | (1U << 20) | (1U << 21) |
+		    ((A306_INSTRLEN & 0xffU) << 24),          /* FS_CTRL0 */
+		(A306_CONSTLEN & 0x3ffU) |
+		    (A306_CONSTFOOTPRINT << 10) | (63U << 24),   /* FS_CTRL1 */
+	};
+	/* fd3 writes OFFSET and START as ONE 2-dword packet, offset first. */
+	const uint32_t vso[2] = { 0U, shaderPhys };
+	const uint32_t fso[2] = {
+		(128U << 16) | (fsObjOff << 25), fsObjStart
+	};
+	const uint32_t len = A306_INSTRLEN;
+
+	w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, hc, 4);
+	w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, hlsq, 2);
+	w = op2_c3_type0(ring, w, A3XX_SP_VS_LENGTH_REG, &len, 1);
+	w = op2_c3_type0(ring, w, A3XX_SP_VS_CTRL_REG0, vs, 3);
+	{
+		/* b544 -- same value as drawPrepare: the FS count is one register. */
+		const uint32_t fslen = A306_FS_LEN_NOW;
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_LENGTH_REG, &fslen, 1);
+	}
+	w = op2_c3_type0(ring, w, A3XX_SP_FS_CTRL_REG0, fsc, 2);
+	w = op2_c3_type0(ring, w, A3XX_SP_VS_OBJ_OFFSET_REG, vso, 2);
+	w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG, fso, 2);
+
+	/* The uploads are unchanged: b519 says they are not the program. */
 	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS, CP_STATE_TYPE_SHADER,
 	    0, A306_INSTRLEN, kIr3CopyConst, 10);
 	w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS, CP_STATE_TYPE_CONSTANTS,
@@ -6144,11 +9462,47 @@ op2_c3_shader_bind(uint32_t *ring, uint32_t w, uint32_t shaderPhys)
  *                     VPC route of the position)
  */
 static uint32_t
-op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
-    uint32_t numIdx, uint32_t tgtPhys, uint32_t fenceDw0, uint32_t fenceVal0)
+op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
+    uint32_t numIdx, uint32_t tgtPhys, uint32_t fenceDw0, uint32_t fenceVal0,
+    uint32_t drain, uint32_t probe)
 {
 	uint32_t w = 0;
 	const uint32_t f1Dw = fenceDw0 + 1U, f1Val = fenceVal0 + 1U;
+	/*
+	 * b505 -- TWO EXTRA FENCES, and they are why this stream can say which
+	 * packet the CP is parked at.
+	 *
+	 * The tail after the draw is three waiting packets in order:
+	 *
+	 *   CP_WAIT_FOR_IDLE            the pipe must go idle
+	 *   CP_EVENT_WRITE(ZPASS_DONE)  the Z pass counter must reach its target
+	 *   CP_EVENT_WRITE(CACHE_FLUSH) the cache must be flushed
+	 *
+	 * and then F3. b500-b503 read `F2 landed, F3 not` and could not tell
+	 * which of the three held it, because all three sit between the two
+	 * fences. b504 tried to remove CP_WAIT_FOR_IDLE and got a null result:
+	 * `drain=0` returns at F2 (see the guard further down), so it deleted
+	 * the wait, the event, the flush AND F3 -- 11 dwords, 138 -> 127 -- and
+	 * the fourth fence dword was still 0xdeadbeef, i.e. never written.
+	 * `fences 3/4` there was not a verdict about anything; it counted a
+	 * fence that was never emitted.
+	 *
+	 * The fix is to MOVE the measurement rather than delete the work: put a
+	 * fence immediately after each waiting packet, so one boot reports the
+	 * whole ladder and no packet is removed from the stream.
+	 *
+	 *   fences 5/6  (Fa,Fb land)  the CP is past the flush; only F3 missing
+	 *   Fa land, Fb not           parked at ZPASS_DONE
+	 *   Fa not                    parked at CP_WAIT_FOR_IDLE: the pipe
+	 *                             never went idle
+	 *
+	 * Fa and Fb use fenceDw0+4/+5 so the four-dword group that
+	 * op2_c3_sysmem_run counts keeps its exact old meaning -- F0,F1,F2 and
+	 * F3-after-the-flush -- and every caller that passes probe=0 gets a
+	 * byte-identical stream to b503.
+	 */
+	const uint32_t faDw = fenceDw0 + 4U, faVal = fenceVal0 + 4U;
+	const uint32_t fbDw = fenceDw0 + 5U, fbVal = fenceVal0 + 5U;
 
 	/*
 	 * b336 -- two fences after the draw, not one.
@@ -6267,8 +9621,16 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * working draw.
 	 */
 	{
-		const uint32_t br = (gOP2C3Geom->w - 1U) |
-		    ((gOP2C3Geom->h - 1U) << 16);
+		/*
+		 * b448 -- the override wins when it is set. b424's reasoning is
+		 * unchanged for the default case: the corner is the target's
+		 * own last pixel, never a literal 63,63.
+		 */
+		const uint32_t sw = (gOP2C3ScissorW != 0U) ?
+		    gOP2C3ScissorW : gOP2C3Geom->w;
+		const uint32_t sh = (gOP2C3ScissorH != 0U) ?
+		    gOP2C3ScissorH : gOP2C3Geom->h;
+		const uint32_t br = (sw - 1U) | ((sh - 1U) << 16);
 		const uint32_t v[2] = { 0U, br };
 
 		w = op2_c3_type0(ring, w, A3XX_GRAS_SC_SCREEN_SCISSOR_TL, v, 2);
@@ -6400,10 +9762,17 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			rbrc,                         /* 0x20c1 RENDER_CNTL   */
 			A306_RB_MSAA_ONCE,            /* 0x20c2 MSAA_CONTROL  */
 			0U,                           /* 0x20c3 ALPHA_REF     */
-			A306_MRT0_CONTROL,            /* 0x20c4 MRT0.CONTROL  */
+			/*
+			 * b566 -- the two blend fields. Everything else in this
+			 * packet is unchanged, so a boot that differs from b565
+			 * differs only here.
+			 */
+			gOP2BlendOn ? A306_MRT0_CONTROL_BLEND
+			            : A306_MRT0_CONTROL,   /* 0x20c4 MRT0.CONTROL */
 			bufInfo,                      /* 0x20c5 MRT0.BUF_INFO */
 			mrtBase,                      /* 0x20c6 MRT0.BUF_BASE */
-			0U,                           /* 0x20c7 MRT0.BLEND    */
+			gOP2BlendOn ? A306_MRT0_BLEND_MIX
+			            : 0U,              /* 0x20c7 MRT0.BLEND    */
 		};
 
 		w = op2_c3_type0(ring, w, 0x20c0U, v, 8);
@@ -6771,11 +10140,20 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t ctl0 = A306_D4_VS_FETCH ?
 		    A306_D4_VFD_CTL0_FETCH : A306_D4_VFD_CTL0;
 		const uint32_t ctl[2] = { ctl0, A306_D4_VFD_CTL1 };
+		/*
+		 * b560 -- page B, but only for the sweep's own draws. gOP2FsArm
+		 * is in the condition so a draw that is not an arm keeps the
+		 * address it has always had: the experiment is scoped to the
+		 * 120 submissions that carry the arm number, and a later draw
+		 * in the same boot is not evidence about it.
+		 */
 		const uint32_t fet[2] = {
 			A306_D4_VS_FETCH ?
 			    A306_D4_VFD_FETCH_ATTR : A306_D4_VFD_FETCH,
-			(A306_D4_VS_FETCH && gOP2C3VbPhys != 0U) ?
-			    gOP2C3VbPhys : statusPhys,
+			(gOP2FsArm && gOP2VsAlt && gOP2VsAltPhys != 0U) ?
+			    gOP2VsAltPhys :
+			    ((A306_D4_VS_FETCH && gOP2C3VbPhys != 0U) ?
+			        gOP2C3VbPhys : statusPhys),
 		};
 		const uint32_t dec = A306_D4_VS_FETCH ?
 		    A306_D4_VFD_DECODE_ATTR : A306_D4_VFD_DECODE;
@@ -6866,8 +10244,294 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_type0(ring, w, 0x22e4U, pvt, 3);   /* SP_FS_PVT_MEM */
 	}
 
+	/*
+	 * b536 -- ARM 14 EMITS NOTHING HERE, AND THAT IS THE EXPERIMENT.
+	 *
+	 * Its bind is a submission of its own, issued in drawInto() before this
+	 * stream is built. If arm 14 fell into the branch below it would get
+	 * b517's two-register re-bind INSIDE the draw, which is the thing arm 5
+	 * already measured -- and the boot would then have two binds and no way
+	 * to say which one the draw saw.
+	 */
 	if (A306_D4_BIND_IN_DRAW) {
 		w = op2_c3_shader_bind(ring, w, gOP2ShaderPhys);
+	} else if (gOP2FsWhere == 5U || gOP2FsWhere == 7U ||
+	    gOP2FsWhere == 8U || gOP2FsWhere == 9U ||
+	    (gOP2FsWhere >= 10U && gOP2FsWhere <= 13U)) {
+		/*
+		 * b517 -- THE MINIMAL RE-BIND: two registers, nothing else.
+		 *
+		 * b516 showed why nothing else works. BIND_IN_DRAW is 0, so
+		 * op2_c3_shader_bind -- and therefore every SP register and
+		 * every CP_LOAD_STATE upload in it -- is never emitted in a
+		 * drawing submission. The SP runs on the state stage 2b gave it
+		 * at INIT, and b436's finding finishes the argument: this GPU's
+		 * fetches are cached per address, so rewriting the page at the
+		 * same address returns the OLD bytes. Every arm of b514/b515/
+		 * b516 was rewriting an address the SP had already cached.
+		 *
+		 * b344 says a bind inside the drawing submission blocks before
+		 * the draw (`fences 2/4`). It does not say WHICH of the bind's
+		 * writes does, and the bind writes a great deal: HLSQ control
+		 * with the restart bits, PVT memory, both length registers, both
+		 * OBJ_STARTs, and two CP_LOAD_STATE uploads. This arm writes the
+		 * FS's ADDRESS and nothing else -- OBJ_OFFSET with the constant
+		 * object offset preserved (128, or the constants break) and
+		 * OBJ_START pointing at a page the SP has never fetched from,
+		 * so the per-address cache cannot answer for it.
+		 *
+		 * Two questions of one boot: does the submission still retire
+		 * 4/4, and does the box turn grey.
+		 */
+		const uint32_t fsObjOff = (128U << 16) | (0U << 25);
+		/*
+		 * b555 -- AND AFTER THE FLIP, THIS DECLARES PAGE B TOO.
+		 *
+		 * Eight of the fifteen drawing slots (5, 7, 8, 9, 10-13) emit a
+		 * re-bind of their own, and until now it named arm 3's page.
+		 * Leaving it that way would put two different addresses in the
+		 * "after" column of b555's paired table, and a reader could not
+		 * tell which draw declared what. So the flip's address wins here
+		 * as well: every drawing submission after the flip names page B,
+		 * whichever slot it is.
+		 *
+		 * This is not a second variable. It is the same variable -- the
+		 * address the fragment stage is told to read -- made consistent
+		 * across the two places this driver writes it.
+		 */
+		const uint32_t fsObjStart =
+		    (gOP2FsAltOn && gOP2FsAltPhys != 0U)
+		    ? (uint32_t)gOP2FsAltPhys : (uint32_t)gOP2FsPagePhys;
+
+		/*
+		 * b517 -- say so, every time. If arm 5 comes back white, the
+		 * first thing to rule out is that the packets were never
+		 * emitted, and a boot cannot rule that out from its result.
+		 */
+		IOLog("OP2 GPU8916 F4b-2a: FS re-bind (arm %u) objoff 0x%08x "
+		    "objstart 0x%08x (page 0x%08x, bind_in_draw %u)\n",
+		    (unsigned)gOP2FsWhere, fsObjOff, fsObjStart,
+		    (uint32_t)gOP2FsPagePhys,
+		    (unsigned)A306_D4_BIND_IN_DRAW);
+
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG,
+		    &fsObjOff, 1);
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG + 1U,
+		    &fsObjStart, 1);
+
+		/*
+		 * b518 -- ARM 7: THE SAME TWO REGISTERS, PLUS THE ONE PACKET
+		 * WHOSE JOB IS TO LOAD A PROGRAM.
+		 *
+		 * b517 pointed the FS at a page the SP had never fetched from
+		 * and the box did not move. That is not what a3xx.xml says
+		 * should happen -- BUFFER mode means "execute out of state
+		 * memory", i.e. fetch from OBJ_START -- so the address alone
+		 * is not the whole load.
+		 *
+		 * What fd3 does that this driver has never done in a drawing
+		 * submission is CP_LOAD_STATE with CP_STATE_TYPE_SHADER, and
+		 * b408 is the boot that says what that packet means here: the
+		 * upload carried kIr3MovOne while the page carried
+		 * kIr3FsProbe, and the PAGE program ran. Read that as "the
+		 * payload is not the program", not as "the packet does
+		 * nothing" -- the packet is the one thing that can tell the SP
+		 * a program changed, and BUFFER mode then refetches it from
+		 * OBJ_START.
+		 *
+		 * So this arm is arm 5 plus exactly one packet: if the box
+		 * turns grey, the latch is the absence of a load, and F4b-2a
+		 * closes. If it stays white, the payload AND the address are
+		 * both irrelevant and the fragment stage is not executing this
+		 * page at all.
+		 *
+		 * The payload is the selected program anyway. In BUFFER mode
+		 * b408 says it is not what runs, and if that reading is wrong
+		 * the payload gives 0.5 as well, so the arm cannot fail for
+		 * the reason it was not written for.
+		 *
+		 * This is the last arm in the list on purpose: it is the only
+		 * one that adds a packet b344 saw wedge the pipe, and a wedge
+		 * here must not cost the arms before it.
+		 */
+		if (gOP2FsWhere == 7U) {
+			const uint32_t *prog =
+			    kOp2FsProgs[gOP2FsProg].prog;
+
+			IOLog("OP2 GPU8916 F4b-2a: b518 arm 7 FS shader load "
+			    "%u inst %u dwords (objstart 0x%08x, page "
+			    "0x%08x, prog %u)\n", (unsigned)A306_INSTRLEN,
+			    (unsigned)(A306_INSTRLEN * 2U), fsObjStart,
+			    (uint32_t)gOP2FsPagePhys,
+			    (unsigned)gOP2FsProg);
+			w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+			    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, prog,
+			    A306_INSTRLEN * 2U);
+		}
+		/*
+		 * b519 -- ARMS 8 AND 9: THE SAME LOAD, THROUGH THE TRANSPORT
+		 * THAT IS MEASURED TO WORK IN A DRAWING SUBMISSION.
+		 *
+		 * Arm 7 failed and it should not have: the address registers
+		 * retired 4/4 and the load packet was emitted, and the box
+		 * stayed white. But arm 6 proved in the same boot that a
+		 * CP_LOAD_STATE from this stream DOES reach the SP -- the
+		 * constant block moved and the colour changed with it. The
+		 * difference between the two loads is not the packet, it is
+		 * STATE_SRC:
+		 *
+		 *   the constant load   SS_INDIRECT   works (arm 6, and b419)
+		 *   the shader load     SS_DIRECT     inert (arm 7, and b408)
+		 *
+		 * b419/b420 already established that split for constants: the
+		 * direct form does not deliver in the submission that draws,
+		 * the indirect form does, which is why the constant load in
+		 * this stream has been INDIRECT since b420. The shader load has
+		 * only ever been tried DIRECT, and b408 -- the boot that
+		 * concluded "the payload is not the program" -- used the direct
+		 * form too. So b408 never tested the shader load; it tested the
+		 * inert form of it.
+		 *
+		 * One packet differs from arm 7: the same bytes, from a page,
+		 * by address. The page is arm 3/5/7's, which drawPrepare()
+		 * fills with the SELECTED program, so the name still decides
+		 * what the page holds.
+		 *
+		 * Arms 8 and 9 differ only in the NAME: fo1 is 0.5 and fo2 is
+		 * 0.25. Two different colours from one code path is the
+		 * per-name claim itself, and 0.25 is there because the program
+		 * already running produces 0xffffffff -- a control expecting
+		 * 0xffffffff could pass without anything happening.
+		 */
+		if (gOP2FsWhere == 8U || gOP2FsWhere == 9U) {
+			const uint32_t src = (uint32_t)gOP2FsPagePhys;
+
+			IOLog("OP2 GPU8916 F4b-2a: b519 arm %u FS shader load "
+			    "INDIRECT %u inst from 0x%08x (prog %u)\n",
+			    (unsigned)gOP2FsWhere, (unsigned)A306_INSTRLEN,
+			    src, (unsigned)gOP2FsProg);
+			w = op2_c3_load_state_indirect(ring, w,
+			    CP_STATE_BLOCK_FS, CP_STATE_TYPE_SHADER, 0,
+			    A306_INSTRLEN, src);
+		}
+		/*
+		 * b520 -- ARMS 10-13: WHAT THE INIT-TIME BIND DECLARES AND THIS
+		 * STREAM NEVER DOES.
+		 *
+		 * b519 settled the transport question in the negative. An
+		 * INDIRECT shader load was emitted from a page holding 0.5
+		 * (arm 8, prog 1) and again from one holding 0.25 (arm 9,
+		 * prog 2), both retired 4/4, and both boxes stayed
+		 * 0xffffffff. So CP_LOAD_STATE type SHADER does not load a
+		 * program on this part in EITHER transport -- and arm 6, in
+		 * the same boot, still moved the constant block and still
+		 * changed the colour. The constant file is re-read per draw.
+		 * The program is not.
+		 *
+		 * That asymmetry is the normal shape of the hardware: constants
+		 * are data, read when a fragment needs them; the program is
+		 * loaded into the SP's instruction store at BIND time. So the
+		 * question is no longer "which packet" but "what does a bind
+		 * say that this stream does not".
+		 *
+		 * stateProbe() writes seven things the drawing submission
+		 * writes none of, and the address pair b517 proved safe is not
+		 * among them:
+		 *
+		 *   HLSQ_VS/FS_CONTROL   CONSTLENGTH, CONSTSTARTOFFSET,
+		 *                        INSTRLENGTH -- "the fragment program is
+		 *                        five instructions and reads this many
+		 *                        constants"
+		 *   SP_FS_CTRL_REG0 d0   THREADMODE, INSTRBUFFERMODE,
+		 *                        ALUSCHMODE, the register footprints,
+		 *                        SHADERLENGTH
+		 *   SP_FS_CTRL_REG1     CONSTLEN, CONSTFOOTPRINT (0x22e1, a
+		 *                       separate register -- 0x22e0..0x22e2 is
+		 *                       CTRL_REG0, CTRL_REG1, OBJ_OFFSET)
+		 *   SP_FS_LENGTH_REG     the same count again
+		 *   SP_FS_PVT_MEM        3 dwords of private-memory control
+		 *   HLSQ_CONTROL_0       already written every draw
+		 *   the four uploads     b519 says they are not the program
+		 *
+		 * So the bisection is: the address pair (safe, inert on its
+		 * own) plus ONE declaration at a time.
+		 *
+		 *   10  + HLSQ_VS/FS_CONTROL, both dwords, the init values
+		 *   11  + 0x22e0..0x22e2: CTRL_REG0, CTRL_REG1, OBJ_OFFSET
+		 *   12  + both
+		 *   13  + the WHOLE op2_c3_shader_bind, then the address pair
+		 *       again so the FS still ends up reading the 0.5 page
+		 *
+		 * Arm 13 is last and it is the one b344 saw wedge. It is also
+		 * the arm that must not be judged on a white box: the bind
+		 * points the FS at the SHARED page, whose +984 holds
+		 * kIr3MovOne, so a bind that "worked" and a bind that did
+		 * nothing would both read 0xffffffff. Re-writing the address
+		 * pair afterwards is what makes its colour mean something.
+		 *
+		 * Every value below is copied from the init stream, not
+		 * re-derived. This boot varies WHICH group, not what it says;
+		 * re-deriving them would put a second variable in the arm.
+		 */
+		if (gOP2FsWhere >= 10U && gOP2FsWhere <= 13U) {
+			const uint32_t fsc[3] = {
+			    (0U << 0) | (1U << 1) | (1U << 4) | (1U << 10) |
+			        (1U << 18) | (1U << 20) | (1U << 21) |
+			        ((A306_INSTRLEN & 0xffU) << 24),
+			    (A306_CONSTLEN & 0x3ffU) |
+			        (A306_CONSTFOOTPRINT << 10) | (63U << 24),
+			    (128U << 16) | (0U << 25),
+			};
+			const uint32_t hlsq[2] = {
+			    (A306_CONSTLEN & 0x3ffU) | (0U << 12) |
+			        ((A306_INSTRLEN & 0xffU) << 24),
+			    (A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+			        ((A306_INSTRLEN & 0xffU) << 24),
+			};
+			const bool wantHlsq =
+			    (gOP2FsWhere == 10U || gOP2FsWhere == 12U);
+			const bool wantCtrl =
+			    (gOP2FsWhere == 11U || gOP2FsWhere == 12U);
+
+			IOLog("OP2 GPU8916 F4b-2a: b523 arm %u declares "
+			    "hlsq %u ctrl %u bind none (page 0x%08x, prog %u)\n",
+			    (unsigned)gOP2FsWhere, (unsigned)wantHlsq,
+			    (unsigned)wantCtrl,
+			    (uint32_t)gOP2FsPagePhys,
+			    (unsigned)gOP2FsProg);
+
+			if (gOP2FsWhere == 13U) {
+				/*
+				 * b522 -- arm 13 IS RETIRED, not re-run.
+				 *
+				 * It answered twice: b520 with this
+				 * driver's order and b521 with fd3's both
+				 * read fences 0/4 and left every later
+				 * draw at 0/0. Running it again would
+				 * cost the second process's pass and buy
+				 * nothing, and a boot that contains a
+				 * wedge has exactly one valid pass.
+				 *
+				 * So arm 13 is now an inert control: it
+				 * changes nothing. In b523 that is what
+				 * keeps the boot alive long enough to
+				 * see whether b522's panic was the page
+				 * write or something older.
+				 */
+				IOLog("OP2 GPU8916 F4b-2a: b523 arm 13 "
+				    "RETIRED (the bind wedged in b520 and "
+				    "b521) -- inert control\n");
+			} else {
+				if (wantHlsq) {
+					w = op2_c3_type0(ring, w,
+					    A3XX_HLSQ_VS_CONTROL_REG, hlsq, 2);
+				}
+				if (wantCtrl) {
+					w = op2_c3_type0(ring, w,
+					    A3XX_SP_FS_CTRL_REG0, fsc, 3);
+				}
+			}
+		}
 	}
 
 	/*
@@ -7220,7 +10884,7 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		    CP_STATE_TYPE_CONSTANTS, 0, 8, gOP2ConstPhys + 64U);
 		w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS,
 		    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8,
-		    gOP2ConstPhys);
+		    gOP2ConstPhys + gOP2C3FsConstOff);
 	} else {
 		w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS,
 		    CP_STATE_TYPE_CONSTANTS, 0, 8, kVsConst, 16);
@@ -7233,6 +10897,28 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
 		    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8,
 		    kFsConst, 16);
+	}
+	/*
+	 * b561 -- THE TEXTURE BIND, IN THE SAME SUBMISSION AS THE DRAW.
+	 *
+	 * op2_c3_tex_state() has existed since b472 and had no caller, so TPL1
+	 * has never been told where a texture's sampler, descriptor or mip
+	 * table live. It goes here, after the constants and before the draw
+	 * packet, because that is where fd3's emit_textures sits relative to
+	 * the draw it serves -- and because SS_INDIRECT (which it uses) is the
+	 * transport b420/b423 measured as the one that delivers in the
+	 * submission that draws.
+	 *
+	 * Gated on gOP2FsTex: every draw before the flip, and every draw in
+	 * every other path, keeps the stream it has always had. A texture bind
+	 * in a submission whose fragment program never samples would be a
+	 * change with no measurement behind it.
+	 *
+	 * Fifteen dwords against a 1024-dword reservation (the stream is 138),
+	 * so the room arithmetic is unchanged.
+	 */
+	if (gOP2FsTex && gOP2ConstPhys != 0U) {
+		w = op2_c3_tex_state(ring, w, gOP2ConstPhys);
 	}
 
 	if (numIdx == A306_D4_NO_DRAW) {
@@ -7281,6 +10967,40 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	w = op2_c3_fence(ring, w, statusPhys, f2Dw, f2Val);
 
 	/*
+	 * b472 -- A STREAM IN THE MIDDLE OF A BATCH DOES NOT DRAIN.
+	 *
+	 * b471 put six draws in one submission and saved 234 us of the 715 the
+	 * frame model promised, and the reason is that every stream still ended
+	 * in CP_WAIT_FOR_IDLE. Batching removed the CPU round trip and left the
+	 * pipe draining between rectangles. The reference does not: OP2GPU.cpp's
+	 * submitIndirectBuffer emits ONE CP_WAIT_FOR_IDLE for an arbitrary
+	 * number of draws, at the end.
+	 *
+	 * So the tail of a stream -- WAIT, ZPASS_DONE, CACHE_FLUSH, F3 -- is now
+	 * conditional, and op2_c3_panel_rects asks for it on the LAST stream
+	 * only. The stream ends here, at F2, for every other draw.
+	 *
+	 * Why dropping the flush with the wait is correct, not merely cheaper:
+	 * a CACHE_FLUSH that does not follow a drained pipe flushes a cache the
+	 * draw may not have reached yet, which is worse than not flushing at
+	 * all. The one flush at the end of the batch follows CP_WAIT_FOR_IDLE,
+	 * so it covers every write the batch made -- all of it, because the
+	 * pipe is in-order. ZPASS_DONE moves with it for the same reason: the
+	 * sample counter is cumulative, so the last stream's ZPASS_DONE reports
+	 * the whole batch and an intermediate one would report a partial count
+	 * before the pipe was idle.
+	 *
+	 * What this cannot do is make the pipe faster. If the 52 us per 1000
+	 * fragments measured by the fill ladder is a throughput limit, the six
+	 * draws cost 415 us however they are batched and this changes nothing;
+	 * the only saving available is the pipe-idle latency between draws.
+	 * Both branches are pre-registered below.
+	 */
+	if (drain == 0U) {
+		return w;
+	}
+
+	/*
 	 * b357 -- CP_WAIT_FOR_IDLE, the packet that actually waits for the
 	 * pipe, and the reason b356 measured nothing.
 	 *
@@ -7309,6 +11029,11 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	ring[w++] = cp_type3_packet(CP_WAIT_FOR_IDLE_OP, 1);
 	ring[w++] = 0U;
 
+	/* b505 -- Fa: did the wait itself retire? */
+	if (probe != 0U) {
+		w = op2_c3_fence(ring, w, statusPhys, faDw, faVal);
+	}
+
 	/*
 	 * b380 -- ZPASS_DONE, the sample-counter flush. It goes here, after
 	 * CP_WAIT_FOR_IDLE has proved the pipe is idle, so the counters it
@@ -7325,6 +11050,11 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW, &zero, 1);
 	}
 
+	/* b505 -- Fb: did the Z pass counter arrive? */
+	if (probe != 0U) {
+		w = op2_c3_fence(ring, w, statusPhys, fbDw, fbVal);
+	}
+
 	/*
 	 * The cache barrier, then the fence. It does not wait for the pipe --
 	 * CP_WAIT_FOR_IDLE above does -- it flushes what the pipe wrote.
@@ -7336,6 +11066,23 @@ op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	w = op2_c3_fence(ring, w, statusPhys, f3Dw, f3Val);
 
 	return w;
+}
+
+/*
+ * b472 -- the draining form, which is what every caller but the batch wants.
+ *
+ * A single draw, or the last draw of a batch, must end in CP_WAIT_FOR_IDLE:
+ * that packet is the only thing that makes F3 mean "the pipe finished". The
+ * wrapper exists so the twelve existing call sites do not each grow an
+ * argument that is always 1, and so a reader of a call site cannot mistake
+ * which behaviour it gets.
+ */
+static uint32_t
+op2_c3_sysmem_stream(uint32_t *ring, uint32_t statusPhys, uint32_t step,
+    uint32_t numIdx, uint32_t tgtPhys, uint32_t fenceDw0, uint32_t fenceVal0)
+{
+	return op2_c3_sysmem_stream_d(ring, statusPhys, step, numIdx, tgtPhys,
+	    fenceDw0, fenceVal0, 1U, 0U);
 }
 
 /*
@@ -7354,15 +11101,82 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 	op2_flush_dcache((vm_offset_t)ring, A306_RB_BYTES);
 	op2_barrier();
 
+#if A306_D4_NOHALT
+	/*
+	 * b444 -- THE COMMIT IS THE WPTR WRITE, NOT THE UNHALT.
+	 *
+	 * This driver has halted the CP around every submission since b313,
+	 * with three IODelay(100) to let the halt settle, the write land, and
+	 * the unhalt take. b442 measured those four delays at 492 us of a
+	 * 997 us submission: half the cost of every draw was a handshake that
+	 * a real driver does not perform.
+	 *
+	 * It is not needed. The ring is written first, flushed, and barriered;
+	 * then WPTR is written, which is the only thing the CP watches. The
+	 * CP cannot see a stream before the pointer that publishes it, so the
+	 * halt adds nothing to the ordering that the flush and the barrier do
+	 * not already give.
+	 *
+	 * The halt was also the reason op2_gpu_idle returned at once in the
+	 * caller: it polls CP_ME_CNTL.BUSY, which a halted ME always clears.
+	 * Without the halt that call could sit for up to 100 ms waiting for a
+	 * CP that is simply working, so the caller's idle wait goes with it --
+	 * the previous submission's fence already proved the CP had retired.
+	 *
+	 * PREDICTION
+	 *
+	 *   997 -> ~505 us per submission (492 of delays removed)
+	 *   every pixel verdict identical: 19/19, 16/16, wrap 2996/1104,
+	 *   rptr 0 both, added 1332 and added 0, probes 0/0/400 both
+	 *
+	 *   FAST     avg ~500 us and the fences still land 4/4. The halt was
+	 *            never doing anything and the frame is ~1 ms, ~1,000 fps.
+	 *   NOFENCE  fences 0/4 or 1/4. The CP only re-fetches on a halt and
+	 *            the unhalt was the fetch trigger -- then the commit needs
+	 *            CP_RB_WPTR_DELAY or an explicit re-fetch.
+	 *   WEDGE    no final line. The CP read a pointer mid-stream and the
+	 *            flush/barrier ordering is not enough on this part.
+	 *
+	 * B444 ANSWERED: NOFENCE, and the log named the cause in one number.
+	 * Sub 1 read `me=0x18000000` -- bit 28 is CP_ME_CNTL_HALT, so the ME was
+	 * halted and stayed halted, because with no halt there was nothing left
+	 * in the path that ever wrote 0 to CP_ME_CNTL. The halt/unhalt dance had
+	 * been doing double duty: the unhalt was the only thing that ENABLED the
+	 * ME. Then op2_c3_ring_wrap halted and unhalted, which enabled it, and
+	 * the sixteen submissions after that ran 16/16 at 4/4 with exact
+	 * fragments and correct pixels at **642 us each**.
+	 *
+	 * So the halt is not needed for ordering and is not the fetch trigger --
+	 * sixteen consecutive submissions proved that. The UNHALT is the enable.
+	 * b445 keeps the enable and drops everything else: one write of 0 to
+	 * CP_ME_CNTL before the commit, no halt, no delays.
+	 *
+	 * Note the cost is not purely additive: 997 - 496 = 501, but no-halt
+	 * measured 642. The 141 us difference is fetch latency -- without the
+	 * halt the CP notices the WPTR write on its own schedule. The delays
+	 * were buying a deterministic kick as well as settle time.
+	 *
+	 * PREDICTION (b445)
+	 *
+	 *   avg 642 us from the FIRST submission, not just after a wrap
+	 *   every verdict passes, including the animation that stalled in b444
+	 *   ~1.5 ms per frame, ~650 fps
+	 */
+	op2_wr(gpu, AXXX_CP_ME_CNTL, 0);
+	op2_barrier();
+	op2_ring_publish(gpu, w, "sysmem-a");
+	op2_barrier();
+#else
 	op2_wr(gpu, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
 	IODelay(100);
 	op2_barrier();
-	op2_wr(gpu, AXXX_CP_RB_WPTR, w);
+	op2_ring_publish(gpu, w, "sysmem-b");
 	IODelay(100);
 	op2_barrier();
 	op2_wr(gpu, AXXX_CP_ME_CNTL, 0);
 	IODelay(100);
 	op2_barrier();
+#endif
 
 	/*
 	 * Wait on the last fence and nothing else. Breaking out early on an
@@ -7407,6 +11221,7 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 	 *                  it can see. Raise the point count before concluding
 	 *                  anything.
 	 */
+#if A306_D4_WITNESS
 	{
 		uint32_t iter = 0, pipeOr = 0, cpOr = 0, allOr = 0;
 		uint32_t firstPipe = ~0U, lastChange = 0U, prev = 0U;
@@ -7452,7 +11267,43 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 			if (st32[fenceDw0 + 3U] == fenceVal0 + 3U) {
 				break;
 			}
-			IODelay(1000);
+			/*
+			 * b443 -- GRADUATED, 50 us then 1 ms.
+			 *
+			 * b442 measured this delay at 1,135 us and the whole
+			 * submission at 2,067 us: the poll alone was 55% of
+			 * every draw, and it was pure latency. The loop checks
+			 * the fence, then waits a millisecond before it can
+			 * check again, so a fence that landed in ~100 us cost
+			 * 1,000 us to notice. b441's witness lines read "2
+			 * samples" -- the fence was there on the second look.
+			 *
+			 * b369 is the reason the delay was 1 ms and it is
+			 * still respected: 120,000 back-to-back AHB reads in
+			 * 300 ms (one every 2.5 us) hung a submission, because
+			 * an instrument that stands in the pipe's way creates
+			 * the stall it measures. 50 us is 20x gentler than
+			 * that and still 20x denser than a millisecond.
+			 *
+			 * The backoff keeps the worst case where it was:
+			 * 40 x 50 us + 260 x 1 ms = 262 ms, against 300 ms
+			 * before. A wedged submission still times out in the
+			 * same order of magnitude, so nothing that used to be
+			 * diagnosed as a wedge changes its verdict -- it only
+			 * takes 40 extra reads to get there.
+			 */
+			if (i < 40U) {
+				IODelay(50);
+			} else {
+				/*
+				 * Left at 1 ms on purpose: this branch is
+				 * dead while A306_D4_WITNESS is 0, and its
+				 * 300 samples are documented as spanning
+				 * 300 ms. b452's finer step belongs to the
+				 * live poll below, not to this instrument.
+				 */
+				IODelay(1000);
+			}
 		}
 		/*
 		 * b367 -- the whole register, not bits 15..18.
@@ -7488,6 +11339,54 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 		    ((cpOr != 0U) ? "CP ran, pipe never asserted" :
 		     "blind - no sample saw either"));
 	}
+#else
+	/*
+	 * b446 -- THE LEAN POLL.
+	 *
+	 * b445 measured a submission at 636 us: ~150 poll, ~355 the witness,
+	 * ~130 everything else. The witness is three IOLog lines PER
+	 * SUBMISSION and it is 56% of every draw -- and each line is text
+	 * painted into the panel being measured, which is also where the
+	 * 50-60 dword noise floor in every pixel count comes from.
+	 *
+	 * It answered a real question once (b346: does the pipe run at all?)
+	 * and the answer has been superseded: RB_SAMPLE_COUNT now reports the
+	 * exact fragment count per submission, which is a stronger statement
+	 * than "some busy bit was set somewhere in the window". A witness that
+	 * costs more than the thing it watches should go.
+	 *
+	 * What remains is the poll itself. b446 ran it 50 us for the first 40
+	 * looks then 1 ms, 300 looks maximum; b452 makes the second stage
+	 * 100 us and 2,500 looks, which is the same ~300 ms ceiling at nine
+	 * times the resolution. The RBBM_STATUS read and the three accumulators
+	 * go with the witness.
+	 *
+	 * b452 -- WHY THE RESOLUTION MATTERS. Every timing this file reports
+	 * for a draw that takes longer than 2 ms is quantized by the poll's
+	 * step, because the clock is read after the poll returns. At 1 ms that
+	 * is +0..1,000 us on a 11,750 us fill (8.5%) and on a 21,971 us fill
+	 * (4.5%), and it is enough to invent a fixed cost per fill: a straight
+	 * line through b447's and b448's two points has an intercept of
+	 * ~1,528 us, which is five times the 281 us submission the driver
+	 * actually costs. A poll that cannot resolve 1 ms cannot be used to
+	 * argue about a 1.5 ms intercept.
+	 */
+	{
+		uint32_t i;
+
+		for (i = 0; i < 2500U; i++) {
+			op2_flush_dcache((vm_offset_t)st32, 512);
+			if (st32[fenceDw0 + 3U] == fenceVal0 + 3U) {
+				break;
+			}
+			if (i < 40U) {
+				IODelay(50);
+			} else {
+				IODelay(100);
+			}
+		}
+	}
+#endif /* A306_D4_WITNESS */
 	op2_flush_dcache((vm_offset_t)st32, 512);
 
 	for (uint32_t i = 0; i < 4; i++) {
@@ -7549,6 +11448,1187 @@ op2_c3_sysmem_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
  * taken after the unhalt that starts the fetch, so what is measured is the
  * stream's execution and not the halt/write-pointer handshake.
  */
+/*
+ * b449 -- WAIT FOR THE CP TO STOP FETCHING BEFORE MOVING WPTR.
+ *
+ * b444 removed the halt, the three delays and op2_gpu_idle in one go. The
+ * first two are provably unnecessary -- 16 and 19 consecutive submissions ran
+ * without them. The third was not a delay: it was a POLL of
+ * CP_ME_CNTL.BUSY, and it was the only thing guaranteeing the CP had finished
+ * walking the ring before the pointer moved.
+ *
+ * The evidence that it mattered is statistical and ugly: five no-halt boots,
+ * one wedge (b448a), always at sub 2, always with the CP stuck BUSY having
+ * consumed 84 of 138 dwords. A fence landing proves the DRAW retired; it does
+ * not prove the CP has stopped fetching, and writing WPTR inside that window
+ * is the b316 mistake in a new costume.
+ *
+ * 50 us between looks, not op2_gpu_idle's 1 ms: when the CP is already idle --
+ * which it is, because the previous submission's fence landed -- the first
+ * read returns and this costs nothing. The 20 ms cap only bounds a genuine
+ * hang, and a genuine hang is what the wedge verdicts are for.
+ */
+static void
+op2_c3_wait_idle(volatile uint32_t *gpu)
+{
+	uint32_t i;
+
+	for (i = 0U; i < 400U; i++) {
+		if ((op2_rd(gpu, AXXX_CP_ME_CNTL) & CP_ME_CNTL_BUSY) == 0U) {
+			return;
+		}
+		IODelay(50);
+	}
+}
+
+/*
+ * b529 -- WAIT FOR THE 3D PIPE, WHICH IS NOT THE THING op2_c3_wait_idle WAITS FOR.
+ *
+ * b528 finally printed b527's five snapshots, and they name the defect that
+ * every boot since b524 has been circling:
+ *
+ *     b527 PIPE at 15375 st0 80004001 st1 00000001 st2 80004001 st3 c000c001
+ *         st4 80000001   me 00000000 00000000 00000000
+ *
+ * (bit 0 is ALWAYS_ON, not a busy bit -- see RBBM_STATUS_ALWAYS_ON.) st0 says
+ * CP_NRT and GPU are BOTH set when the wrap is entered: the pipe is still
+ * working through the draw whose fence just landed. st2 is the important one:
+ * it is read AFTER op2_c3_wait_idle returned, and it still reads
+ * CP_NRT,GPU. wait_idle polls CP_ME_CNTL.BUSY, which is the ME's busy bit --
+ * the microengine that walks the ring -- and the ME can be idle while the
+ * fixed-function pipe it just fed is still running. So the wrap has always
+ * committed into a pipe that had not drained, and the comment above
+ * op2_c3_wait_idle has claimed the opposite since b449:
+ *
+ *     "with BUSY clear the CP has stopped walking the ring, so there is no
+ *      window in which it could read a pointer mid-stream"
+ *
+ * True, and beside the point: the danger was never the CP reading the ring,
+ * it was the PIPE being handed a new stream while the old one is in flight.
+ *
+ * A FENCE LANDING IS NOT A PIPE DRAIN. The fence is CP_MEM_WRITE, executed by
+ * the CP when it reaches that packet -- it proves the CP got there, not that
+ * the 3D work retired. That is why 25 of 27 control draws retire 4/4 and the
+ * one after the wrap retires 0/4: the wrap is the only submission that
+ * arrives without the pipe having gone quiet first.
+ *
+ * A single read is not enough to answer "is it idle" -- b528 saw st1 clear and
+ * st2 busy with no submission between them, because the bits flap as the pipe
+ * finishes. So this polls, and it requires the pipe to be clear on several
+ * consecutive reads before it believes it.
+ */
+static int
+op2_c3_wait_pipe_idle(volatile uint32_t *gpu, uint32_t *lastOut)
+{
+	const uint32_t busyMask = RBBM_STATUS_GPU_BUSY | RBBM_STATUS_CP_NRT_BUSY;
+	uint32_t i, quiet = 0U, st = 0U;
+
+	for (i = 0U; i < 2000U; i++) {
+		st = op2_rd(gpu, A3XX_RBBM_STATUS);
+		if ((st & busyMask) == 0U) {
+			if (++quiet >= 3U) {
+				*lastOut = st;
+				return 1;
+			}
+		} else {
+			quiet = 0U;
+		}
+		IODelay(50);
+	}
+	*lastOut = st;
+	return 0;
+}
+
+/*
+ * b450 -- THE WALKER.
+ *
+ * A wedge names its own position and nothing else. b448a's sub 2 started at
+ * 236 and stopped with rptr 320, so the CP had consumed 84 dwords of a
+ * 138-dword stream, and `me=0x20000000` says it was still BUSY -- it had
+ * neither finished nor faulted. What 84 does not say is whether it is a
+ * PACKET BOUNDARY, and the two answers are different bugs:
+ *
+ *   on a boundary    the CP decoded a header and stopped before acting on it.
+ *                    The stream is well formed up to there and the packet at
+ *                    offset 84 is the one it refused.
+ *   inside a packet  it stopped in the middle of a payload. Nothing in the
+ *                    decode explains that -- a payload is fetched, not
+ *                    decoded -- so the suspicion moves to the ring read
+ *                    itself: a stale line, a torn write, an address the CP
+ *                    cannot reach.
+ *
+ * One subtraction of accumulated lengths separates those, which is why this
+ * walks the stream instead of dumping hex. Both packet forms this driver
+ * emits share a length rule, so one arithmetic covers the whole stream:
+ * 1 header + ((dw >> 16) & 0x3fff) + 1 payload dwords. Type 0 carries a
+ * register offset in bits 15:0, type 3 an opcode in bits 15:8. Any other type
+ * is reported as unknown rather than skipped, because a stream with an
+ * unknown type in it is itself the finding.
+ */
+static void
+op2_c3_ring_walk(uint32_t *ring, uint32_t at, uint32_t rptr, uint32_t wptr)
+{
+	uint32_t p = at, i = 0U, bad = 0U, hit = 0U, trunc = 0U;
+	const uint32_t consumed = (rptr >= at) ? (rptr - at) : 0U;
+	const uint32_t total = (wptr >= at) ? (wptr - at) : 0U;
+
+	/*
+	 * 80, not 24. The cap has to exceed (stream dwords / 2), because the
+	 * shortest packet this driver emits is a header plus one payload -- so
+	 * a 138-dword stream can hold at most 69 packets, and a cap of 24 stops
+	 * the walk somewhere around offset 84, which is precisely the offset
+	 * that matters. Getting that wrong would have produced a truncated
+	 * walk on the one boot that paid for it.
+	 */
+	while (p < wptr && i < 80U) {
+		const uint32_t dw = ring[p];
+		const uint32_t type = dw >> 30;
+		const uint32_t cnt = ((dw >> 16) & 0x3fffU) + 1U;
+		const uint32_t len = 1U + cnt;
+		const uint32_t off = p - at;
+
+		if (off == consumed) {
+			hit = 1U;
+		}
+		if (type == 0U) {
+			IOLog("OP2 GPU8916 C3Y: b476 pk%u off %u t0 n %u "
+			    "reg 0x%04x%s%s\n", i, off, cnt, dw & 0xffffU,
+			    (off == consumed) ? " RPTR" : "",
+			    (off < consumed && consumed < off + len) ?
+			    " INSIDE" : "");
+		} else if (type == 3U) {
+			IOLog("OP2 GPU8916 C3Y: b476 pk%u off %u t3 n %u "
+			    "op 0x%02x%s%s\n", i, off, cnt,
+			    (dw >> 8) & 0xffU,
+			    (off == consumed) ? " RPTR" : "",
+			    (off < consumed && consumed < off + len) ?
+			    " INSIDE" : "");
+		} else {
+			IOLog("OP2 GPU8916 C3Y: b476 pk%u off %u t%u n %u "
+			    "raw 0x%08x%s%s\n", i, off, type, cnt, dw,
+			    (off == consumed) ? " RPTR" : "",
+			    (off < consumed && consumed < off + len) ?
+			    " INSIDE" : "");
+			bad++;
+		}
+		p += len;
+		i++;
+	}
+	if (p == rptr) {
+		hit = 1U;
+	}
+	if (p < wptr) {
+		trunc = 1U;
+	}
+
+	/*
+	 * TRUNCATED is its own verdict. Without it a capped walk would print
+	 * INSIDE A PACKET for the same reason a real mid-payload stop does --
+	 * the walker never reached RPTR -- and the boot would be read as
+	 * evidence for a fetch fault it never tested. b440's WRAPPED claimed
+	 * "rptr 0" while testing only `rptr < 2996`; this is the same mistake
+	 * with a different number.
+	 */
+	if (trunc != 0U) {
+		IOLog("OP2 GPU8916 C3Y: b476 walk: %u pkts, consumed %u of %u, "
+		    "TRUNCATED at offset %u before rptr -- inconclusive\n", i,
+		    consumed, total, p - at);
+	} else {
+		IOLog("OP2 GPU8916 C3Y: b476 walk: %u pkts, consumed %u of %u, "
+		    "rptr %s, %u unknown type%s\n", i, consumed, total,
+		    (hit != 0U) ? "ON A BOUNDARY" : "INSIDE A PACKET",
+		    bad, (bad == 1U) ? "" : "s");
+	}
+}
+
+/*
+ * b450 -- CAN THE WEDGE BE UNDONE?
+ *
+ * This is the question worth more than the diagnosis. A wedge currently costs
+ * a whole boot: b448a hung at sub 2 and every submission after it ran 298 ms
+ * to a 0/4 fence, so the boot's other four experiments were lost with it. If
+ * the ME can be restarted from the driver, a wedge becomes a hiccup and the
+ * boot survives -- and the way it restarts also names the mechanism.
+ *
+ * Two stages, because the cheap one is also the informative one:
+ *
+ *   stage 1  write 0 to CP_ME_CNTL. That is exactly what enables the ME at
+ *            the head of every submission (b445). If the wedge is the ME
+ *            having lost its enable mid-stream, this is the whole fix.
+ *   stage 2  halt, settle, write 0 -- b313's dance, which resets the ME's
+ *            fetch state. If stage 1 does nothing and this works, the ME was
+ *            enabled and stuck, which is a fetch or pipe deadlock.
+ *
+ * If neither moves a fence, the CP is wedged past what CP_ME_CNTL reaches and
+ * the only recovery is a reset of the block. That is worth knowing before
+ * spending another boot guessing.
+ */
+static uint32_t
+op2_c3_cp_revive(volatile uint32_t *gpu, uint32_t *st32, uint32_t fenceDw,
+    uint32_t fenceVal)
+{
+	uint32_t i, back = 0U;
+
+	op2_wr(gpu, AXXX_CP_ME_CNTL, 0U);
+	op2_barrier();
+	for (i = 0U; i < 200U; i++) {
+		op2_flush_dcache((vm_offset_t)st32, 512);
+		if (st32[fenceDw + 3U] == fenceVal + 3U) {
+			break;
+		}
+		IODelay(1000);
+	}
+	for (i = 0U; i < A306_D3_FENCES; i++) {
+		if (st32[fenceDw + i] == fenceVal + i) {
+			back++;
+		}
+	}
+	IOLog("OP2 GPU8916 C3Y: b476 revive 1: CP_ME_CNTL=0 -> fences %u/4 "
+	    "rptr %u me=0x%08x\n", back, op2_rd(gpu, AXXX_CP_RB_RPTR),
+	    op2_rd(gpu, AXXX_CP_ME_CNTL));
+	if (back == A306_D3_FENCES) {
+		return back;
+	}
+
+	op2_wr(gpu, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+	IODelay(100);
+	op2_barrier();
+	op2_wr(gpu, AXXX_CP_ME_CNTL, 0U);
+	op2_barrier();
+	for (i = 0U; i < 200U; i++) {
+		op2_flush_dcache((vm_offset_t)st32, 512);
+		if (st32[fenceDw + 3U] == fenceVal + 3U) {
+			break;
+		}
+		IODelay(1000);
+	}
+	back = 0U;
+	for (i = 0U; i < A306_D3_FENCES; i++) {
+		if (st32[fenceDw + i] == fenceVal + i) {
+			back++;
+		}
+	}
+	IOLog("OP2 GPU8916 C3Y: b476 revive 2: halt/unhalt -> fences %u/4 "
+	    "rptr %u me=0x%08x\n", back, op2_rd(gpu, AXXX_CP_RB_RPTR),
+	    op2_rd(gpu, AXXX_CP_ME_CNTL));
+	return back;
+}
+
+/*
+ * b439 -- one submission of one block, at one slot, in one colour.
+ *
+ * Factored out because the animation issues nineteen of these and every one
+ * of them must be identical apart from three numbers. Written inline, a typo
+ * in the fourth copy would look like a GPU fault.
+ *
+ * `sub` is the submission index and it does double duty: it picks the vertex
+ * address (sub * 64, so no two submissions ever share a line -- b436 measured
+ * the fetch to be cached per address) and the fence values, which therefore
+ * cannot collide between submissions.
+ *
+ * `constOff` is a byte offset into the constant page: 0 is white, 128 is the
+ * all-zero block (b438).
+ */
+/*
+ * b441 -- the rate accumulator.
+ *
+ * Every submission is timed from before the halt to after the fence poll, so
+ * what it measures is the driver's own per-submission cost as it is actually
+ * issued: two IODelay(100) handshakes, the append, the stream build, the
+ * dcache flush and the fence wait. That is the number that decides the frame
+ * rate, because the GPU's share of it is about 100 us -- 2,640 fragments
+ * against a <26 M/s scanned budget -- and a frame is two submissions.
+ *
+ * Timing is mach_absolute_time(), 19,200 ticks per millisecond on this SoC
+ * (the OP2I2C divisor), so ticks / 19.2 = microseconds.
+ */
+struct op2_c3_rate {
+	uint64_t sum;
+	uint32_t n;
+	uint32_t min;
+	uint32_t max;
+};
+
+static void
+op2_c3_rate_init(struct op2_c3_rate *r)
+{
+	r->sum = 0U;
+	r->n = 0U;
+	r->min = ~0U;
+	r->max = 0U;
+}
+
+static void
+op2_c3_rate_add(struct op2_c3_rate *r, uint32_t ticks)
+{
+	r->sum += ticks;
+	r->n++;
+	if (ticks < r->min) {
+		r->min = ticks;
+	}
+	if (ticks > r->max) {
+		r->max = ticks;
+	}
+}
+
+/* ticks -> microseconds, 19,200 ticks per ms */
+static uint32_t
+op2_c3_ticks_to_us(uint64_t ticks)
+{
+	return (uint32_t)((ticks * 1000ULL) / 19200ULL);
+}
+
+/*
+ * b467 -- flush the quad, not the page.
+ *
+ * Every vertex writer used to clean all of PAGE_SIZE for a 48-byte quad.
+ * That was merely wasteful while the arena was one page; at the sustained
+ * compositor's base of 4,096 it would have been WRONG, because the flush
+ * covers [0, 4096) and the quads are above it -- the GPU would fetch
+ * whatever the cache held and the log would have said nothing.
+ *
+ * A quad is 48 bytes at a 64-byte-aligned offset, so one cache line holds
+ * it, and op2_flush_dcache rounds out to line boundaries on its own.
+ */
+static void
+op2_c3_vb_flush(uint32_t vbo)
+{
+	op2_flush_dcache((vm_offset_t)((uintptr_t)gOP2VbVirt + vbo),
+	    A306_D4_FRAME_STRIDE);
+}
+
+static uint32_t
+op2_c3_panel_block(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
+    uint32_t statusPhys, uint32_t vbBase, uint32_t sub, uint32_t slot,
+    uint32_t constOff, uint32_t fenceDw, uint32_t fenceVal,
+    uint32_t *wEndOut, uint32_t *fragDelta)
+{
+	const uint32_t vbo = sub * A306_D4_FRAME_STRIDE;
+	uint32_t start, rp = 0U, w, landed, prev;
+
+	prev = op2_c3_status_rd(st32, A306_D4_SAMPLE_DW);
+
+	gOP2C3Verts = op2_c3_vb_frame(
+	    (uint32_t *)((uintptr_t)gOP2VbVirt + vbo), slot);
+	gOP2C3VbPhys = vbBase + vbo;
+	gOP2C3FsConstOff = constOff;
+	op2_c3_vb_flush(vbo);
+
+#if A306_D4_NOHALT
+	/*
+	 * b449 -- the idle poll comes back, because the fence does not prove
+	 * the CP has stopped fetching. See op2_c3_wait_idle.
+	 */
+	op2_c3_wait_idle(gpu);
+#else
+	op2_wr(gpu, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+	IODelay(100);
+	op2_barrier();
+	(void)op2_gpu_idle(gpu, 100);
+#endif
+	start = op2_gpu_ring_append(gpu, 8U * 96U, &rp);
+	if (start == ~0U) {
+		*wEndOut = ~0U;
+		*fragDelta = 0U;
+		return 0U;
+	}
+
+	gOP2C3Geom = &kGeomPanel;
+	w = op2_c3_sysmem_stream(ring + start, statusPhys, 0U, gOP2C3Verts,
+	    A306_PANEL_PHYS, fenceDw, fenceVal);
+	landed = op2_c3_sysmem_run(gpu, st32, ring, start + w, fenceDw,
+	    fenceVal);
+	gOP2C3Geom = &kGeom64;
+
+#if A306_D4_WALK
+	if (landed != A306_D3_FENCES) {
+		op2_c3_ring_walk(ring, start, op2_rd(gpu, AXXX_CP_RB_RPTR),
+		    start + w);
+		landed = op2_c3_cp_revive(gpu, st32, fenceDw, fenceVal);
+	}
+#endif
+
+	*wEndOut = start + w;
+	*fragDelta = op2_c3_status_rd(st32, A306_D4_SAMPLE_DW) - prev;
+	return landed;
+}
+
+/*
+ * b440 -- pad the ring to its end and put WPTR back to zero.
+ *
+ * The order matters and is the whole experiment: PAD first, then write WPTR.
+ * Writing WPTR = 0 while the dwords above it still hold b439's streams is
+ * exactly the b316 failure -- the CP would compute (0 - 2996) mod 4096 =
+ * 1,100 dwords of work, which happens to be the right count here, but the
+ * dwords it would walk are stale draws. Padding replaces them with no-ops so
+ * the same 1,100 dwords cost nothing whichever way the arithmetic lands.
+ *
+ * The halt/write/unhalt handshake is op2_c3_timed_run's, unchanged: the CP
+ * reads RB_WPTR when it is running, so the write has to happen while it is
+ * held. IODelay(100) on both sides of it is the same margin that function
+ * has used since b380.
+ *
+ * The drain poll is a courtesy, not a requirement -- if RPTR has not wrapped
+ * the append will say so in its own words. It exists so the log can print the
+ * value RPTR actually settled on, which is the one number that distinguishes
+ * "circular buffer" from "monotonic counter".
+ */
+/*
+ * b457 -- the dword actually written at the head of the pad.
+ *
+ * The timing is the evidence for the experiment; this is the evidence for
+ * the MECHANISM. A wrap that fell to 300 us because the pad stopped being
+ * 646 executable zeros is a different result from one that fell because the
+ * CP was idle sooner, and only the header distinguishes them. With the NOP
+ * pad at wptr 3,450 this must read c2851000: type 3, opcode 0x10, count 645.
+ * Under the clear pad it reads 00000000, which is the control's signature.
+ */
+static uint32_t gOP2C3WrapHdr;
+
+/*
+ * b460 -- where the 1,276 us goes.
+ *
+ * b459 put the wrap on a line: 1,276 us fixed + 0.318 us per pad dword, three
+ * pads, residuals of 2 us. The pad is 14% of a typical wrap, so the fixed
+ * 1,276 is the thing to remove -- and it cannot be removed until it has a
+ * name. The wrap does five things, in this order, and each is timed
+ * separately here:
+ *
+ *   parts[0]  the pad write and op2_flush_dcache of the whole 16 KiB ring
+ *   parts[1]  op2_c3_wait_idle
+ *   parts[2]  CP_ME_CNTL = 0 -- b527 removed the write, so this is 0 now
+ *   parts[3]  CP_RB_WPTR = 0, the commit
+ *   parts[4]  the RPTR drain poll
+ *
+ * The prime suspect was parts[2]: b456 removed the HALT but kept this write,
+ * because with a halt the ME has to be re-enabled. With no halt there is
+ * nothing to re-enable, so it may have been a ME restart costing a millisecond
+ * and buying nothing -- the same shape as the halt b456 removed. b527 took it
+ * out and read CP_ME_CNTL either side of where it was, which is what tells the
+ * log whether that removal was a fix or a no-op.
+ */
+/*
+ * b534 -- gOP2C3WrapParts / gOP2C3WrapBusy / gOP2C3WrapMe ARE GONE.
+ *
+ * All three were written only by the pad path inside op2_c3_ring_wrap, which
+ * b534 deleted. Keeping arrays that nothing writes would leave the b476 log
+ * below printing "flush 0 idle 0 me 0 wptr 0 poll 0" for ever -- an instrument
+ * that reads as a measurement of zero rather than as a measurement that no
+ * longer exists. Their five boots of readings are in docs 7.33-7.37.
+ */
+
+/*
+ * b527 -- WHERE THE PIPE GOES BUSY, BECAUSE b526 LEFT TWO SUSPECTS AND THE
+ * TRACE SEPARATES THEM FOR FREE.
+ *
+ * b526 proved the pad is well formed -- `zpad 1008`, `last 0xc0001000`, zero
+ * remaining zeros -- and the wrap draw failed byte for byte as before. So the
+ * pad's SHAPE is innocent and two things about the wrap are still unexamined:
+ *
+ *   the pad's EFFECT   ~504 TYPE-0 packets, each a write of 0 to CP register
+ *                      0, executed one at a time immediately before a 3D
+ *                      draw. A pad is only "safe" if executing it is safe,
+ *                      and nothing has ever measured what the pipe does
+ *                      while it runs.
+ *
+ *   CP_ME_CNTL = 0     b444's "the unhalt is the enable", kept by b456 after
+ *                      the halt came out. The comment above calls it the
+ *                      prime suspect, but nothing has ever read the register
+ *                      across it -- and if HALT is already clear the write is
+ *                      a no-op, in which case it cannot be the cause.
+ *
+ * A3XX_RBBM_STATUS answers the first question directly: it is the only
+ * register in this driver that reports the 3D pipe (`CP_NRT_BUSY`) separately
+ * from the CP (`CP_ME_BUSY`), and it is already decoded by
+ * op2_rbbm_busy_names(). Five snapshots, at the five points the wrap already
+ * times:
+ *
+ *   st[0]  on entry, before the pad     -- is the pipe idle to begin with?
+ *   st[1]  after the pad + flush        -- did executing the pad hang it?
+ *   st[2]  after wait_idle              -- the CP stopped; is the pipe still up?
+ *   st[3]  after WPTR = 0               -- the commit
+ *   st[4]  after the drain poll         -- where RPTR settled
+ *
+ * st[0] and st[1] are the discriminator: if the pipe is busy at st[1] the pad
+ * is guilty and CP_ME_CNTL never enters the argument; if it is still idle
+ * there and busy at st[4], the pad executed cleanly and the fault is the
+ * restart or the first stream after it.
+ *
+ * The write itself comes out in the same boot, and that does not confound the
+ * trace: me[0..2] read CP_ME_CNTL before the write, after it, and after the
+ * commit. If HALT was already clear, the removal is provably the removal of an
+ * inert write and this is b525's shape -- instrumentation only. If the
+ * register changes, the removal is the experiment and me[] is its evidence.
+ * One boot, either way, and the log says which it was.
+ */
+/* Defined with the room accounting below; b531 calls it from the wrap. */
+static void op2_c3_ring_resync(volatile uint32_t *gpu);
+/* b533: the unconditional RB_CNTL/RB_BASE path, defined next to it. */
+static void op2_c3_ring_reprogram(volatile uint32_t *gpu, const char *why);
+
+static uint32_t
+op2_c3_ring_wrap(volatile uint32_t *gpu, uint32_t *ring, uint32_t *wptrIn,
+    uint32_t *padOut, uint32_t *rptrOut)
+{
+	/*
+	 * b534 -- `pad`, `i`, `rp`, `busy1` and `busy4` are gone with the pad.
+	 * `ring` is kept in the signature because every caller passes it and
+	 * one of them (b476) still reports what the wrap cost, but nothing in
+	 * this function writes to the ring any more: a wrap is four register
+	 * writes, not a stream.
+	 */
+	uint32_t wptr;
+
+	(void)ring;
+	wptr = op2_rd(gpu, AXXX_CP_RB_WPTR);
+	if (wptr >= A306_RB_CP_DWORDS) {
+		/*
+		 * b528 -- THE DECLINE FINALLY SAYS SO.
+		 *
+		 * This branch has returned in silence since b440, and b527 is
+		 * what that costs: a boot with zero wrap lines could not be
+		 * read, because "the wrap was never reached" and "WPTR is past
+		 * the end of the ring, so the wrap refuses for ever" produce
+		 * exactly the same log -- nothing. A silent early-return is not
+		 * a neutral instrument, it is a lie of omission.
+		 *
+		 * Gated to the first few so a wedged ring does not bury the
+		 * log: the point is to catch the FIRST refusal, which is the
+		 * one that marks the boot's turning point.
+		 */
+		static uint32_t declines;
+
+		if (declines < 4U) {
+			IOLog("OP2 GPU8916 F4b-2a: b528 WRAP DECLINED wptr %u "
+			    ">= ring %u, rptr %u (refusal %u)\n",
+			    wptr, A306_RB_CP_DWORDS,
+			    op2_rd(gpu, AXXX_CP_RB_RPTR), declines + 1U);
+			declines++;
+		}
+		*wptrIn = wptr;
+		*padOut = 0U;
+		*rptrOut = op2_rd(gpu, AXXX_CP_RB_RPTR);
+		return 0U;
+	}
+
+	/*
+	 * b534 -- ALWAYS REPROGRAM. THE GATE IS GONE, AND SO IS THE PAD.
+	 *
+	 * A wrap is not a pad followed by a pointer write. It is the boot
+	 * sequence -- RB_CNTL, RB_BASE, WPTR = 0 -- applied mid-boot, and b533
+	 * measured it: eight wraps, eight read pointers taken to 0 in 0 us, and
+	 * in the window where that path was live, 315 of 315 control draws
+	 * retired 4/4 with `ring full` at zero.
+	 *
+	 * The pad has been measured to death and every variant fails: `pad` ZERO
+	 * dwords is ~504 TYPE-0 packets writing CP register 0 one at a time
+	 * (b525/b526: the draw after the wrap retires 0/4), and the two
+	 * single-packet encodings are worse -- A306_D4_NOP_PAD and
+	 * A306_D4_TYPE2_PAD are both 0 in this file because b457 and b458 each
+	 * wedged the CP at `rptr 80 of 138`, inside a packet, with
+	 * me=0x20000000, while the zero pad at the same WPTRs stayed clean.
+	 *
+	 * b531 left the pad in place behind a counter of 8, as a fallback for a
+	 * path nobody had run. b532 and b533 ran it, and the counter then became
+	 * the ONLY way to reach the fault: when it exhausted, this function fell
+	 * through to the pad and the ring wedged inside the same second --
+	 * `ring full` 0 -> 128, `did not catch up` 0 -> 120, draws 43 of 88.
+	 *
+	 * So the pad is DELETED rather than kept unreachable. A fallback that
+	 * still compiles is a fallback somebody eventually takes, and this one
+	 * has now cost six boots. Its measurements are in docs 7.33-7.42, which
+	 * is where they belong -- a comment is not a record and dead code is not
+	 * a comment.
+	 *
+	 * b535 -- AND THE SAME GATE WAS STILL INSIDE op2_c3_ring_reprogram().
+	 * b534 removed the counter from HERE and left an identical one in the
+	 * function it calls, with a comment claiming it was safe. It was not:
+	 * 280 wraps produced 8 reprogram verdicts, and after the eighth the ring
+	 * sat at WPTR 16047 refusing every append. That gate now limits only the
+	 * PRINTING; the writes happen every time. See the note there.
+	 */
+	{
+		uint32_t rpBefore = op2_rd(gpu, AXXX_CP_RB_RPTR);
+
+		/*
+		 * b534 -- the label carries the build tag on purpose. A preflight
+		 * cannot tell a stale image from a new one by the presence of a
+		 * string the OLD kernel also had, so this line names the build
+		 * that took the path: `b533 REPROGRAM 1 (the wrap, b535)`.
+		 */
+		op2_c3_ring_reprogram(gpu, "the wrap, b537");
+		*wptrIn = 0U;
+		*padOut = 0U;
+		*rptrOut = op2_rd(gpu, AXXX_CP_RB_RPTR);
+		IOLog("OP2 GPU8916 F4b-2a: b531 WRAP at %u (%u dwords of pad "
+		    "NOT written): re-established the ring, rptr %u -> %u "
+		    "wptr %u%s\n", wptr, A306_RB_CP_DWORDS - wptr, rpBefore,
+		    *rptrOut, op2_rd(gpu, AXXX_CP_RB_WPTR),
+		    (*rptrOut < 64U) ? " - the CP took it"
+		    : " - the CP DID NOT take it, rptr did not move");
+		return 1U;
+	}
+}
+
+/*
+ * b447 -- one rectangle, timed, for the fill rate.
+ *
+ * b446 got a submission down to 281 us, so the driver is no longer what
+ * limits a frame. What limits it now is the rasteriser: a full-screen fill is
+ * 480 x 854 = 409,920 fragments, and the recorded "<26 M/s scanned" would put
+ * that at ~16 ms -- 62 fps for ONE full-screen draw. That figure has never
+ * been measured, only extrapolated from 1,320-fragment blocks, and every real
+ * UI (a background, a scrolling list, a full redraw) pays it.
+ *
+ * The fragment count is the sharp half of the prediction: the top-left fill
+ * rule covers x0..x1-1 and y0..y1-1, so a quad from (0,0) to (480,854) must
+ * produce exactly 409,920 fragments -- not 409,919, not 410,400. The time is
+ * the other half, and it gives the rate.
+ *
+ * Timing brackets op2_c3_sysmem_run, so it includes the flush and the poll.
+ * At 16 ms those are 281 us of noise: 1.7%.
+ */
+static uint32_t
+op2_c3_panel_fill(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
+    uint32_t statusPhys, uint32_t vbBase, uint32_t vbo,
+    float x1, float y1, uint32_t scW, uint32_t scH, uint32_t constOff,
+    uint32_t fenceDw, uint32_t fenceVal,
+    uint32_t *fragOut, uint32_t *wEndOut, uint32_t *usOut)
+{
+	uint32_t start, rp = 0U, w, landed, prev;
+	uint64_t t0, t1;
+
+	prev = op2_c3_status_rd(st32, A306_D4_SAMPLE_DW);
+
+	gOP2C3Verts = op2_c3_vb_quad(
+	    (uint32_t *)((uintptr_t)gOP2VbVirt + vbo), 0U,
+	    0.0f, 0.0f, x1, y1);
+	gOP2C3VbPhys = vbBase + vbo;
+	gOP2C3FsConstOff = constOff;
+	op2_c3_vb_flush(vbo);
+
+	/* b449 -- same idle poll as panel_block: the fence is not proof. */
+	op2_c3_wait_idle(gpu);
+
+	start = op2_gpu_ring_append(gpu, 8U * 96U, &rp);
+	if (start == ~0U) {
+		*fragOut = 0U;
+		*wEndOut = ~0U;
+		*usOut = 0U;
+		return 0U;
+	}
+
+	gOP2C3Geom = &kGeomPanel;
+	gOP2C3ScissorW = scW;
+	gOP2C3ScissorH = scH;
+	w = op2_c3_sysmem_stream(ring + start, statusPhys, 0U, gOP2C3Verts,
+	    A306_PANEL_PHYS, fenceDw, fenceVal);
+	gOP2C3ScissorW = 0U;
+	gOP2C3ScissorH = 0U;
+
+	t0 = mach_absolute_time();
+	landed = op2_c3_sysmem_run(gpu, st32, ring, start + w, fenceDw,
+	    fenceVal);
+	t1 = mach_absolute_time();
+	gOP2C3Geom = &kGeom64;
+
+	*fragOut = op2_c3_status_rd(st32, A306_D4_SAMPLE_DW) - prev;
+	*wEndOut = start + w;
+	*usOut = op2_c3_ticks_to_us(t1 - t0);
+	return landed;
+}
+
+/*
+ * b455 -- ROOM BEFORE EVERY APPEND, WHICH IS WHAT A DRIVER DOES.
+ *
+ * b453 and b454 both ran a block of back-to-back submissions and neither
+ * wrapped the ring: b453 exhausted it at submission 15, b454 fitted with ~780
+ * dwords to spare and never exercised the wrap at all. A compositor that
+ * draws four frames of three blocks cannot fit in 4,096 dwords, so the wrap
+ * stops being an optional experiment and becomes part of the submission path.
+ *
+ * The check is the append's own: `wptr + need <= A306_RB_CP_DWORDS`. When it
+ * fails, pad to the end and put WPTR back to zero -- b440's mechanism, which
+ * b449, b452 and b454 have each reproduced.
+ *
+ * `gOP2C3Wraps` counts them so the caller can say how many happened. A block
+ * that claims to exercise the wrap and wrapped zero times has not.
+ */
+static uint32_t gOP2C3Wraps;
+static uint32_t gOP2C3WrapAt;
+static uint32_t gOP2C3WrapPad;
+static uint32_t gOP2C3WrapRptr;
+static uint32_t gOP2C3WrapUs;
+
+/*
+ * b530 -- RE-ESTABLISH THE RING INSTEAD OF REFUSING FOR THE REST OF THE BOOT.
+ *
+ * b526, b527, b528 and b529 all end the same way: the register reads 74244 on
+ * a 16384-dword ring, every append answers "ring full", and nothing is drawn
+ * again until something happens to rewind. In b529 the boot went on for
+ * another 300 seconds and a later C3S sweep at t=156 s retired `fences 8/8`
+ * -- so THE GPU WAS NEVER DEAD. The ring's bookkeeping was, and the driver had
+ * no way back: op2_c3_ring_wrap declines for `wptr >= CP_DWORDS`, and the
+ * append refuses, and both are correct in isolation while together they make
+ * the fault permanent.
+ *
+ * A WPTR the CP can never walk is not a full ring. It means there is no
+ * outstanding work of ours that the CP knows about, which is what makes the
+ * first recovery step safe: publish RPTR back as WPTR, so the CP is told
+ * "nothing new", and let the append that follows resume from RPTR. That is
+ * exactly the state op2_gpu_ring_append already knows how to handle -- it
+ * clamps `wptr = rp` when WPTR is behind RPTR.
+ *
+ * If the register will not hold a value we chose, then it is not ours, and
+ * the second step re-establishes it the way ringStart() does at init: RB_CNTL,
+ * RB_BASE, then WPTR. Both steps read back and say which one took, because
+ * "I recovered it" and "I wrote to it" are different claims and only the
+ * read-back distinguishes them.
+ *
+ * Gated to 8 attempts: after a successful resync WPTR is small and valid, so
+ * this cannot fire again until something breaks it again. The gate is there
+ * for the case where it does NOT take -- without it, a ring that cannot be
+ * re-established would bury the log in the very lines that explain why.
+ */
+static void
+op2_c3_ring_resync(volatile uint32_t *gpu)
+{
+	static uint32_t tries;
+	uint32_t rp, back;
+
+	if (tries >= 8U) {
+		return;
+	}
+	tries++;
+
+	rp = op2_rd(gpu, AXXX_CP_RB_RPTR);
+	IOLog("OP2 GPU8916 C3Y: b530 RING RESYNC %u: wptr %u rptr %u "
+	    "rbbm 0x%08x me 0x%08x\n", tries,
+	    op2_rd(gpu, AXXX_CP_RB_WPTR), rp,
+	    op2_rd(gpu, A3XX_RBBM_STATUS), op2_rd(gpu, AXXX_CP_ME_CNTL));
+
+	op2_wr(gpu, AXXX_CP_RB_WPTR, rp);
+	back = op2_rd(gpu, AXXX_CP_RB_WPTR);
+	if (back == rp) {
+		IOLog("OP2 GPU8916 C3Y: b530 RING RESYNC %u: wrote rptr %u, "
+		    "read back %u - TOOK, the ring resumes at rptr\n",
+		    tries, rp, back);
+		return;
+	}
+
+	IOLog("OP2 GPU8916 C3Y: b530 RING RESYNC %u: wrote rptr %u, read "
+	    "back %u - REFUSED, the register will not hold a value we chose; "
+	    "re-establishing it the way ringStart does\n", tries, rp, back);
+
+	op2_wr(gpu, AXXX_CP_RB_CNTL,
+	    (A306_RB_BUFSZ & 0x3fU) | CP_RB_CNTL_NO_UPDATE);
+	op2_wr(gpu, AXXX_CP_RB_BASE, gOP2C2.ringPhys);
+	op2_wr(gpu, AXXX_CP_RB_WPTR, 0U);
+	back = op2_rd(gpu, AXXX_CP_RB_WPTR);
+	IOLog("OP2 GPU8916 C3Y: b530 RING RESYNC %u: RB_CNTL 0x%08x RB_BASE "
+	    "0x%08x, wptr reads %u %s\n", tries,
+	    op2_rd(gpu, AXXX_CP_RB_CNTL), op2_rd(gpu, AXXX_CP_RB_BASE), back,
+	    (back == 0U) ? "- TOOK, the ring is programmed again"
+	    : "- STILL WRONG, the CP block is not answering");
+}
+
+/*
+ * b533 -- THE THREE WRITES ringStart() USES, WITH NO PRECONDITION.
+ *
+ * b531 and b532 both called op2_c3_ring_resync() from the wrap. b532 showed why
+ * that can never work there: step 1 writes RPTR into WPTR, and at a wrap WPTR
+ * already EQUALS RPTR, so the write changes nothing, the read-back confirms it,
+ * the function prints "TOOK, the ring resumes at rptr", and it returns before
+ * the RB_CNTL/RB_BASE writes below. Eight wraps in b532 produced eight "TOOK"
+ * lines and ZERO RB_BASE writes.
+ *
+ * That left exactly one untested mechanism. The other was closed by b462:
+ * CP_RB_RPTR_WR behind CP_RB_CNTL.RPTR_WR_EN is honoured as a register write
+ * and IGNORED as a pointer write -- RPTR went 136 -> 144, it advanced instead
+ * of resetting -- which is why op2_gpu_rewind has never rewound anything.
+ *
+ * So this function does the three writes ringStart() does to build a working
+ * ring from nothing, unconditionally, and then polls RPTR until it settles. It
+ * reports BOTH the value RPTR had before and the value it ends on, because
+ * "the writes were accepted" and "the read pointer moved" are different claims
+ * and only the second one answers the question.
+ *
+ * THE FAILURE MODE IS KNOWN AND IS NOT SILENT. If RB_BASE does not reset the
+ * read pointer, this leaves WPTR = 0 with RPTR still high -- the b316 hazard
+ * written down in b463: a gap of (0 - RPTR) mod CP_DWORDS of stale dwords for
+ * the CP to walk. b461 measured what that costs (RPTR past the end of the ring,
+ * BUSY, no fence landed). The append's own guard catches it in the same boot
+ * and says so -- `ring inconsistent: WPTR=0 < RPTR=n - appending at RPTR` -- so
+ * a failed reprogram is legible rather than a wedge with no cause on the record.
+ */
+static void
+op2_c3_ring_reprogram(volatile uint32_t *gpu, const char *why)
+{
+	static uint32_t tries, failLogs;
+	uint32_t rpBefore, rpAfter, i;
+	bool talk;
+
+	/*
+	 * b535 -- THE GATE BELONGS ON THE LOG, NOT ON THE WRITES.
+	 *
+	 * b534 deleted b531's counter of 8 from the call site and left this one,
+	 * with a comment claiming it was safe because "it is not on the path of a
+	 * ring that can [be re-established]". That claim was wrong, and the boot
+	 * says so in one line: **280 wraps, 8 reprogram verdicts**. After the
+	 * eighth, this function returned without writing anything, ring_wrap
+	 * still returned 1 and still logged "re-established the ring", and the
+	 * ring sat at WPTR 16047 refusing every append -- `ring full` 544 while
+	 * all 360 draws that DID run retired 4/4.
+	 *
+	 * The gate was never protecting the log from a ring that cannot be
+	 * re-established. It was preventing the ring from being re-established.
+	 * A rate limit that disables the action is not a rate limit.
+	 *
+	 * So: the writes happen EVERY time, unconditionally, and the counters
+	 * below only decide how many times this is PRINTED. The first eight are
+	 * logged in full; after that the path is silent unless it FAILS, in which
+	 * case the failure is logged (also capped) -- because "it worked quietly"
+	 * and "it stopped working quietly" must not look the same.
+	 */
+	tries++;
+	talk = (tries <= 8U);
+
+	rpBefore = op2_rd(gpu, AXXX_CP_RB_RPTR);
+	if (talk) {
+		IOLog("OP2 GPU8916 C3Y: b533 REPROGRAM %u (%s): wptr %u rptr %u "
+		    "rbbm 0x%08x me 0x%08x\n", tries, why,
+		    op2_rd(gpu, AXXX_CP_RB_WPTR), rpBefore,
+		    op2_rd(gpu, A3XX_RBBM_STATUS),
+		    op2_rd(gpu, AXXX_CP_ME_CNTL));
+	}
+
+	op2_wr(gpu, AXXX_CP_RB_CNTL,
+	    (A306_RB_BUFSZ & 0x3fU) | CP_RB_CNTL_NO_UPDATE);
+	op2_wr(gpu, AXXX_CP_RB_BASE, gOP2C2.ringPhys);
+	op2_wr(gpu, AXXX_CP_RB_WPTR, 0U);
+	op2_barrier();
+
+	rpAfter = op2_rd(gpu, AXXX_CP_RB_RPTR);
+	for (i = 0; i < 20U && rpAfter >= 64U; i++) {
+		IODelay(1000);
+		op2_barrier();
+		rpAfter = op2_rd(gpu, AXXX_CP_RB_RPTR);
+	}
+
+	/*
+	 * A failure is always worth a line, even past the eighth -- but capped,
+	 * so a ring that truly cannot be re-established cannot bury the boot in
+	 * the very lines that explain why.
+	 */
+	if (rpAfter >= 64U && failLogs < 8U) {
+		failLogs++;
+		talk = true;
+	}
+
+	if (talk) {
+		IOLog("OP2 GPU8916 C3Y: b533 REPROGRAM %u: RB_CNTL 0x%08x "
+		    "RB_BASE 0x%08x wptr %u, rptr %u -> %u after %u us - %s\n",
+		    tries, op2_rd(gpu, AXXX_CP_RB_CNTL),
+		    op2_rd(gpu, AXXX_CP_RB_BASE), op2_rd(gpu, AXXX_CP_RB_WPTR),
+		    rpBefore, rpAfter, i * 1000U,
+		    (rpAfter < 64U)
+		    ? "RB_BASE DOES reset the read pointer"
+		    : "RB_BASE does NOT reset the read pointer");
+	}
+}
+
+static uint32_t
+op2_c3_ensure_room(volatile uint32_t *gpu, uint32_t *ring, uint32_t need,
+    uint32_t *padOut)
+{
+	const uint32_t wptr = op2_rd(gpu, AXXX_CP_RB_WPTR);
+	uint32_t wt = 0U, pd = 0U, rp = 0U;
+	uint64_t t0;
+
+	*padOut = 0U;
+	/*
+	 * b530 -- AN IMPLAUSIBLE POINTER FIRST, BECAUSE THE ROOM TEST CANNOT SEE IT.
+	 *
+	 * `wptr + need <= CP_DWORDS` is an unsigned addition on a value that is
+	 * supposed to be below CP_DWORDS. With wptr = 0xFFFFFFFF it wraps to
+	 * 779 and the test PASSES, so the caller appends "with room" into a
+	 * ring whose pointer is nonsense. With wptr = 74244 it fails, and the
+	 * wrap below declines, and from then on every append says "ring full"
+	 * for the rest of the boot. Neither outcome is a ring with no room;
+	 * both are a pointer that has left the ring, and neither can be fixed
+	 * by padding.
+	 *
+	 * So the check comes first and the answer is to re-establish the ring.
+	 * See op2_c3_ring_resync() for why that is safe at exactly this point
+	 * and for what it does when the register will not take the write.
+	 */
+	if (wptr >= A306_RB_CP_DWORDS) {
+		op2_c3_ring_resync(gpu);
+		return 0U;
+	}
+	if (wptr + need <= A306_RB_CP_DWORDS) {
+		return 0U;
+	}
+
+	/*
+	 * b456 -- TIME IT AND SAY NOTHING.
+	 *
+	 * b455 logged the wrap from inside the frame it happened in, so the
+	 * 2,570 us it measured contained its own IOLog -- and every IOLog
+	 * paints glyphs into the panel being measured. b446 showed a witness
+	 * that logged per submission was 56% of that submission's cost; the
+	 * same trap, one layer out.
+	 *
+	 * So the numbers are recorded here and printed once, after the loop,
+	 * outside any timing. What is left in the measurement is the
+	 * mechanism.
+	 */
+	t0 = mach_absolute_time();
+	(void)op2_c3_ring_wrap(gpu, ring, &wt, &pd, &rp);
+	gOP2C3WrapUs = op2_c3_ticks_to_us(mach_absolute_time() - t0);
+	gOP2C3Wraps++;
+	gOP2C3WrapAt = wt;
+	gOP2C3WrapPad = pd;
+	gOP2C3WrapRptr = rp;
+	*padOut = pd;
+	return 1U;
+}
+
+/*
+ * b453 -- a rectangle ANYWHERE, which is what a dirty rectangle is.
+ *
+ * op2_c3_panel_fill can only draw from the origin and clip with a scissor.
+ * That is exactly right for measuring clipping and useless for a compositor,
+ * where the rectangle that changed is at an arbitrary (x0,y0). The geometry
+ * is already 1:1 and the fill rule is top-left, so a quad from (x0,y0) to
+ * (x1,y1) covers exactly x0..x1-1 by y0..y1-1 with no scissor in the stream
+ * at all -- and the fragment count is (x1-x0)*(y1-y0), a product that can be
+ * computed before the draw and checked after it.
+ *
+ * Deliberately a separate function rather than new parameters on panel_fill:
+ * b452's fill block is a verified experiment, and a compositor test that
+ * rewrote it would lose its control.
+ */
+static uint32_t
+op2_c3_panel_rect(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
+    uint32_t statusPhys, uint32_t vbBase, uint32_t vbo,
+    float x0, float y0, float x1, float y1, uint32_t constOff,
+    uint32_t fenceDw, uint32_t fenceVal,
+    uint32_t *fragOut, uint32_t *usOut)
+{
+	uint32_t start, rp = 0U, w, landed, prev, pad = 0U;
+	uint64_t t0, t1;
+
+	prev = op2_c3_status_rd(st32, A306_D4_SAMPLE_DW);
+
+	gOP2C3Verts = op2_c3_vb_quad(
+	    (uint32_t *)((uintptr_t)gOP2VbVirt + vbo), 0U, x0, y0, x1, y1);
+	gOP2C3VbPhys = vbBase + vbo;
+	gOP2C3FsConstOff = constOff;
+	op2_c3_vb_flush(vbo);
+
+	op2_c3_wait_idle(gpu);
+	(void)op2_c3_ensure_room(gpu, ring, 8U * 96U, &pad);
+
+	start = op2_gpu_ring_append(gpu, 8U * 96U, &rp);
+	if (start == ~0U) {
+		/*
+		 * b454 -- say so. b453's compositor returned 0 here and the
+		 * caller recorded a frame that "ran" and drew nothing; the
+		 * append's own "ring full" line was the only evidence, and it
+		 * does not say which rectangle died.
+		 */
+		IOLog("OP2 GPU8916 C3Y: b476 rect: no room in the ring at "
+		    "WPTR=%u -- this rectangle was never drawn\n",
+		    op2_rd(gpu, AXXX_CP_RB_WPTR));
+		*fragOut = 0U;
+		*usOut = 0U;
+		return 0U;
+	}
+
+	gOP2C3Geom = &kGeomPanel;
+	w = op2_c3_sysmem_stream(ring + start, statusPhys, 0U, gOP2C3Verts,
+	    A306_PANEL_PHYS, fenceDw, fenceVal);
+	t0 = mach_absolute_time();
+	landed = op2_c3_sysmem_run(gpu, st32, ring, start + w, fenceDw,
+	    fenceVal);
+	t1 = mach_absolute_time();
+	gOP2C3Geom = &kGeom64;
+
+	*fragOut = op2_c3_status_rd(st32, A306_D4_SAMPLE_DW) - prev;
+	*usOut = op2_c3_ticks_to_us(t1 - t0);
+	return landed;
+}
+
+/*
+ * b471 -- N RECTANGLES, ONE SUBMISSION.
+ *
+ * OP2GPU.cpp is the reference and it submits per COMMAND BUFFER, not per draw:
+ * submitIndirectBuffer emits one CP_INDIRECT_BUFFER, one CP_WAIT_FOR_IDLE and
+ * one fence for an arbitrary number of draws, and submitPacket does not halt
+ * the ME or poll at all -- the wait happens once, in waitForFence.
+ *
+ * op2_c3_panel_rect submits per draw, so a six-rectangle frame is six ME
+ * enables, six WPTR writes and six polls, each poll waiting for the GPU to
+ * finish that rectangle before the next begins. b470 measured that round trip
+ * at 144 us, which at six a frame is 864 us of a 1,737 us frame.
+ *
+ * This emits the same streams, back to back, into ONE ring window and runs
+ * them with ONE WPTR write and ONE poll. b471 kept the drain in every stream,
+ * so what it removed was the CPU round trip and nothing else -- and it
+ * measured 234 us saved where the frame model promised 715. b472 takes the
+ * drain out of every stream but the last, which is the reference's shape.
+ *
+ * The fences: each stream writes its own four dwords at fenceDw0..+3 with
+ * values fenceVal0..+3, so stream i uses fenceVal0 = base + i*4. The CP
+ * executes in order, so when the last stream's F3 lands the whole batch is
+ * done, and the poll targets base + (n-1)*4 + 3.
+ *
+ * b472 -- THE FENCE BASE IS A MONOTONIC CURSOR, AND THAT IS A BUG FIX.
+ *
+ * b471 gave each frame a base of `FRAME_FENCE_V + 304 + frame*8`. A batch of
+ * six rectangles consumes 4*6 = 24 of that space and the next frame starts 8
+ * later, so consecutive frames OVERLAP: frame 0 with six rectangles polls for
+ * +23, and frame 1 with four polls for 8+15 = +23 as well. The poll then finds
+ * the PREVIOUS frame's value already in the dword and returns immediately.
+ *
+ * That is exactly what b471's `batch: 51 us a batch` is. 7,920 fragments at
+ * the fill ladder's 52 us per 1,000 cannot take 51 us; the fence was stale.
+ * The same defect is why `18 of 48 frames did not total 7920 fragments` -- the
+ * counter was read before the GPU had written it.
+ *
+ * So the base is now a cursor that advances by 4*n + 8 per batch and never
+ * revisits a value. `fragBad` going to zero is the test: it is an instrument
+ * check with no dependence on the drain, so it reads as one number.
+ *
+ * The ring cost: the append RESERVES n*reserve dwords to keep the next append
+ * from overrunning, but sysmem_run publishes WPTR = start + w, so the ring
+ * advances by what was written (~138 dwords a draw) and no gap is ever
+ * exposed. b471 reserved 768 a rectangle where a stream is 138, so
+ * ensure_room wrapped at wptr ~11,500 instead of ~15,600 and the pad grew to
+ * 4,792 dwords, 1,567 us a wrap. b472 reserves 256, which is still 1.8x the
+ * measured stream; if a stream ever grows past it the overflow check below
+ * refuses to submit rather than writing into the ring.
+ */
+struct op2_c3_rect {
+	float x0, y0, x1, y1;
+	uint32_t constOff;
+};
+
+/*
+ * b472 -- where the last batch's fence base and poll target were. Read by the
+ * summary line, not printed per batch: an IOLog paints glyphs into the panel
+ * being measured (b446), and 48 of them inside a timing is the instrument
+ * standing in the way of the thing it measures.
+ */
+static uint32_t gOP2C3FenceCursor;
+static uint32_t gOP2C3FenceBase;
+static uint32_t gOP2C3FenceTgt;
+static uint32_t gOP2C3Batches;
+
+static uint32_t
+op2_c3_panel_rects(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
+    uint32_t statusPhys, uint32_t vbBase, uint32_t vboFirst,
+    uint32_t vboStep, const struct op2_c3_rect *r, uint32_t n,
+    uint32_t fenceDw, uint32_t *fragOut, uint32_t *usOut)
+{
+	uint32_t start, rp = 0U, w = 0U, landed, prev, pad = 0U, i, fvBase;
+	uint64_t t0, t1;
+	const uint32_t reserve = 256U;
+
+	*fragOut = 0U;
+	*usOut = 0U;
+	if (n == 0U) {
+		return 0U;
+	}
+
+	/*
+	 * The cursor starts ABOVE every other fence value in the boot.
+	 *
+	 * b471's bases started at +304 and the highest value any other block
+	 * uses is the ladder's +900 + 3*16 + 10 = +958. A cursor that only
+	 * grows would walk straight through that range -- 48 batches of six
+	 * rectangles cover +2000..+3536 -- so it starts past it. The values
+	 * are compared for equality and nothing else, so the only requirement
+	 * is that no two batches and no two blocks ever write the same one.
+	 */
+	if (gOP2C3FenceCursor == 0U) {
+		gOP2C3FenceCursor = A306_D4_FRAME_FENCE_V + 2000U;
+	}
+	fvBase = gOP2C3FenceCursor;
+	gOP2C3FenceCursor += 4U * n + 8U;
+	gOP2C3FenceBase = fvBase;
+	gOP2C3FenceTgt = fvBase + (n - 1U) * 4U + 3U;
+	gOP2C3Batches++;
+
+	prev = op2_c3_status_rd(st32, A306_D4_SAMPLE_DW);
+
+	op2_c3_wait_idle(gpu);
+	(void)op2_c3_ensure_room(gpu, ring, n * reserve + 256U, &pad);
+
+	start = op2_gpu_ring_append(gpu, n * reserve, &rp);
+	if (start == ~0U) {
+		IOLog("OP2 GPU8916 C3Y: b476 batch: no room in the ring at "
+		    "WPTR=%u -- %u rectangles were never drawn\n",
+		    op2_rd(gpu, AXXX_CP_RB_WPTR), n);
+		return 0U;
+	}
+
+	for (i = 0U; i < n; i++) {
+		const uint32_t vbo = vboFirst + i * vboStep;
+
+		gOP2C3Verts = op2_c3_vb_quad(
+		    (uint32_t *)((uintptr_t)gOP2VbVirt + vbo), 0U,
+		    r[i].x0, r[i].y0, r[i].x1, r[i].y1);
+		gOP2C3VbPhys = vbBase + vbo;
+		gOP2C3FsConstOff = r[i].constOff;
+		op2_c3_vb_flush(vbo);
+
+		gOP2C3Geom = &kGeomPanel;
+		/*
+		 * b476 -- 1U, not (i + 1 == n). b472 asked for the drain on
+		 * the last stream only and the batch drew NOTHING: 0 of 3,960
+		 * block pixels, 36 of 48 frames short of 7,920 fragments, and
+		 * every submission after it -- including the ladder's single
+		 * draws, which go through the wrapper and never changed --
+		 * timed out at 306 ms with 0 fragments. The drain is not
+		 * optional overhead; it is what makes a stream's own state
+		 * apply to its own draw, and what lets the pipe reach idle.
+		 *
+		 * The parameter stays so a later boot can retry it against a
+		 * batch that uploads state ONCE instead of six times. That is
+		 * the difference between this batch and the reference's: an IB
+		 * in OP2GPU.cpp holds many draws that share one state group.
+		 */
+		w += op2_c3_sysmem_stream_d(ring + start + w, statusPhys, 0U,
+		    gOP2C3Verts, A306_PANEL_PHYS, fenceDw,
+		    fvBase + i * 4U, 1U, 0U);
+	}
+	gOP2C3Geom = &kGeom64;
+
+	if (w > n * reserve) {
+		/*
+		 * Should be unreachable: a stream measures 138 dwords and the
+		 * reservation is 256. If it ever fires, the batch wrote past
+		 * its own window and the ring now holds someone else's
+		 * bytes -- say so rather than submit it.
+		 */
+		IOLog("OP2 GPU8916 C3Y: b476 batch: %u dwords for %u "
+		    "rectangles overflowed the %u-dword window -- not "
+		    "submitted\n", w, n, n * reserve);
+		return 0U;
+	}
+
+	t0 = mach_absolute_time();
+	landed = op2_c3_sysmem_run(gpu, st32, ring, start + w, fenceDw,
+	    fvBase + (n - 1U) * 4U);
+	t1 = mach_absolute_time();
+
+	*fragOut = op2_c3_status_rd(st32, A306_D4_SAMPLE_DW) - prev;
+	*usOut = op2_c3_ticks_to_us(t1 - t0);
+	return landed;
+}
+
 static uint32_t
 op2_c3_timed_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
     uint32_t w, uint32_t fenceDw0, uint32_t fenceVal0, uint32_t *ticks)
@@ -7566,7 +12646,7 @@ op2_c3_timed_run(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 	op2_wr(gpu, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
 	IODelay(100);
 	op2_barrier();
-	op2_wr(gpu, AXXX_CP_RB_WPTR, w);
+	op2_ring_publish(gpu, w, "timed");
 	IODelay(100);
 	op2_barrier();
 	op2_wr(gpu, AXXX_CP_ME_CNTL, 0);
@@ -8056,7 +13136,7 @@ OP2GPU8916::drawSysmem(void)
 		op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
 		IODelay(100);
 		op2_barrier();
-		op2_wr(fGPU, AXXX_CP_RB_WPTR, start + w);
+	op2_ring_publish(fGPU, start + w, "rect");
 		IODelay(100);
 		op2_barrier();
 		op2_wr(fGPU, AXXX_CP_ME_CNTL, 0);
@@ -8131,7 +13211,8 @@ OP2GPU8916::drawSysmem(void)
 			A306_PANEL_DW - 480U, A306_PANEL_DW - 1U,
 		};
 		uint32_t before[8], after[8], later[8];
-		op2_c3_panelstat beforeSt, afterSt, laterSt;
+		op2_c3_panelstat beforeSt, afterSt, laterSt, after2St, after3St,
+		    after4St;
 		uint32_t landed, w, idle, start, rpBefore, rpAfter;
 		uint32_t i;
 		volatile uint32_t *panel;
@@ -8143,12 +13224,12 @@ OP2GPU8916::drawSysmem(void)
 		 * at A306_D4_PANEL_TGT. This line is the identifier and the
 		 * three numbers a reader needs to interpret the readings.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b433 ALL TWELVE -- %u verts, %u of "
+		IOLog("OP2 GPU8916 C3Y: b476 ALL TWELVE -- %u verts, %u of "
 		    "%u slots solid. Predicted 15840 dwords, box r360-643 "
 		    "c27-452, probes 400/400.\n",
 		    (unsigned)gOP2C3Verts,
 		    A306_D4_BAR_DONE, A306_D4_BAR_SLOTS);
-		IOLog("OP2 GPU8916 C3Y: b433 vb 0x%08x fetch 0x%08x decode "
+		IOLog("OP2 GPU8916 C3Y: b476 vb 0x%08x fetch 0x%08x decode "
 		    "0x%08x ctl0 0x%08x total_in %u\n",
 		    gOP2C3VbPhys,
 		    A306_D4_VS_FETCH ? A306_D4_VFD_FETCH_ATTR :
@@ -8166,7 +13247,7 @@ OP2GPU8916::drawSysmem(void)
 		 * a box in the corner that means "the VFD read nothing".
 		 */
 		if (A306_D4_VS_FETCH && gOP2C3VbPhys == 0U) {
-			IOLog("OP2 GPU8916 C3Y: b433 NO VERDICT -- the vertex "
+			IOLog("OP2 GPU8916 C3Y: b476 NO VERDICT -- the vertex "
 			    "page was never allocated, so there is no address "
 			    "to fetch from and nothing was drawn.\n");
 			return false;
@@ -8185,13 +13266,13 @@ OP2GPU8916::drawSysmem(void)
 		 * b423. The panel's four are printed beside them so the pitch
 		 * and the scissor can be read off rather than trusted.
 		 */
-		IOLog("OP2 GPU8916 C3Y: b433 geom64 fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b476 geom64 fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeom64.w | (kGeom64.h << 14)),
 		    (8U | (((kGeom64.pitch >> 5) & 0x7fffU) << 17)),
 		    ((kGeom64.w >> 5) & 0xffU) << 4,
 		    (kGeom64.w - 1U) | ((kGeom64.h - 1U) << 16));
-		IOLog("OP2 GPU8916 C3Y: b433 geompan fdim=0x%08x info=0x%08x "
+		IOLog("OP2 GPU8916 C3Y: b476 geompan fdim=0x%08x info=0x%08x "
 		    "binw=0x%08x sc=0x%08x\n",
 		    (kGeomPanel.w | (kGeomPanel.h << 14)),
 		    (8U | (((kGeomPanel.pitch >> 5) & 0x7fffU) << 17)),
@@ -8201,7 +13282,7 @@ OP2GPU8916::drawSysmem(void)
 		panel = (volatile uint32_t *)
 		    ml_io_map(A306_PANEL_PHYS, A306_PANEL_BYTES);
 		if (panel == NULL) {
-			IOLog("OP2 GPU8916 C3Y: b433 the panel will not map "
+			IOLog("OP2 GPU8916 C3Y: b476 the panel will not map "
 			    "- not drawing\n");
 			return false;
 		}
@@ -8211,7 +13292,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &beforeSt);
-		IOLog("OP2 GPU8916 C3Y: b433 before: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b476 before: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u; dw0=0x%08x\n",
 		    beforeSt.count, A306_PANEL_FILL,
 		    beforeSt.minRow, beforeSt.maxRow,
@@ -8237,16 +13318,35 @@ OP2GPU8916::drawSysmem(void)
 		idle = op2_gpu_idle(fGPU, 100);
 		start = op2_gpu_ring_append(fGPU, 8U * 96U, &rpBefore);
 		if (start == ~0U) {
-			IOLog("OP2 GPU8916 C3Y: b433 no room in the ring - "
+			IOLog("OP2 GPU8916 C3Y: b476 no room in the ring - "
 			    "not drawing\n");
 			gOP2C3Geom = &kGeom64;
 			return false;
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b433 panel draw: idle=%u at=%u "
+		IOLog("OP2 GPU8916 C3Y: b476 panel draw: idle=%u at=%u "
 		    "tgt=0x%08x %ux%u pitch=%u\n", idle, start,
 		    A306_PANEL_PHYS, (unsigned)A306_PANEL_W,
 		    (unsigned)A306_PANEL_H, (unsigned)A306_PANEL_PITCH);
+
+		/*
+		 * b450 -- the three CP registers that decide whether a WPTR
+		 * race is even possible. b449's header named WPTR_DELAY the
+		 * next suspect and then never read it, which is the mistake
+		 * this line exists to stop repeating: RB_WPTR_DELAY nonzero
+		 * means the CP batches pointer updates and an immediate commit
+		 * is a race by construction; zero means the race theory is
+		 * dead and the wedge is elsewhere. RB_CNTL carries the ring
+		 * size and the no-update bit, RB_BASE the address the CP is
+		 * actually reading -- and b447's lesson was that the address
+		 * is worth reading rather than assuming.
+		 */
+		IOLog("OP2 GPU8916 C3Y: b476 cp: rb_cntl 0x%08x wptr_delay "
+		    "0x%08x rb_base 0x%08x rptr_wr 0x%08x\n",
+		    op2_rd(fGPU, AXXX_CP_RB_CNTL),
+		    op2_rd(fGPU, AXXX_CP_RB_WPTR_DELAY),
+		    op2_rd(fGPU, AXXX_CP_RB_BASE),
+		    op2_rd(fGPU, AXXX_CP_RB_RPTR_WR));
 
 		w = op2_c3_sysmem_stream(ring + start, statusPhys, 0U,
 		    gOP2C3Verts, A306_PANEL_PHYS, fenceDw0, fenceVal0);
@@ -8295,11 +13395,11 @@ OP2GPU8916::drawSysmem(void)
 					landed++;
 				}
 			}
-			IOLog("OP2 GPU8916 C3Y: b433 extended wait %u ms -> "
+			IOLog("OP2 GPU8916 C3Y: b476 extended wait %u ms -> "
 			    "fences %u/4\n", extra, landed);
 		}
 
-		IOLog("OP2 GPU8916 C3Y: b433 fences %u/4 rptr %u->%u w=%u "
+		IOLog("OP2 GPU8916 C3Y: b476 fences %u/4 rptr %u->%u w=%u "
 		    "me=0x%08x fault=0x%08x\n", landed, rpBefore, rpAfter, w,
 		    op2_rd(fGPU, AXXX_CP_ME_CNTL),
 		    op2_rd(fGPU, A3XX_CP_HW_FAULT));
@@ -8316,7 +13416,8 @@ OP2GPU8916::drawSysmem(void)
 			uint32_t firstNz = ~0U;
 
 			for (i = 0U; i < A306_D4_SAMPLE_N; i++) {
-				const uint32_t v = st32[A306_D4_SAMPLE_DW + i];
+				const uint32_t v = op2_c3_status_rd(st32,
+					    A306_D4_SAMPLE_DW + i);
 
 				if (v == A306_FILL) {
 					continue;
@@ -8328,7 +13429,7 @@ OP2GPU8916::drawSysmem(void)
 				sum += v;
 				written++;
 			}
-			IOLog("OP2 GPU8916 C3Y: b433 samples written %u/%u "
+			IOLog("OP2 GPU8916 C3Y: b476 samples written %u/%u "
 			    "first +%d=0x%08x sum=%u\n", written,
 			    (unsigned)A306_D4_SAMPLE_N,
 			    (firstNz == ~0U) ? -1 : (int)firstNz,
@@ -8340,7 +13441,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &afterSt);
-		IOLog("OP2 GPU8916 C3Y: b433 after: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b476 after: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u, first dw %u; dw0=0x%08x\n",
 		    afterSt.count, A306_PANEL_FILL,
 		    afterSt.minRow, afterSt.maxRow,
@@ -8359,7 +13460,7 @@ OP2GPU8916::drawSysmem(void)
 		}
 		op2_c3_panel_scan(panel, A306_PANEL_DW, A306_PANEL_FILL,
 		    A306_PANEL_W, &laterSt);
-		IOLog("OP2 GPU8916 C3Y: b433 later: %u dwords 0x%08x, box "
+		IOLog("OP2 GPU8916 C3Y: b476 later: %u dwords 0x%08x, box "
 		    "r%u-%u c%u-%u; dw0=0x%08x\n",
 		    laterSt.count, A306_PANEL_FILL,
 		    laterSt.minRow, laterSt.maxRow,
@@ -8404,34 +13505,34 @@ OP2GPU8916::drawSysmem(void)
 			    A306_PANEL_W, 610U, 629U, 430U, 449U,
 			    A306_PANEL_DW, A306_PANEL_FILL);
 
-			IOLog("OP2 GPU8916 C3Y: b433 probes: slot0 %u of 400, "
+			IOLog("OP2 GPU8916 C3Y: b476 probes: slot0 %u of 400, "
 			    "slot11 %u of 400\n", first, last);
 
 			if (landed != A306_D3_FENCES) {
-				IOLog("OP2 GPU8916 C3Y: b433 NO VERDICT -- "
+				IOLog("OP2 GPU8916 C3Y: b476 NO VERDICT -- "
 				    "%u of 4 fences landed, so the stream "
 				    "stopped and the bar is not a result.\n",
 				    landed);
 			} else if (drew < 1000U) {
-				IOLog("OP2 GPU8916 C3Y: b433 NOTHING DREW -- "
+				IOLog("OP2 GPU8916 C3Y: b476 NOTHING DREW -- "
 				    "%u dwords before, %u after, 4/4 "
 				    "fences.\n", beforeSt.count,
 				    afterSt.count);
 			} else if (first >= 380U && last >= 380U &&
 			    drew >= 15000U && drew <= 16600U) {
-				IOLog("OP2 GPU8916 C3Y: b433 ALL TWELVE "
+				IOLog("OP2 GPU8916 C3Y: b476 ALL TWELVE "
 				    "SOLID -- %u dwords, probes %u/%u. "
 				    "Every slot is a block, so the bar now "
 				    "reports twelve of twelve stages "
 				    "measured.\n", drew, first, last);
 			} else if (first >= 380U && last < 16U) {
-				IOLog("OP2 GPU8916 C3Y: b433 ELEVEN AND A "
+				IOLog("OP2 GPU8916 C3Y: b476 ELEVEN AND A "
 				    "RING -- %u dwords, probes %u/%u. "
 				    "Slot 11 is still hollow: "
 				    "A306_D4_BAR_DONE did not reach the "
 				    "layout loop.\n", drew, first, last);
 			} else {
-				IOLog("OP2 GPU8916 C3Y: b433 ELSEWHERE -- "
+				IOLog("OP2 GPU8916 C3Y: b476 ELSEWHERE -- "
 				    "box r%u-%u c%u-%u, %u dwords, probes "
 				    "%u/%u.\n",
 				    afterSt.minRow, afterSt.maxRow,
@@ -8439,7 +13540,7 @@ OP2GPU8916::drawSysmem(void)
 				    drew, first, last);
 			}
 			if (laterSt.count + 1000U < afterSt.count) {
-				IOLog("OP2 GPU8916 C3Y: b433 AND IT WAS "
+				IOLog("OP2 GPU8916 C3Y: b476 AND IT WAS "
 				    "PAINTED OVER -- %u dwords at 400 ms "
 				    "against %u at 0.\n", laterSt.count,
 				    afterSt.count);
@@ -8447,10 +13548,2135 @@ OP2GPU8916::drawSysmem(void)
 		}
 
 		/*
-		 * Exactly one draw submission this boot. The ladder and the
-		 * wide draw below would be a second, and a second submission
-		 * is the one thing this project has measured going wrong more
-		 * often than anything else (b328, b339, b367).
+		 * b434 -- THE SECOND SUBMISSION.
+		 *
+		 * Everything above this line has been measured before anything
+		 * risky happens. That ordering is the experiment: b328, b339 and
+		 * b367 all wedged on a second submission, and every one of them
+		 * wedged without having printed a complete first-draw result, so
+		 * the boot could not say whether the first draw was fine and the
+		 * second one killed it, or whether the first was already broken.
+		 * Here the first draw's count, box, probes and samples are all in
+		 * the log before this block is entered. If the second submission
+		 * hangs, the boot still answers the twelve-stage question.
+		 *
+		 * What is deliberately IDENTICAL to the first submission:
+		 *
+		 *   the vertex page        same address, same page
+		 *   the vertex count       72, so VFD_INDEX_MAX is unchanged
+		 *   the stream             same op2_c3_sysmem_stream call
+		 *   the state              same twelve blocks, same constants
+		 *   the target             same scanout address, same geometry
+		 *   the colour             same fragment program, same 0xffffffff
+		 *
+		 * What differs, and it is exactly one thing: the twelve blocks sit
+		 * at y=680 instead of y=600. That is the minimum that makes the
+		 * second draw's pixels its own. Without it the second draw would
+		 * repaint pixels that are already white, the count delta would be
+		 * zero, and "the ring was reused" could not be told from "the draw
+		 * was dropped".
+		 *
+		 * PREDICTIONS, written before the measurement:
+		 *
+		 *   fences         4/4 at dwords 104..107, values 0xc3d401f4..f7
+		 *   count          after2 - after1 = 15,840
+		 *                  after2 - before = 31,680 (two bars, one splash)
+		 *   box            after2 r360-723 c27-452
+		 *   probes         bar1 slot0 400 (survived the second draw)
+		 *                  bar2 slot0 400 (was 0 before this submission)
+		 *                  bar2 slot11 400
+		 *   samples        31,680 if ZPASS_DONE copies-and-clears,
+		 *                  63,360 if it accumulates. Both are 2.0000 per
+		 *                  fragment and both say the second draw
+		 *                  rasterised 15,840 fragments; which one it is is
+		 *                  a fact about the counter, not about the ring.
+		 *
+		 * The ME is halted and re-unhalted around the write pointer, the
+		 * same handshake sysmem_run has used since b313. The ring is NOT
+		 * rewound: op2_gpu_ring_append returns the current WPTR, which is
+		 * the end of the first stream, so the second stream is queued
+		 * behind the first exactly as a real driver would queue it.
+		 */
+#if A306_D4_RUN2
+		{
+			const uint32_t f2Dw0 = A306_D4_PANEL_FENCE2_DW;
+			const uint32_t f2Val0 = A306_D4_PANEL_FENCE2_V;
+			uint32_t landed2 = 0U, w2 = 0U, idle2 = 0U;
+			uint32_t start2, rp2Before = 0U, rp2After = 0U;
+
+			gOP2C3Verts = A306_D4_LAYOUT_BAR ?
+			    op2_c3_vb_bar((uint32_t *)gOP2VbVirt,
+			    A306_D4_BAR2_Y) :
+			    op2_c3_vb_diamond((uint32_t *)gOP2VbVirt);
+			op2_flush_dcache((vm_offset_t)gOP2VbVirt, PAGE_SIZE);
+
+			op2_wr(fGPU, AXXX_CP_ME_CNTL, CP_ME_CNTL_HALT);
+			IODelay(100);
+			op2_barrier();
+			idle2 = op2_gpu_idle(fGPU, 100);
+			start2 = op2_gpu_ring_append(fGPU, 8U * 96U,
+			    &rp2Before);
+
+			/*
+			 * The prediction goes in the log BEFORE the risk, so a
+			 * wedge below cannot be read as "we never said what we
+			 * expected".
+			 *
+			 * idle2 belongs here rather than after the submission:
+			 * it is the precondition for a clean halt-and-unhalt,
+			 * and if the second submission wedges there is no
+			 * later line to carry it. A non-idle ME here would
+			 * mean the first draw had not drained and the halt
+			 * below landed in the middle of it -- which is a
+			 * different failure from "the ring cannot be reused"
+			 * and has to be distinguishable.
+			 */
+			IOLog("OP2 GPU8916 C3Y: b476 sub2 predicted %u verts "
+			    "y=%u idle=%u at=%u: 15840 dwords, box r%u-%u, "
+			    "probes 400/400/400\n",
+			    (unsigned)gOP2C3Verts, A306_D4_BAR2_Y, idle2,
+			    start2, A306_D4_BAR2_Y,
+			    A306_D4_BAR2_Y + A306_D4_BAR_H - 1U);
+
+			if (start2 == ~0U) {
+				IOLog("OP2 GPU8916 C3Y: b476 sub2 NO ROOM "
+				    "in the ring - the second draw did not "
+				    "run, so this boot says nothing about "
+				    "reuse\n");
+			} else {
+				gOP2C3Geom = &kGeomPanel;
+				w2 = op2_c3_sysmem_stream(ring + start2,
+				    statusPhys, 0U, gOP2C3Verts,
+				    A306_PANEL_PHYS, f2Dw0, f2Val0);
+				landed2 = op2_c3_sysmem_run(fGPU, st32, ring,
+				    start2 + w2, f2Dw0, f2Val0);
+				rp2After = op2_rd(fGPU, AXXX_CP_RB_RPTR);
+				gOP2C3Geom = &kGeom64;
+
+				if (landed2 != A306_D3_FENCES) {
+					uint32_t extra = 0U;
+
+					for (extra = 0U; extra < 8000U;
+					    extra++) {
+						op2_flush_dcache(
+						    (vm_offset_t)st32, 512);
+						if (st32[f2Dw0 + 3U] ==
+						    f2Val0 + 3U) {
+							break;
+						}
+						IODelay(1000);
+					}
+					landed2 = 0U;
+					for (i = 0U;
+					    i < A306_D3_FENCES; i++) {
+						if (st32[f2Dw0 + i] ==
+						    f2Val0 + i) {
+							landed2++;
+						}
+					}
+					IOLog("OP2 GPU8916 C3Y: b476 sub2 "
+					    "extended wait %u ms -> fences "
+					    "%u/4\n", extra, landed2);
+				}
+
+				IOLog("OP2 GPU8916 C3Y: b476 sub2 fences "
+				    "%u/4 rptr %u->%u at=%u w=%u me=0x%08x\n",
+				    landed2, rp2Before, rp2After, start2,
+				    start2 + w2,
+				    op2_rd(fGPU, AXXX_CP_ME_CNTL));
+
+#if A306_D4_WALK
+				/*
+				 * b450 -- this is the wedge every no-halt
+				 * boot risks, and the only boot where the
+				 * stream that hung is still sitting in the
+				 * ring unread. Walk it before anything else
+				 * touches the ring, then try to revive the
+				 * ME: if it comes back, the rest of this
+				 * boot's experiments survive the hang.
+				 */
+				if (landed2 != A306_D3_FENCES) {
+					op2_c3_ring_walk(ring, start2,
+					    op2_rd(fGPU, AXXX_CP_RB_RPTR),
+					    start2 + w2);
+					landed2 = op2_c3_cp_revive(fGPU, st32,
+					    f2Dw0, f2Val0);
+					rp2After = op2_rd(fGPU,
+					    AXXX_CP_RB_RPTR);
+				}
+#endif
+
+				{
+					uint32_t written = 0U, sum = 0U;
+					uint32_t firstNz = ~0U, fnv = 0U;
+
+					for (i = 0U;
+					    i < A306_D4_SAMPLE_N; i++) {
+						const uint32_t v = op2_c3_status_rd(st32,
+						    A306_D4_SAMPLE_DW + i);
+
+						if (v == A306_FILL) {
+							continue;
+						}
+						if (written == 0U) {
+							firstNz = i;
+							fnv = v;
+						}
+						sum += v;
+						written++;
+					}
+					IOLog("OP2 GPU8916 C3Y: b476 sub2 "
+					    "samples written %u/%u first "
+					    "+%d=0x%08x sum=%u\n", written,
+					    (unsigned)A306_D4_SAMPLE_N,
+					    (firstNz == ~0U) ? -1 :
+					    (int)firstNz, fnv, sum);
+				}
+
+				op2_c3_panel_scan(panel, A306_PANEL_DW,
+				    A306_PANEL_FILL, A306_PANEL_W, &after2St);
+				IOLog("OP2 GPU8916 C3Y: b476 after2: %u dwords "
+				    "0x%08x, box r%u-%u c%u-%u\n",
+				    after2St.count, A306_PANEL_FILL,
+				    after2St.minRow, after2St.maxRow,
+				    after2St.minCol, after2St.maxCol);
+
+				{
+					const uint32_t b1 = op2_c3_panel_count_rect(
+					    panel, A306_PANEL_W, 610U, 629U,
+					    32U, 51U, A306_PANEL_DW,
+					    A306_PANEL_FILL);
+					const uint32_t b2 = op2_c3_panel_count_rect(
+					    panel, A306_PANEL_W, 690U, 709U,
+					    32U, 51U, A306_PANEL_DW,
+					    A306_PANEL_FILL);
+					const uint32_t b2last =
+					    op2_c3_panel_count_rect(panel,
+					    A306_PANEL_W, 690U, 709U, 430U, 449U,
+					    A306_PANEL_DW, A306_PANEL_FILL);
+					const uint32_t d1 = afterSt.count -
+					    beforeSt.count;
+					const uint32_t d2 = after2St.count -
+					    afterSt.count;
+
+					IOLog("OP2 GPU8916 C3Y: b476 probes "
+					    "bar1 %u/400 bar2 %u/400 "
+					    "bar2last %u/400; deltas %u then "
+					    "%u\n", b1, b2, b2last, d1, d2);
+
+					if (landed2 != A306_D3_FENCES) {
+						IOLog("OP2 GPU8916 C3Y: "
+						    "b476 SECOND WEDGED -- "
+						    "%u of 4 fences at "
+						    "104..107, so the second "
+						    "stream was accepted "
+						    "and never retired. "
+						    "The first draw's "
+						    "numbers above still "
+						    "stand.\n", landed2);
+					} else if (d2 < 1000U) {
+						IOLog("OP2 GPU8916 C3Y: "
+						    "b476 FENCES BUT NO "
+						    "PIXELS -- 4/4 and %u "
+						    "new dwords. The CP "
+						    "walked the second "
+						    "stream and the RB did "
+						    "not store, which is "
+						    "b349's blocking second "
+						    "draw in a new "
+						    "form.\n", d2);
+					} else if (b1 >= 380U && b2 >= 380U &&
+					    b2last >= 380U &&
+					    d2 >= 15000U && d2 <= 16600U) {
+						IOLog("OP2 GPU8916 C3Y: "
+						    "b476 TWO DRAWS -- "
+						    "%u then %u dwords, "
+						    "probes %u/%u/%u. The "
+						    "ring was reused "
+						    "inside one boot and "
+						    "the second draw "
+						    "stored its own "
+						    "pixels.\n", d1, d2,
+						    b1, b2, b2last);
+					} else {
+						IOLog("OP2 GPU8916 C3Y: "
+						    "b476 PARTIAL -- deltas "
+						    "%u then %u, probes "
+						    "%u/%u/%u, box "
+						    "r%u-%u. Read the "
+						    "numbers, not this "
+						    "line.\n", d1, d2,
+						    b1, b2, b2last,
+						    after2St.minRow,
+						    after2St.maxRow);
+					}
+				}
+			}
+		}
+#endif /* A306_D4_RUN2 */
+
+		/*
+		 * b435 -- TWELVE MORE, ONE EVERY 400 ms.
+		 *
+		 * b434 asked whether the ring can be reused and got yes. This asks
+		 * the question the answer was for: can the driver submit again and
+		 * again, separated in time, while the rest of the kernel runs --
+		 * interrupts, the console painting, other drivers booting?
+		 *
+		 * Two things make this different from "b434 with a bigger number":
+		 *
+		 *   time      400 ms between frames, so each submission starts on
+		 *             a pipe that has been idle for a while rather than
+		 *             one that drained a microsecond ago. A driver that
+		 *             only works back-to-back would fail here and pass
+		 *             b434.
+		 *   count     each frame draws ONE block, so VFD_INDEX_MAX is 5
+		 *             instead of 71. The vertex count has been 72 for two
+		 *             boots; a second value that still produces the right
+		 *             fragment count is worth more than a third boot at 72.
+		 *
+		 * The per-frame instrument is the sample counter, not the panel
+		 * count. Each frame draws 30x44 = 1,320 fragments and the counter
+		 * reads a fragment count directly, so twelve frames must read
+		 * 1,320 twelve times. The panel count cannot carry that: the
+		 * console paints white glyphs into the same buffer (b434), and
+		 * twelve frames is twelve opportunities for it to interfere.
+		 *
+		 * PREDICTIONS:
+		 *
+		 *   per frame   fences 4/4 at dwords 108..111, values 0xc3d40258
+		 *               upward in steps of 4
+		 *   per frame   sample counter 1,320
+		 *   per frame   1,320 new dwords in the panel
+		 *   wptr        374 + 12 x 138 = 2,030, of the 4,096 the CP can
+		 *               address -- so "no room" cannot happen, and if it
+		 *               prints, something else is wrong
+		 *   after 3     box r360-783 c27-452; added 15,840
+		 *   probes      frame 0 (750-769, 32-51) 400
+		 *               frame 11 (750-769, 430-449) 400
+		 */
+#if A306_D4_FRAMES
+		{
+			const uint32_t fkDw = A306_D4_FRAME_FENCE_DW;
+			const uint32_t vbBase = gOP2C3VbPhys;
+			uint32_t prevFrag = op2_c3_status_rd(st32,
+			    A306_D4_SAMPLE_DW);
+			uint32_t okF = 0U, okG = 0U, wEnd = 0U;
+			uint32_t k, landedK = 0U, fragK = 0U, idleK = 0U;
+			uint32_t startK = 0U, wK = 0U, rpK = 0U;
+
+			/*
+			 * b436 -- one address per frame. b435 rewrote the page
+			 * in place and got twelve draws of the same block, so
+			 * this boot stops reusing an address: frame k writes
+			 * to and fetches from base + k*64, and every one of
+			 * those lines is read exactly once in the whole boot.
+			 */
+			IOLog("OP2 GPU8916 C3Y: b476 loop: %u frames, one block "
+			    "each at its own address, %u ms apart, y=%u. "
+			    "Predicted +1320 dwords and +1320 fragments per "
+			    "frame, box r360-%u.\n",
+			    (unsigned)A306_D4_FRAMES,
+			    (unsigned)A306_D4_FRAME_MS,
+			    (unsigned)A306_D4_FRAME_Y,
+			    A306_D4_FRAME_Y + A306_D4_BAR_H - 1U);
+
+			for (k = 0U; k < A306_D4_FRAMES; k++) {
+				const uint32_t fkVal =
+				    A306_D4_FRAME_FENCE_V + k * 4U;
+				const uint32_t vbo =
+				    k * A306_D4_FRAME_STRIDE;
+
+				gOP2C3Verts = op2_c3_vb_frame(
+				    (uint32_t *)((uintptr_t)gOP2VbVirt + vbo),
+				    k);
+				gOP2C3VbPhys = vbBase + vbo;
+				op2_c3_vb_flush(vbo);
+
+				op2_wr(fGPU, AXXX_CP_ME_CNTL,
+				    CP_ME_CNTL_HALT);
+				IODelay(100);
+				op2_barrier();
+				idleK = op2_gpu_idle(fGPU, 100);
+				startK = op2_gpu_ring_append(fGPU,
+				    8U * 96U, &rpK);
+				if (startK == ~0U) {
+					IOLog("OP2 GPU8916 C3Y: b476 frame "
+					    "%u NO ROOM -- wptr %u of %u, "
+					    "so the loop stopped short.\n",
+					    k, wEnd,
+					    (unsigned)A306_RB_CP_DWORDS);
+					break;
+				}
+
+				gOP2C3Geom = &kGeomPanel;
+				wK = op2_c3_sysmem_stream(ring + startK,
+				    statusPhys, 0U, gOP2C3Verts,
+				    A306_PANEL_PHYS, fkDw, fkVal);
+				landedK = op2_c3_sysmem_run(fGPU, st32, ring,
+				    startK + wK, fkDw, fkVal);
+				gOP2C3Geom = &kGeom64;
+				wEnd = startK + wK;
+
+				if (landedK == A306_D3_FENCES) {
+					okF++;
+				}
+				/*
+				 * b435 measured the counter to be CUMULATIVE
+				 * -- sub 2 read 31,680 for two 15,840 draws --
+				 * so the per-frame instrument is the
+				 * INCREMENT, not the absolute value. Frame k
+				 * reads 31,680 + (k+1) x 1,320, and the
+				 * comparison below is a difference, which is
+				 * also the only form that survives a wrap.
+				 */
+				fragK = op2_c3_status_rd(st32,
+				    A306_D4_SAMPLE_DW);
+				if (fragK - prevFrag == 1320U) {
+					okG++;
+				}
+
+				/*
+				 * Two lines for twelve frames. Every line is
+				 * text on the panel, and the panel is the
+				 * thing being measured -- so the loop reports
+				 * at the first and last frame and keeps quiet
+				 * in between. A wedge shows up as a missing
+				 * final line with the first one present,
+				 * which is enough to know where it stopped.
+				 */
+				if (k == 0U || k + 1U == A306_D4_FRAMES) {
+					IOLog("OP2 GPU8916 C3Y: b476 frame "
+					    "%u: idle=%u fences %u/4 frag +%u "
+					    "(at %u) vbo %u wptr %u\n", k,
+					    idleK, landedK,
+					    fragK - prevFrag, fragK, vbo,
+					    wEnd);
+				}
+				prevFrag = fragK;
+				IODelay(A306_D4_FRAME_MS * 1000U);
+			}
+			gOP2C3VbPhys = vbBase;
+
+			op2_c3_panel_scan(panel, A306_PANEL_DW,
+			    A306_PANEL_FILL, A306_PANEL_W, &after3St);
+			{
+				const uint32_t added = after3St.count -
+				    after2St.count;
+				const uint32_t f0 = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 750U, 769U, 32U, 51U,
+				    A306_PANEL_DW, A306_PANEL_FILL);
+				const uint32_t fl = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 750U, 769U,
+				    430U, 449U, A306_PANEL_DW,
+				    A306_PANEL_FILL);
+
+				IOLog("OP2 GPU8916 C3Y: b476 after3: %u dwords, "
+				    "box r%u-%u c%u-%u; added %u; probes "
+				    "%u/%u\n", after3St.count,
+				    after3St.minRow, after3St.maxRow,
+				    after3St.minCol, after3St.maxCol,
+				    added, f0, fl);
+
+				if (okF < A306_D4_FRAMES) {
+					IOLog("OP2 GPU8916 C3Y: b476 LOOP "
+					    "STALLED -- %u of %u frames "
+					    "reached 4/4, wptr %u. A loop "
+					    "that stops is a different "
+					    "failure from one that draws "
+					    "nothing.\n", okF,
+					    (unsigned)A306_D4_FRAMES, wEnd);
+				} else if (okG < A306_D4_FRAMES) {
+					IOLog("OP2 GPU8916 C3Y: b476 LOOP "
+					    "RAN, FRAGMENTS ODD -- all %u "
+					    "frames 4/4 but only %u added "
+					    "exactly 1320. Read the "
+					    "per-frame line above.\n",
+					    (unsigned)A306_D4_FRAMES, okG);
+				} else if (f0 >= 380U && fl >= 380U &&
+				    added >= 15000U && added <= 18000U) {
+					IOLog("OP2 GPU8916 C3Y: b476 LOOP "
+					    "DREW -- %u of %u frames 4/4 and "
+					    "+1320 fragments each, %u dwords "
+					    "added against 15840 predicted, "
+					    "probes %u/%u. Twelve blocks in "
+					    "twelve places: a fresh address "
+					    "is fetched fresh, and the "
+					    "driver now draws something "
+					    "that changes.\n", okF,
+					    (unsigned)A306_D4_FRAMES, added,
+					    f0, fl);
+				} else if (fl < 16U) {
+					IOLog("OP2 GPU8916 C3Y: b476 SAME "
+					    "PLACE AGAIN -- %u of %u frames "
+					    "4/4 with exact fragments, but "
+					    "frame 0's probe reads %u and "
+					    "frame 11's reads %u. A fresh "
+					    "address did NOT defeat the "
+					    "fetch, so the cache is not "
+					    "per-address and the fix is a "
+					    "CP cache invalidate.\n", okF,
+					    (unsigned)A306_D4_FRAMES, f0, fl);
+				} else {
+					IOLog("OP2 GPU8916 C3Y: b476 LOOP "
+					    "PARTIAL -- %u dwords added, "
+					    "probes %u/%u, box r%u-%u. "
+					    "Read the numbers, not this "
+					    "line.\n", added, f0, fl,
+					    after3St.minRow, after3St.maxRow);
+				}
+			}
+		}
+#endif /* A306_D4_FRAMES */
+
+		/*
+		 * b437 -- THE ERASE.
+		 *
+		 * Three submissions, and the third is the one that matters:
+		 *
+		 *   s=0  white block at x=27        probe x27 -> 400
+		 *   s=1  the SAME rectangle, the    probe x27 -> 0
+		 *        same vertices, the same
+		 *        address+64, but a zero
+		 *        constant block
+		 *   s=2  white block at x=63        probe x27 -> 0, x63 -> 400
+		 *
+		 * The final state is ONE block, at the second position. If the
+		 * erase works the panel ends with exactly one block and the
+		 * total is the b434 baseline plus 1,320 -- not plus 2,640. If it
+		 * does not, both blocks are there and both probes read 400.
+		 *
+		 * That is the whole difference between drawing and animating: a
+		 * frame can already be drawn somewhere new (b436); this asks
+		 * whether the previous one can be taken away.
+		 *
+		 * Each step gets its own vertex address for the reason b436
+		 * measured: the fetch is cached per address, and step 1's
+		 * vertices are byte-identical to step 0's, so reusing the
+		 * address would draw step 0's data and prove nothing.
+		 */
+#if A306_D4_ERASE
+		{
+			const uint32_t fkDw = A306_D4_FRAME_FENCE_DW;
+			const uint32_t vbBase = gOP2C3VbPhys;
+			uint32_t s, wEnd = 0U, okF = 0U;
+			uint32_t prevCount = after2St.count;
+			uint32_t cnt[3], ph[3], pn[3];
+
+			for (s = 0U; s < 3U; s++) {
+				cnt[s] = 0U;
+				ph[s] = 0U;
+				pn[s] = 0U;
+			}
+
+			/*
+			 * b438 -- the zero block goes into the constant page
+			 * at byte 128, and the load names that offset. b437
+			 * tried to select it with a pointer that nothing read
+			 * (BIND_IN_DRAW is 0); the page is what the live
+			 * stream actually fetches from.
+			 */
+			if (gOP2ConstVirt != NULL) {
+				memcpy((void *)((uintptr_t)gOP2ConstVirt + 128U),
+				    kFsConstZero, 16U * 4U);
+				op2_flush_dcache((vm_offset_t)gOP2ConstVirt,
+				    PAGE_SIZE);
+			}
+
+			IOLog("OP2 GPU8916 C3Y: b476 erase: white at x=27, then "
+			    "the same rect with a zero constant, then white at "
+			    "x=63. Predicted probes 400 / 0 / 0 and 400, net "
+			    "+1320.\n");
+
+			for (s = 0U; s < 3U; s++) {
+				const uint32_t vbo = s * A306_D4_FRAME_STRIDE;
+				const uint32_t slot = (s == 2U) ? 1U : 0U;
+				const uint32_t fkVal =
+				    A306_D4_FRAME_FENCE_V + s * 4U;
+				uint32_t landedS = 0U, wS = 0U;
+				uint32_t startS, rpS = 0U, idleS = 0U;
+
+				gOP2C3Verts = op2_c3_vb_frame(
+				    (uint32_t *)((uintptr_t)gOP2VbVirt + vbo),
+				    slot);
+				gOP2C3VbPhys = vbBase + vbo;
+				gOP2C3FsConstOff = (s == 1U) ? 128U : 0U;
+				op2_c3_vb_flush(vbo);
+
+				op2_wr(fGPU, AXXX_CP_ME_CNTL,
+				    CP_ME_CNTL_HALT);
+				IODelay(100);
+				op2_barrier();
+				idleS = op2_gpu_idle(fGPU, 100);
+				startS = op2_gpu_ring_append(fGPU,
+				    8U * 96U, &rpS);
+				if (startS == ~0U) {
+					IOLog("OP2 GPU8916 C3Y: b476 step %u "
+					    "NO ROOM -- wptr %u of %u\n", s,
+					    wEnd,
+					    (unsigned)A306_RB_CP_DWORDS);
+					break;
+				}
+
+				gOP2C3Geom = &kGeomPanel;
+				wS = op2_c3_sysmem_stream(ring + startS,
+				    statusPhys, 0U, gOP2C3Verts,
+				    A306_PANEL_PHYS, fkDw, fkVal);
+				landedS = op2_c3_sysmem_run(fGPU, st32, ring,
+				    startS + wS, fkDw, fkVal);
+				gOP2C3Geom = &kGeom64;
+				wEnd = startS + wS;
+				if (landedS == A306_D3_FENCES) {
+					okF++;
+				}
+
+				op2_c3_panel_scan(panel, A306_PANEL_DW,
+				    A306_PANEL_FILL, A306_PANEL_W, &after3St);
+				cnt[s] = after3St.count;
+				ph[s] = op2_c3_panel_count_rect(panel,
+				    A306_PANEL_W, 750U, 769U, 32U, 51U,
+				    A306_PANEL_DW, A306_PANEL_FILL);
+				pn[s] = op2_c3_panel_count_rect(panel,
+				    A306_PANEL_W, 750U, 769U, 70U, 89U,
+				    A306_PANEL_DW, A306_PANEL_FILL);
+
+				IOLog("OP2 GPU8916 C3Y: b476 step %u (%s): "
+				    "idle=%u fences %u/4 count %u delta %d, "
+				    "x27 %u x63 %u wptr %u\n", s,
+				    (s == 1U) ? "zero" : "white", idleS,
+				    landedS, cnt[s],
+				    (int)(cnt[s] - prevCount), ph[s], pn[s],
+				    wEnd);
+				prevCount = cnt[s];
+				IODelay(A306_D4_FRAME_MS * 1000U);
+			}
+			gOP2C3FsConstOff = 0U;
+			gOP2C3VbPhys = vbBase;
+
+			if (okF < 3U) {
+				IOLog("OP2 GPU8916 C3Y: b476 NO VERDICT -- "
+				    "%u of 3 steps reached 4/4.\n", okF);
+			} else if (ph[1] < 16U && ph[2] < 16U &&
+			    pn[2] >= 380U) {
+				IOLog("OP2 GPU8916 C3Y: b476 ERASED -- x27 read "
+				    "%u, %u, %u and x63 read %u. The zero "
+				    "constant removed the block and the next "
+				    "draw landed elsewhere: the panel ends "
+				    "with ONE block, so a frame can now be "
+				    "taken away as well as added.\n",
+				    ph[0], ph[1], ph[2], pn[2]);
+			} else if (ph[1] >= 380U) {
+				IOLog("OP2 GPU8916 C3Y: b476 NOT ERASED -- x27 "
+				    "still reads %u after the zero-constant "
+				    "draw. Either the RB discarded an "
+				    "alpha-0 fragment or the constant did "
+				    "not reach the FS; the next boot tells "
+				    "those apart by using a colour with "
+				    "alpha 1.\n", ph[1]);
+			} else {
+				IOLog("OP2 GPU8916 C3Y: b476 PARTIAL -- x27 "
+				    "%u/%u/%u, x63 %u, counts %u/%u/%u. "
+				    "Read the numbers, not this line.\n",
+				    ph[0], ph[1], ph[2], pn[2], cnt[0],
+				    cnt[1], cnt[2]);
+			}
+		}
+#endif /* A306_D4_ERASE */
+
+		/*
+		 * b439 -- THE ANIMATION LOOP.
+		 *
+		 * Ten frames. Frame k erases the block frame k-1 drew and draws
+		 * its own one slot to the right. The panel therefore holds
+		 * exactly one block at all times, and it moves.
+		 *
+		 * PREDICTIONS
+		 *
+		 *   submissions      1 (frame 0) + 9 x 2 = 19
+		 *   wptr            374 + 19 x 138 = 2,996 of 4,096
+		 *   every one       4/4 fences, and a fragment increment of
+		 *                   exactly 1,320 -- erases included, because an
+		 *                   erase is a draw that stores a different
+		 *                   colour
+		 *   final panel     ONE block, at slot 9 (cols 351..380)
+		 *   final count     baseline + 1,320, not + 13,200
+		 *
+		 * The last two are the whole test. If the erase failed, ten
+		 * blocks accumulate and the count grows by 13,200. If the
+		 * animation worked, nine of them were taken away again and the
+		 * count is the baseline plus one.
+		 *
+		 * The probes are at slot 0 (cols 32..51), slot 4 (cols 176..195)
+		 * and slot 9 (cols 355..374). Predicted 0 / 0 / 400.
+		 */
+#if A306_D4_PRIM
+		/*
+		 * b442 -- WHAT THE 2 MS IS MADE OF.
+		 *
+		 * b441 measured 2,065 us per submission with a spread of +-1.7%
+		 * over 35 submissions and two different lap sizes. A spread that
+		 * tight is not work; it is a fixed wait. The code names four
+		 * candidates and every one of them is a constant:
+		 *
+		 *   op2_c3_sysmem_run polls the fence, and the poll checks the
+		 *   status page, then waits IODelay(1000) before checking again.
+		 *   The b441 witness lines read "2 samples" -- so the fence was
+		 *   already there on the second look and the submission paid a
+		 *   FULL millisecond to find out. That is the floor, and it is
+		 *   half of the measurement.
+		 *
+		 *   four IODelay(100) per submission: one in panel_block before
+		 *   the append, three in sysmem_run around the WPTR write.
+		 *
+		 *   op2_flush_dcache(ring, 32 KiB) -- 1,024 cache lines cleaned
+		 *   and invalidated on the CPU, every submission, for a stream
+		 *   that is 138 dwords long.
+		 *
+		 *   three IOLog lines from the b346/b367 witness.
+		 *
+		 * This boot measures the primitives instead of arguing about
+		 * them. Nothing else changes: every pixel verdict below must
+		 * still hold exactly.
+		 *
+		 * PREDICTION
+		 *
+		 *   IODelay(100)    ~100 us     (it is documented as microseconds)
+		 *   IODelay(1000)  ~1,000 us
+		 *   flush 32 KiB    100-250 us
+		 *   flush 512 B      <5 us
+		 *
+		 *   so 2,065 us = 1,000 (poll) + 400 (4 x 100) + ~150 (flush)
+		 *   + the rest in text and register reads: the poll is HALF,
+		 *   the fixed delays a fifth, the flush under a tenth.
+		 *
+		 *   If IODelay(100) instead reads ~1,000 us the port treats its
+		 *   argument as milliseconds and the four calls are 4 ms -- which
+		 *   the 2,065 us measurement already rules out, so this is a
+		 *   check on the clock, not on the arithmetic.
+		 */
+		{
+			uint64_t p0;
+			uint32_t d100, d1000, df32, df512;
+
+			p0 = mach_absolute_time();
+			IODelay(100);
+			d100 = (uint32_t)(mach_absolute_time() - p0);
+
+			p0 = mach_absolute_time();
+			IODelay(1000);
+			d1000 = (uint32_t)(mach_absolute_time() - p0);
+
+			p0 = mach_absolute_time();
+			op2_flush_dcache((vm_offset_t)ring, A306_RB_BYTES);
+			df32 = (uint32_t)(mach_absolute_time() - p0);
+
+			p0 = mach_absolute_time();
+			op2_flush_dcache((vm_offset_t)st32, 512U);
+			df512 = (uint32_t)(mach_absolute_time() - p0);
+
+			IOLog("OP2 GPU8916 C3Y: b476 primitives: d100 %u us, "
+			    "d1000 %u us, flush32K %u us, flush512 %u us. "
+			    "Predicted 2065 = 1x1000 + 4x100 + flush + text.\n",
+			    op2_c3_ticks_to_us(d100),
+			    op2_c3_ticks_to_us(d1000),
+			    op2_c3_ticks_to_us(df32),
+			    op2_c3_ticks_to_us(df512));
+		}
+#endif /* A306_D4_PRIM */
+
+#if A306_D4_ANIM_FRAMES
+		{
+			const uint32_t fkDw = A306_D4_FRAME_FENCE_DW;
+			const uint32_t vbBase = gOP2C3VbPhys;
+			uint32_t sub = 0U, k, subs = 0U;
+			uint32_t wEnd = 0U, okF = 0U, okN = 0U;
+			uint32_t landed, delta;
+			struct op2_c3_rate rate;
+			uint64_t t0;
+
+			op2_c3_rate_init(&rate);
+
+			if (gOP2ConstVirt != NULL) {
+				memcpy((void *)((uintptr_t)gOP2ConstVirt + 128U),
+				    kFsConstZero, 16U * 4U);
+				op2_flush_dcache((vm_offset_t)gOP2ConstVirt,
+				    PAGE_SIZE);
+			}
+
+			IOLog("OP2 GPU8916 C3Y: b476 anim: %u frames, erase then "
+			    "draw, %u ms apart, y=%u. Predicted 19 submissions, "
+			    "wptr 2996, one block left at slot %u.\n",
+			    (unsigned)A306_D4_ANIM_FRAMES,
+			    (unsigned)A306_D4_FRAME_MS,
+			    (unsigned)A306_D4_FRAME_Y,
+			    (unsigned)(A306_D4_ANIM_FRAMES - 1U));
+
+			for (k = 0U; k < A306_D4_ANIM_FRAMES; k++) {
+				if (k > 0U) {
+					t0 = mach_absolute_time();
+					landed = op2_c3_panel_block(fGPU, st32,
+					    ring, statusPhys, vbBase, sub++,
+					    k - 1U, 128U, fkDw,
+					    A306_D4_FRAME_FENCE_V +
+					    subs * 4U, &wEnd, &delta);
+					op2_c3_rate_add(&rate, (uint32_t)
+					    (mach_absolute_time() - t0));
+					subs++;
+					if (landed == A306_D3_FENCES) {
+						okF++;
+					}
+					if (delta == 1320U) {
+						okN++;
+					}
+				}
+
+				t0 = mach_absolute_time();
+				landed = op2_c3_panel_block(fGPU, st32, ring,
+				    statusPhys, vbBase, sub++, k, 0U, fkDw,
+				    A306_D4_FRAME_FENCE_V + subs * 4U,
+				    &wEnd, &delta);
+				op2_c3_rate_add(&rate,
+				    (uint32_t)(mach_absolute_time() - t0));
+				subs++;
+				if (landed == A306_D3_FENCES) {
+					okF++;
+				}
+				if (delta == 1320U) {
+					okN++;
+				}
+
+				if (k == 0U ||
+				    k + 1U == A306_D4_ANIM_FRAMES) {
+					IOLog("OP2 GPU8916 C3Y: b476 frame "
+					    "%u: fences %u/4 frag +%u wptr "
+					    "%u\n", k, landed, delta, wEnd);
+				}
+				if (A306_D4_FRAME_MS != 0U) {
+					IODelay(A306_D4_FRAME_MS * 1000U);
+				}
+			}
+			IOLog("OP2 GPU8916 C3Y: b476 rate anim: %u submissions, "
+			    "avg %u us, min %u us, max %u us, %u ticks/ms. "
+			    "A frame is two of these.\n", rate.n,
+			    rate.n ? op2_c3_ticks_to_us(rate.sum / rate.n) : 0U,
+			    op2_c3_ticks_to_us(rate.min),
+			    op2_c3_ticks_to_us(rate.max), 19200U);
+			gOP2C3FsConstOff = 0U;
+			gOP2C3VbPhys = vbBase;
+
+			op2_c3_panel_scan(panel, A306_PANEL_DW,
+			    A306_PANEL_FILL, A306_PANEL_W, &after3St);
+			{
+				const uint32_t p0 = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 750U, 769U, 32U, 51U,
+				    A306_PANEL_DW, A306_PANEL_FILL);
+				const uint32_t p4 = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 750U, 769U, 176U, 195U,
+				    A306_PANEL_DW, A306_PANEL_FILL);
+				const uint32_t p9 = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 750U, 769U, 355U, 374U,
+				    A306_PANEL_DW, A306_PANEL_FILL);
+				const uint32_t added = after3St.count -
+				    after2St.count;
+
+				IOLog("OP2 GPU8916 C3Y: b476 after3: %u dwords, "
+				    "box r%u-%u c%u-%u; added %u; probes "
+				    "s0 %u s4 %u s9 %u\n", after3St.count,
+				    after3St.minRow, after3St.maxRow,
+				    after3St.minCol, after3St.maxCol, added,
+				    p0, p4, p9);
+
+				if (okF < subs) {
+					IOLog("OP2 GPU8916 C3Y: b476 STALLED -- "
+					    "%u of %u submissions reached 4/4, "
+					    "wptr %u.\n", okF, subs, wEnd);
+				} else if (p0 < 16U && p4 < 16U && p9 >= 380U &&
+				    added <= 3000U) {
+					IOLog("OP2 GPU8916 C3Y: b476 MOTION -- "
+					    "%u of %u submissions 4/4 and %u "
+					    "with exact fragments, probes %u/%u/"
+					    "%u, %u dwords net. One block, "
+					    "moving: erase and draw in the "
+					    "same loop.\n", okF, subs, okN,
+					    p0, p4, p9, added);
+				} else if (p0 >= 380U || p4 >= 380U) {
+					IOLog("OP2 GPU8916 C3Y: b476 TRAIL -- "
+					    "probes %u/%u/%u, %u dwords net. "
+					    "Earlier blocks survived, so the "
+					    "erase in the loop did not take "
+					    "even though b438's did.\n", p0,
+					    p4, p9, added);
+				} else {
+					IOLog("OP2 GPU8916 C3Y: b476 ELSEWHERE "
+					    "-- probes %u/%u/%u, %u dwords, "
+					    "box r%u-%u.\n", p0, p4, p9,
+					    added, after3St.minRow,
+					    after3St.maxRow);
+				}
+			}
+		}
+#endif /* A306_D4_ANIM_FRAMES */
+
+#if A306_D4_WRAP
+		/*
+		 * TWO laps, not one, and the second is the one that matters.
+		 *
+		 * b466 runs a 16,384-dword ring, so lap 1 wraps at WPTR 2,996
+		 * and pads 13,388 dwords, and lap 2 wraps at 1,104 and pads
+		 * 15,280. Both are far above the 767-dword bound that
+		 * ensure_room's reserve puts on a pad, so both pads cover
+		 * ground this boot has written: lap 1's covers the animation
+		 * streams b439 leaves above 2,996, and lap 2's covers all of
+		 * them. That is the case every real lap after the first will
+		 * be in, and the case b316 died in. A driver that only
+		 * survives lap 1 has not wrapped a ring, it has wrapped a
+		 * zero page.
+		 *
+		 * These are also the longest walks the project has measured.
+		 * b465 fitted `0.326 us x (ring - wptr)` over walks
+		 * 4,742..7,088 with an intercept of -38 us; 13,388 and 15,280
+		 * extend that range 3.2x, so this boot is the far end of the
+		 * line and the place where a non-zero intercept would show.
+		 */
+		{
+			const uint32_t fkDw = A306_D4_FRAME_FENCE_DW;
+			const uint32_t vbBase = gOP2C3VbPhys;
+			uint32_t n = A306_D4_ANIM_FRAMES * 2U - 1U;
+			uint32_t lap, k, subs = 0U, okF = 0U, okN = 0U;
+			uint32_t wEnd = 0U, landed, delta;
+			uint32_t wIn[2], pad[2], rpA[2];
+			struct op2_c3_rate wrate;
+			uint64_t wt0;
+
+			op2_c3_rate_init(&wrate);
+
+			IOLog("OP2 GPU8916 C3Y: b476 wrap: two laps, 4 frames "
+			    "each, y=%u, ring %u. Predicted pad 13388 then "
+			    "15280, rptr 0 after each, 16 submissions, "
+			    "wptr 1104, one block left at slot 9.\n",
+			    (unsigned)A306_D4_FRAME_Y,
+			    (unsigned)A306_RB_CP_DWORDS);
+
+			for (lap = 0U; lap < 2U; lap++) {
+				uint32_t wUs;
+
+				/*
+				 * b458 -- TIME THE WRAP HERE, WHERE IT
+				 * HAPPENS.
+				 *
+				 * b456 measured 1,422 us for a wrap and
+				 * that number came from ensure_room, in
+				 * the compositor block. The wrap block's
+				 * own two wraps were never timed -- the
+				 * per-submission timer starts after
+				 * ring_wrap returns -- so when b457's
+				 * pad killed the CP at the first wrap,
+				 * the boot lost the measurement it
+				 * existed to make. The timing is taken
+				 * before lap 1 runs and before the
+				 * IOLog, so a fatal pad still reports
+				 * what the pad cost.
+				 */
+				wt0 = mach_absolute_time();
+				(void)op2_c3_ring_wrap(fGPU, ring,
+				    &wIn[lap], &pad[lap], &rpA[lap]);
+				wUs = op2_c3_ticks_to_us(
+				    mach_absolute_time() - wt0);
+				IOLog("OP2 GPU8916 C3Y: b476 wrap %u: wptr %u "
+				    "pad %u rptr %u took %u us hdr %08x\n",
+				    lap, wIn[lap], pad[lap], rpA[lap],
+				    wUs, gOP2C3WrapHdr);
+				/*
+				 * b534 -- the b460 "five parts" line is gone with
+				 * the pad it timed. flush/idle/me/wptr/poll were
+				 * the pad's phases; a wrap is now four register
+				 * writes and the line above already carries what
+				 * the wrap cost (`took %u us`), which is the same
+				 * number and is measured on the path that runs.
+				 */
+
+				for (k = 0U; k < 4U; k++) {
+					uint32_t from, to;
+
+					if (lap == 0U) {
+						from = 9U - k;
+						to = 8U - k;
+					} else {
+						from = 5U + k;
+						to = 6U + k;
+					}
+
+					wt0 = mach_absolute_time();
+					landed = op2_c3_panel_block(fGPU, st32,
+					    ring, statusPhys, vbBase, n, from,
+					    128U, fkDw,
+					    A306_D4_FRAME_FENCE_V + n * 4U,
+					    &wEnd, &delta);
+					op2_c3_rate_add(&wrate, (uint32_t)
+					    (mach_absolute_time() - wt0));
+					subs++;
+					if (landed == A306_D3_FENCES) {
+						okF++;
+					}
+					if (delta == 1320U) {
+						okN++;
+					}
+
+					wt0 = mach_absolute_time();
+					landed = op2_c3_panel_block(fGPU, st32,
+					    ring, statusPhys, vbBase, n + 1U, to,
+					    0U, fkDw, A306_D4_FRAME_FENCE_V +
+					    (n + 1U) * 4U, &wEnd, &delta);
+					op2_c3_rate_add(&wrate, (uint32_t)
+					    (mach_absolute_time() - wt0));
+					n += 2U;
+					subs++;
+					if (landed == A306_D3_FENCES) {
+						okF++;
+					}
+					if (delta == 1320U) {
+						okN++;
+					}
+				}
+			}
+			IOLog("OP2 GPU8916 C3Y: b476 rate wrap: %u submissions, "
+			    "avg %u us, min %u us, max %u us. The pad is walked "
+			    "by the CP, so lap 2 should not cost more than lap "
+			    "1.\n", wrate.n,
+			    wrate.n ? op2_c3_ticks_to_us(wrate.sum / wrate.n) :
+			    0U, op2_c3_ticks_to_us(wrate.min),
+			    op2_c3_ticks_to_us(wrate.max));
+			gOP2C3FsConstOff = 0U;
+			gOP2C3VbPhys = vbBase;
+
+			op2_c3_panel_scan(panel, A306_PANEL_DW,
+			    A306_PANEL_FILL, A306_PANEL_W, &after4St);
+			{
+				const uint32_t q0 = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 750U, 769U, 32U, 51U,
+				    A306_PANEL_DW, A306_PANEL_FILL);
+				const uint32_t q5 = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 750U, 769U, 140U, 159U,
+				    A306_PANEL_DW, A306_PANEL_FILL);
+				const uint32_t q9 = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 750U, 769U, 355U, 374U,
+				    A306_PANEL_DW, A306_PANEL_FILL);
+				const uint32_t added2 = after4St.count -
+				    after3St.count;
+
+				IOLog("OP2 GPU8916 C3Y: b476 after4: %u dwords, "
+				    "box r%u-%u c%u-%u; added %u; probes "
+				    "s0 %u s5 %u s9 %u\n", after4St.count,
+				    after4St.minRow, after4St.maxRow,
+				    after4St.minCol, after4St.maxCol, added2,
+				    q0, q5, q9);
+
+				/*
+				 * b466 -- the guard is `rptr < 64`, not
+				 * `rptr < 2996`. The old constant was the
+				 * wptr where the 4,096-dword ring used to
+				 * stop; on a 16,384-dword ring a drained
+				 * RPTR is 0 and anything else means the
+				 * pointer never came back. Testing the
+				 * ring size here would have made the
+				 * verdict depend on a constant it does not
+				 * need.
+				 */
+				if (wEnd == ~0U || rpA[0] >= 64U ||
+				    rpA[1] >= 64U) {
+					IOLog("OP2 GPU8916 C3Y: b476 NO WRAP -- "
+					    "wptr %u, rptr %u then %u, %u of %u "
+					    "submissions 4/4. RPTR is monotonic "
+					    "here; the re-arm needs "
+					    "CP_RB_RPTR_WR.\n", wEnd, rpA[0],
+					    rpA[1], okF, subs);
+				} else if (okF == subs && okN == subs &&
+				    wEnd == 1104U && q9 >= 380U && q5 < 16U &&
+				    q0 < 16U && rpA[0] < 64U && rpA[1] < 64U) {
+					IOLog("OP2 GPU8916 C3Y: b476 WRAPPED -- "
+					    "rptr 0 after both laps, %u of %u "
+					    "submissions 4/4, %u with exact "
+					    "fragments, wptr back to %u, "
+					    "probes %u/%u/%u. The ring is "
+					    "circular and motion is no longer "
+					    "capped at 29 submissions.\n", okF,
+					    subs, okN, wEnd, q0, q5, q9);
+				} else {
+					IOLog("OP2 GPU8916 C3Y: b476 STALE -- "
+					    "%u of %u 4/4, %u exact, wptr %u, "
+					    "rptr %u then %u, probes %u/%u/%u, "
+					    "%u dwords, box r%u-%u. The pad did "
+					    "not cover what the CP walked.\n", okF,
+					    subs, okN, wEnd, rpA[0], rpA[1], q0,
+					    q5, q9, added2, after4St.minRow,
+					    after4St.maxRow);
+				}
+			}
+		}
+#endif /* A306_D4_WRAP */
+
+#if A306_D4_FILL
+		/*
+		 * b448 -- THE SCISSOR, and the last thing this boot draws.
+		 *
+		 * b447 measured a full-screen fill at 409,920 fragments exact,
+		 * 21,969 us, 18 M/s, against a submission cost of 281 us. So
+		 * the only way a UI gets a frame rate is by touching less than
+		 * the whole panel -- and that needs the screen scissor to clip,
+		 * a field that has only ever held the full target.
+		 *
+		 * Two fills, one variable between them:
+		 *
+		 *   fill 1  full quad, no scissor,      WHITE  control
+		 *   fill 2  full quad, scissor 480x427, ZERO   clipped
+		 *
+		 * The SAME full-screen quad is drawn both times, so the vertex
+		 * data and the window are identical and only the scissor
+		 * differs. Fill 2 paints black, so the pixels say where it
+		 * went: the top half of the panel should go white -> black
+		 * while the bottom half stays white.
+		 *
+		 * PREDICTION
+		 *
+		 *   frag 1  409,920 (reproducing b447)      us 1 ~22,000
+		 *   frag 2  204,960 = 480 x 427             us 2 ~11,000
+		 *   after fill 2: white top ~0, bottom ~204,960 plus text
+		 *
+		 *   CLIPPED   frag 2 exact and the top went black. The scissor
+		 *             clips and dirty rectangles are possible.
+		 *   IGNORED   frag 2 = 409,920. The scissor is decorative on
+		 *             this part and the clip must come from binning or
+		 *             from the vertex data instead.
+		 *   ELSEWHERE frag 2 exact but the black landed somewhere else.
+		 */
+		{
+			const uint32_t fkDw = A306_D4_FRAME_FENCE_DW;
+			const uint32_t vbBase = gOP2C3VbPhys;
+			uint32_t f1, f2, f3, w1, w2, w3, u1, u2, u3;
+			uint32_t l1, l2, l3;
+			uint32_t top, bot;
+
+			IOLog("OP2 GPU8916 C3Y: b476 scissor: full quad twice, "
+			    "%ux%u then clipped to %ux%u. Predicted 409920 "
+			    "then 204960.\n", (unsigned)A306_PANEL_W,
+			    (unsigned)A306_PANEL_H, (unsigned)A306_PANEL_W,
+			    (unsigned)(A306_PANEL_H / 2U));
+
+			l1 = op2_c3_panel_fill(fGPU, st32, ring, statusPhys,
+			    vbBase, 3000U, (float)A306_PANEL_W,
+			    (float)A306_PANEL_H, 0U, 0U, 0U, fkDw,
+			    A306_D4_FRAME_FENCE_V + 200U, &f1, &w1, &u1);
+			IOLog("OP2 GPU8916 C3Y: b476 fill 1: fences %u/4 frag "
+			    "%u in %u us\n", l1, f1, u1);
+
+			l2 = op2_c3_panel_fill(fGPU, st32, ring, statusPhys,
+			    vbBase, 3072U, (float)A306_PANEL_W,
+			    (float)A306_PANEL_H, A306_PANEL_W,
+			    A306_PANEL_H / 2U, 128U, fkDw,
+			    A306_D4_FRAME_FENCE_V + 204U, &f2, &w2, &u2);
+
+			top = op2_c3_panel_count_rect(panel, A306_PANEL_W,
+			    0U, A306_PANEL_H / 2U - 1U, 0U,
+			    A306_PANEL_W - 1U, A306_PANEL_DW,
+			    A306_PANEL_FILL);
+			bot = op2_c3_panel_count_rect(panel, A306_PANEL_W,
+			    A306_PANEL_H / 2U, A306_PANEL_H - 1U, 0U,
+			    A306_PANEL_W - 1U, A306_PANEL_DW,
+			    A306_PANEL_FILL);
+
+			/*
+			 * b452 -- THE THIRD POINT, AND WHY TWO WERE NOT
+			 * ENOUGH.
+			 *
+			 * b447 and b448 left two areas measured: 409,920
+			 * fragments in 21,971 us and 204,960 in 11,750. Two
+			 * points always fit a line, and this line's intercept
+			 * came out at ~1,528 us -- five times the 281 us
+			 * submission the driver charges for everything else.
+			 * Either a panel fill really does carry 1.5 ms of
+			 * fixed cost that no other draw pays, or the poll was
+			 * quantizing the time and the intercept is an
+			 * artifact. Two points cannot tell those apart.
+			 *
+			 * 30 x 44 = 1,320 fragments can. It is the same
+			 * rectangle the bar already draws, and it sits so far
+			 * down the line that the two models are not close:
+			 *
+			 *   quantization only   281 + 1,320/20.05M =   347 us
+			 *   real fixed cost   1,528 + 1,320/20.05M = 1,594 us
+			 *
+			 * A factor of 4.6 with no ambiguity in between. The
+			 * fit line then reports both coefficients, so the
+			 * answer is in the log rather than in the argument.
+			 *
+			 * It is drawn AFTER the top/bottom counts on purpose:
+			 * it paints white at (0,0), which is inside the half
+			 * that fill 2 turned black, and counting first is what
+			 * keeps that count meaningful.
+			 */
+			l3 = op2_c3_panel_fill(fGPU, st32, ring, statusPhys,
+			    vbBase, 3144U, 30.0f, 44.0f, 30U, 44U, 0U, fkDw,
+			    A306_D4_FRAME_FENCE_V + 208U, &f3, &w3, &u3);
+			IOLog("OP2 GPU8916 C3Y: b476 fill 3: fences %u/4 frag "
+			    "%u in %u us, wptr %u; 30x44 at the origin\n",
+			    l3, f3, u3, w3);
+
+			{
+				const uint32_t bigF = A306_PANEL_DW;
+				const uint32_t smlF = 30U * 44U;
+				uint64_t perK = 0U;
+				int64_t icept = 0;
+
+				if (u1 > u3 && bigF > smlF) {
+					perK = ((uint64_t)(u1 - u3) * 1000U) /
+					    (uint64_t)(bigF - smlF);
+					icept = (int64_t)u3 -
+					    (int64_t)(((uint64_t)(u1 - u3) *
+					    (uint64_t)smlF) /
+					    (uint64_t)(bigF - smlF));
+				}
+				IOLog("OP2 GPU8916 C3Y: b476 fit: %u frag "
+				    "%u us, %u frag %u us, %u frag %u us; "
+				    "%llu us per 1000 frag, intercept "
+				    "%lld us\n", smlF, u3,
+				    (unsigned)(A306_PANEL_W *
+				    (A306_PANEL_H / 2U)), u2, bigF, u1,
+				    perK, icept);
+			}
+
+			IOLog("OP2 GPU8916 C3Y: b476 fill 2: fences %u/4 frag "
+			    "%u in %u us, wptr %u; white top %u bottom "
+			    "%u\n", l2, f2, u2, w2, top, bot);
+
+			if (l1 < A306_D3_FENCES || l2 < A306_D3_FENCES) {
+				IOLog("OP2 GPU8916 C3Y: b476 STALLED -- fences "
+				    "%u/4 then %u/4.\n", l1, l2);
+			} else if (f2 == A306_PANEL_DW) {
+				IOLog("OP2 GPU8916 C3Y: b476 IGNORED -- fill 2 "
+				    "wrote %u fragments, the whole target. "
+				    "The scissor does not clip.\n", f2);
+			} else if (f2 == (A306_PANEL_W * (A306_PANEL_H / 2U)) &&
+			    top < 200U && bot > 200000U) {
+				IOLog("OP2 GPU8916 C3Y: b476 CLIPPED -- %u of "
+				    "%u fragments, top %u bottom %u, %u us "
+				    "against %u. The scissor clips: a draw can "
+				    "touch half the panel and cost half the "
+				    "time.\n", f2, A306_PANEL_DW, top, bot, u2,
+				    u1);
+			} else {
+				IOLog("OP2 GPU8916 C3Y: b476 ELSEWHERE -- %u "
+				    "fragments, top %u bottom %u, %u us.\n",
+				    f2, top, bot, u2);
+			}
+
+			/*
+			 * b454 -- THE MISSING RESTORE, AND THE BUG IT CAUSED.
+			 *
+			 * Every other block that captures `vbBase` puts it back
+			 * before it returns (b439's animation, both wrap blocks,
+			 * the bar). The fill block did not, so it left
+			 * gOP2C3VbPhys at vbBase + 3,144 -- fill 3's vertex
+			 * offset -- and b453's compositor captured THAT as its
+			 * base and added 1,300 more. The CPU wrote its vertices
+			 * at page + 1,300; the GPU fetched from page + 4,444.
+			 *
+			 * The log said so in the only way that matters: a
+			 * full-screen background came back in 73 us with 0
+			 * fragments, and a 30 x 44 rectangle reported 115,440
+			 * fragments and then a whole screen. Garbage vertices
+			 * from an address nobody wrote.
+			 *
+			 * This is the b447 lesson with a different address:
+			 * what the GPU fetches from is a number, and the number
+			 * has to be the one the CPU wrote to.
+			 */
+			gOP2C3VbPhys = vbBase;
+		}
+#endif /* A306_D4_FILL */
+
+#if A306_D4_COMPOSE
+		/*
+		 * b453 -- THE COMPOSITOR.
+		 *
+		 * Everything before this measured one draw. This is the first
+		 * block that draws a FRAME the way a UI has to: paint the
+		 * background once, then touch only the rectangles that
+		 * changed, and prove that nothing else moved.
+		 *
+		 * The design rests on b452's fit -- 139 us + 0.0524 us per
+		 * fragment -- which says a 30 x 44 rectangle costs 208 us of
+		 * GPU time, not the 1.5 ms the old quantized numbers implied.
+		 * If that is right, a frame of two small rectangles is under a
+		 * millisecond and the rasteriser stops being the limit for
+		 * anything but a full-screen redraw.
+		 *
+		 * The background is one full-screen fill (black, 409,920
+		 * fragments, ~21.6 ms) and is paid ONCE. Then eight frames,
+		 * each erasing the block where it was and drawing it where it
+		 * now is. The block walks 40 px right per frame along y = 200,
+		 * which is deliberately ABOVE the console box (r360-479): the
+		 * three band counts below have to be able to say "untouched",
+		 * and a region the kernel console paints into cannot say that.
+		 *
+		 * PREDICTION
+		 *
+		 *   bg          409,920 fragments, ~21,600 us
+		 *   each frame  2 x 1,320 = 2,640 fragments, two submissions,
+		 *               ~560 us (the animation's 281 us per submission)
+		 *   every frame the new rectangle is exactly 1,320 white, the
+		 *               old one is 0, and the only white pixels in rows
+		 *               100..299 are the block
+		 *   after       rows 0..99 and 300..340 are still 0 white
+		 *
+		 *   COMPOSED  all of the above. The screen is a canvas: a frame
+		 *             costs two small draws and leaves the rest alone.
+		 *   SMEARED   the old rectangle is not 0 -- the erase did not
+		 *             happen and the block leaves a trail.
+		 *   SPILLED   white outside the block's own rectangle. The quad
+		 *             is not the size the fill rule says it is.
+		 *   STALLED   fences short.
+		 */
+		{
+			const uint32_t fkDw = A306_D4_FRAME_FENCE_DW;
+			const uint32_t vbBase = gOP2C3VbPhys;
+			/*
+			 * b455 -- 64, not 128, and that is safe because the
+			 * base is ALIGNED. b453's fault was a quad straddling
+			 * a line: base 1,300 put quad k at [1,300, 1,348),
+			 * which spans [1,280,1,344) and [1,344,1,408), and
+			 * quad k+1 then began inside that same line at 1,364.
+			 * At an aligned base with stride 64 a 48-byte quad
+			 * starts on a line boundary and ends inside the same
+			 * line, so no two quads ever share one. b439's
+			 * animation has used exactly this all along.
+			 *
+			 * The page is no longer the constraint. b467 moved
+			 * this block to A306_D4_VB_SUSTAIN_BASE (4,096) in an
+			 * eight-page arena, because a sustained run needs one
+			 * cache line per quad and 48 frames x 3 blocks x 2
+			 * submissions is 288 of them -- 18,432 bytes. The
+			 * four-frame budget was 25 quads in 1,280..2,880.
+			 */
+			const uint32_t vboBase = A306_D4_VB_SUSTAIN_BASE;
+			const uint32_t vboStep = 64U;
+			const uint32_t bw = 30U, bh = 44U;
+			/*
+			 * b469 -- THE STEP IS NOW SHORTER THAN THE BLOCK.
+			 *
+			 * Twenty against a thirty-wide block, so every
+			 * move overlaps by ten columns. That is the whole
+			 * point: at forty the old and new rectangles are
+			 * disjoint, which makes "the old rectangle must
+			 * be empty" true by construction and leaves the
+			 * damage model untested. A real compositor moves
+			 * things by less than their width most of the
+			 * time, and that is when the two rectangles
+			 * interact.
+			 *
+			 * It also makes the ORDER of the two submissions
+			 * observable for the first time. Erase-then-draw
+			 * is correct; draw-then-erase would wipe ten
+			 * columns of the block that was just placed, and
+			 * only an overlapping move can show it.
+			 */
+			const uint32_t step = 20U;
+			const uint32_t frames = A306_D4_SUSTAIN_FRAMES;
+			const uint32_t blocks = 3U;
+			const uint32_t xFirst = 40U;
+			const uint32_t yFirst = 120U, yStep = 80U;
+			/*
+			 * b467 -- the blocks stay on the panel for the whole
+			 * run. At four frames the old arithmetic never left
+			 * x = 270; at forty-eight it would reach 2,000 and
+			 * the last thirty-five frames would draw off-screen,
+			 * which is a bug that looks exactly like success.
+			 * `span` is the room a block has to move in, and the
+			 * phase wraps inside it.
+			 */
+			const uint32_t span = A306_PANEL_W - bw - xFirst;
+			const uint32_t bwF = bw * bh;
+			const uint32_t sample = A306_D4_SUSTAIN_SAMPLE;
+			const uint32_t countsPerFrame = blocks * 2U;
+			uint32_t k = 0U, bgF = 0U, bgU = 0U, bgL = 0U;
+			uint32_t i2, b2, ok = 0U, bad = 0U, trail = 0U;
+			uint32_t nCounted = 0U, nRaw = 0U;
+			uint32_t sumCounted = 0U, sumRaw = 0U;
+			uint32_t nDisj = 0U, nOver = 0U, nTele = 0U;
+			uint32_t fragBad = 0U, subTotal = 0U;
+			struct op2_c3_rate fr, frRaw;
+
+			op2_c3_rate_init(&fr);
+			op2_c3_rate_init(&frRaw);
+			gOP2C3Wraps = 0U;
+
+			IOLog("OP2 GPU8916 C3Y: b476 loop: background once, "
+			    "then %u frames of %u blocks of %ux%u stepping "
+			    "%u right, phase wrapped inside %u. Predicted "
+			    "409920, then ONE submission a frame of %u "
+			    "rectangles, %u quads from %u to %u in a "
+			    "%u-byte arena.\n", frames,
+			    blocks, bw, bh, step, span, blocks * 2U,
+			    1U + frames * blocks * 2U, vboBase,
+			    vboBase + (frames * blocks * 2U) * vboStep,
+			    (unsigned)A306_D4_VB_ALLOC);
+			/*
+			 * b469 -- the sample rate on its own line, under
+			 * a name that cannot be confused with `samples
+			 * written` one line further down the log.
+			 *
+			 * b468 appended it to the banner above and the
+			 * sentence was cut mid-word: "Panel counts on 1
+			 * frame in 8, s". IOLog truncates around 290
+			 * characters and the banner was already 272. The
+			 * numbers survived in `raw:` and `cost:`, so
+			 * nothing was unmeasurable -- but a banner that
+			 * ends inside a word reads as corruption, and the
+			 * b440 lesson is that a pre-registration which
+			 * does not fit the log is not one.
+			 */
+			IOLog("OP2 GPU8916 C3Y: b476 cadence: panel counts "
+			    "on 1 frame in %u, %u of %u frames timed "
+			    "without the instrument\n", sample,
+			    frames - (frames / sample) - 1U, frames);
+
+			bgL = op2_c3_panel_rect(fGPU, st32, ring, statusPhys,
+			    vbBase, vboBase + (k++ * vboStep),
+			    0.0f, 0.0f, (float)A306_PANEL_W,
+			    (float)A306_PANEL_H, 128U, fkDw,
+			    A306_D4_FRAME_FENCE_V + 300U, &bgF, &bgU);
+			IOLog("OP2 GPU8916 C3Y: b476 background: fences %u/4 "
+			    "frag %u in %u us\n", bgL, bgF, bgU);
+
+			for (i2 = 0U; i2 < frames; i2++) {
+				uint64_t t0, t1;
+				uint32_t frameOk = 1U;
+				/*
+				 * b468 -- count on one frame in `sample`,
+				 * and always on the last, because the
+				 * end-state scan below is only a
+				 * meaningful cross-check if the final
+				 * frame's own rectangles were verified.
+				 */
+				const uint32_t doCount =
+				    ((i2 % sample) == 0U ||
+				    (i2 + 1U) == frames) ? 1U : 0U;
+				struct op2_c3_rect rc[16];
+				uint32_t oldXs[16], newXs[16];
+				uint32_t nRects = 0U, lBatch = 0U;
+				uint32_t fBatch = 0U, uBatch = 0U;
+
+				/*
+				 * b471 -- ONE SUBMISSION A FRAME.
+				 *
+				 * b470 measured the round trip at 144 us
+				 * and a frame is six of them, so 864 of
+				 * 1,737 us was the CPU waiting for a GPU
+				 * that had already been told everything it
+				 * needed. The reference submits per
+				 * COMMAND BUFFER; this now does too.
+				 *
+				 * Two passes build the list and one
+				 * submission runs it. The order is
+				 * preserved exactly -- all three erases,
+				 * then all three draws -- so the
+				 * erase-then-draw property b469 made
+				 * observable still holds inside the batch.
+				 */
+				t0 = mach_absolute_time();
+				for (b2 = 0U; b2 < blocks; b2++) {
+					const uint32_t y = yFirst + b2 * yStep;
+					const uint32_t ph = (b2 * step +
+					    i2 * step) % span;
+					const uint32_t oldX = xFirst + ph;
+					const uint32_t newX = xFirst +
+					    ((ph + step) % span);
+
+					oldXs[b2] = oldX;
+					newXs[b2] = newX;
+
+					/*
+					 * b469 -- CLASSIFY THE MOVE. Cheap,
+					 * no memory reads, and it runs on
+					 * every frame so the log can say
+					 * which damage cases were actually
+					 * exercised. A verdict that asserts
+					 * "no trails" over a run where only
+					 * one case occurred is asserting
+					 * something about one case.
+					 */
+					if (newX < oldX) {
+						nTele++;
+					} else if ((newX - oldX) < bw) {
+						nOver++;
+					} else {
+						nDisj++;
+					}
+
+					rc[nRects].x0 = (float)oldX;
+					rc[nRects].y0 = (float)y;
+					rc[nRects].x1 = (float)(oldX + bw);
+					rc[nRects].y1 = (float)(y + bh);
+					rc[nRects].constOff = 128U;
+					nRects++;
+				}
+
+				/*
+				 * Pass two: the draws. Every erase is
+				 * already in the list, so no block can be
+				 * drawn and then erased by another
+				 * block's erase -- which is the property
+				 * b469 made observable and the one thing
+				 * a single submission could silently
+				 * break.
+				 */
+				for (b2 = 0U; b2 < blocks; b2++) {
+					const uint32_t y = yFirst + b2 * yStep;
+					const uint32_t newX = newXs[b2];
+
+					rc[nRects].x0 = (float)newX;
+					rc[nRects].y0 = (float)y;
+					rc[nRects].x1 = (float)(newX + bw);
+					rc[nRects].y1 = (float)(y + bh);
+					rc[nRects].constOff = 0U;
+					nRects++;
+				}
+
+				lBatch = op2_c3_panel_rects(fGPU, st32, ring,
+				    statusPhys, vbBase,
+				    vboBase + (k * vboStep), vboStep,
+				    rc, nRects, fkDw, &fBatch, &uBatch);
+				k += nRects;
+				subTotal += uBatch;
+
+				if (lBatch != A306_D3_FENCES) {
+					frameOk = 0U;
+				}
+				/*
+				 * The fragment total is a diagnostic, not
+				 * a verdict. b470 found the sample counter
+				 * bleeding across short submissions
+				 * because it is read at the start of a
+				 * call and the fence does not wait for it;
+				 * here it is read once at the end of a
+				 * drained batch, so it should be exact --
+				 * and if it is not, that is worth knowing
+				 * without failing a frame whose pixels are
+				 * provably right.
+				 */
+				if (fBatch != nRects * bwF) {
+					fragBad++;
+				}
+
+				/*
+				 * The verification, now AFTER the frame
+				 * instead of between two draws. Same
+				 * assertion: the new rectangle is full,
+				 * and the rectangle the block vacated --
+				 * old minus new -- is empty.
+				 *
+				 * b468 -- the defaults are the pass
+				 * values. An uncounted frame cannot fail
+				 * the pixel half of the test because it
+				 * did not run it. Anything else would be a
+				 * verdict asserting a number the log never
+				 * measured.
+				 */
+				for (b2 = 0U; b2 < blocks; b2++) {
+					const uint32_t y = yFirst + b2 * yStep;
+					const uint32_t oldX = oldXs[b2];
+					const uint32_t newX = newXs[b2];
+					uint32_t cnt, dmgWhite, dmgW;
+
+					cnt = bwF;
+					dmgWhite = 0U;
+					dmgW = 0U;
+					if (doCount != 0U) {
+						cnt = op2_c3_panel_count_rect(
+						    panel, A306_PANEL_W, y,
+						    y + bh - 1U, newX,
+						    newX + bw - 1U,
+						    A306_PANEL_DW,
+						    A306_PANEL_FILL);
+						/*
+						 * b469 -- THE DAMAGE IS
+						 * `old \ new`, NOT `old`.
+						 *
+						 * The new rectangle
+						 * covers ten columns of
+						 * the old one at step 20
+						 * against a 30-wide
+						 * block, and those ten
+						 * are erased and then
+						 * redrawn. Testing the
+						 * whole old rectangle
+						 * would read them as a
+						 * trail and fail a frame
+						 * that behaved
+						 * correctly.
+						 *
+						 * The set difference of
+						 * two equal-width
+						 * intervals is at most
+						 * two strips: count both,
+						 * require zero. With
+						 * step < bw the right
+						 * strip is empty; on a
+						 * phase wrap the left is
+						 * empty and the whole old
+						 * rectangle is vacated.
+						 */
+						if (oldX < newX) {
+							const uint32_t e =
+							    (newX < oldX + bw) ?
+							    newX : (oldX + bw);
+
+							dmgW += e - oldX;
+							dmgWhite +=
+							    op2_c3_panel_count_rect(
+							    panel, A306_PANEL_W, y,
+							    y + bh - 1U, oldX,
+							    e - 1U, A306_PANEL_DW,
+							    A306_PANEL_FILL);
+						}
+						if (newX + bw < oldX + bw) {
+							const uint32_t s2 =
+							    (newX + bw > oldX) ?
+							    (newX + bw) : oldX;
+
+							dmgW += (oldX + bw) - s2;
+							dmgWhite +=
+							    op2_c3_panel_count_rect(
+							    panel, A306_PANEL_W, y,
+							    y + bh - 1U, s2,
+							    oldX + bw - 1U,
+							    A306_PANEL_DW,
+							    A306_PANEL_FILL);
+						}
+					}
+
+					if (cnt != bwF || dmgWhite != 0U) {
+						frameOk = 0U;
+						if (dmgWhite != 0U) {
+							trail++;
+						}
+						IOLog("OP2 GPU8916 C3Y: "
+						    "b476 frame %u block %u: "
+						    "white %u of %u at x=%u "
+						    "y=%u, damage %u white of "
+						    "%u at x=%u..%u, "
+						    "counted %u\n",
+						    i2, b2, cnt, bwF, newX, y,
+						    dmgWhite, dmgW, oldX,
+						    oldX + bw, doCount);
+					}
+				}
+				t1 = mach_absolute_time();
+				op2_c3_rate_add(&fr, (uint32_t)(t1 - t0));
+				if (doCount != 0U) {
+					nCounted++;
+					sumCounted += (uint32_t)(t1 - t0);
+				} else {
+					nRaw++;
+					sumRaw += (uint32_t)(t1 - t0);
+					op2_c3_rate_add(&frRaw,
+					    (uint32_t)(t1 - t0));
+				}
+				if (frameOk != 0U) {
+					ok++;
+				} else {
+					bad++;
+				}
+			}
+
+			/*
+			 * b456 -- the wrap report, outside every timing. The
+			 * line names the first wrap's three numbers and the
+			 * cost of the last one, so a boot with a single wrap
+			 * reads exactly like b455's line plus the time.
+			 *
+			 * b457 -- and the pad's first dword. 646 zeros and one
+			 * NOP covering 646 dwords are indistinguishable in
+			 * every other number this boot prints, so without the
+			 * header the timing would be evidence for a mechanism
+			 * the log never showed.
+			 */
+			if (gOP2C3Wraps != 0U) {
+				IOLog("OP2 GPU8916 C3Y: b476 room: %u wrap%s, "
+				    "first at %u pad %u rptr %u, last took "
+				    "%u us, pad hdr %08x\n", gOP2C3Wraps,
+				    (gOP2C3Wraps == 1U) ? "" : "s",
+				    gOP2C3WrapAt, gOP2C3WrapPad,
+				    gOP2C3WrapRptr, gOP2C3WrapUs,
+				    gOP2C3WrapHdr);
+			}
+
+			{
+				uint32_t atNew = 0U, atOld = 0U;
+				const uint32_t band = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 100U, 339U, 0U,
+				    A306_PANEL_W - 1U, A306_PANEL_DW,
+				    A306_PANEL_FILL);
+				const uint32_t above = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 0U, 99U, 0U,
+				    A306_PANEL_W - 1U, A306_PANEL_DW,
+				    A306_PANEL_FILL);
+				const uint32_t below = op2_c3_panel_count_rect(
+				    panel, A306_PANEL_W, 340U, 359U, 0U,
+				    A306_PANEL_W - 1U, A306_PANEL_DW,
+				    A306_PANEL_FILL);
+
+				for (b2 = 0U; b2 < blocks; b2++) {
+					const uint32_t y = yFirst + b2 * yStep;
+					/*
+					 * b467 -- the same wrap the loop
+					 * used, evaluated once more: the
+					 * last frame drew at phase
+					 * (b*step + frames*step) % span.
+					 */
+					const uint32_t finX = xFirst +
+					    ((b2 * step + frames * step) %
+					    span);
+
+					atNew += op2_c3_panel_count_rect(panel,
+					    A306_PANEL_W, y, y + bh - 1U,
+					    finX, finX + bw - 1U,
+					    A306_PANEL_DW, A306_PANEL_FILL);
+					atOld += op2_c3_panel_count_rect(panel,
+					    A306_PANEL_W, y, y + bh - 1U,
+					    xFirst + b2 * step,
+					    xFirst + b2 * step + bw - 1U,
+					    A306_PANEL_DW, A306_PANEL_FILL);
+				}
+
+				IOLog("OP2 GPU8916 C3Y: b476 rate: %u frames, "
+				    "avg %u us, min %u, max %u; %u of %u "
+				    "clean, %u trails, %u wraps\n", fr.n,
+				    (fr.n != 0U) ? op2_c3_ticks_to_us(fr.sum /
+				    fr.n) : 0U,
+				    (fr.n != 0U) ? op2_c3_ticks_to_us(fr.min) :
+				    0U,
+				    (fr.n != 0U) ? op2_c3_ticks_to_us(fr.max) :
+				    0U, ok, frames, trail, gOP2C3Wraps);
+				/*
+				 * b468 -- THE LOOP WITHOUT THE INSTRUMENT.
+				 *
+				 * This is the number the project has
+				 * been quoting the wrong way round. b467
+				 * said 2,548 us a frame and called the
+				 * GPU part 1,704 us by subtracting a
+				 * figure measured in a different block.
+				 * Here the same loop, in the same boot,
+				 * on the same pixels, is timed with the
+				 * counts removed: whatever this line
+				 * says is what a frame costs when nothing
+				 * is verifying it.
+				 *
+				 * The fps is computed from these frames
+				 * only, so it is the rate the loop would
+				 * hold if it did no checking at all --
+				 * not a projection, an observation.
+				 */
+				{
+					const uint32_t rawUs =
+					    (nRaw != 0U) ?
+					    op2_c3_ticks_to_us(sumRaw / nRaw) :
+					    0U;
+					const uint32_t rawFps = (rawUs != 0U) ?
+					    (uint32_t)(((uint64_t)nRaw *
+					    1000000ULL) /
+					    op2_c3_ticks_to_us(sumRaw)) : 0U;
+
+					IOLog("OP2 GPU8916 C3Y: b476 raw: "
+					    "%u of %u frames uncounted, "
+					    "avg %u us, min %u, max %u, "
+					    "%u fps\n", nRaw, frames, rawUs,
+					    (frRaw.n != 0U) ?
+					    op2_c3_ticks_to_us(frRaw.min) : 0U,
+					    (frRaw.n != 0U) ?
+					    op2_c3_ticks_to_us(frRaw.max) : 0U,
+					    rawFps);
+				}
+				/*
+				 * b468 -- and the instrument, as a
+				 * difference rather than a subtraction.
+				 *
+				 * Both halves are timed inside the same
+				 * loop over the same work, so
+				 * (counted frame - uncounted frame) is
+				 * the cost of `countsPerFrame` panel
+				 * counts with nothing else in it. If
+				 * b467's 137 us a count was right, this
+				 * divides to 137; if the counts were
+				 * cheap and the frame was slow for
+				 * another reason, this is the boot that
+				 * says so.
+				 */
+				{
+					uint32_t perCountUs = 0U;
+					uint32_t frameDelta = 0U;
+
+					if (nCounted != 0U && nRaw != 0U) {
+						const uint32_t cTicks =
+						    sumCounted / nCounted;
+						const uint32_t rTicks =
+						    sumRaw / nRaw;
+
+						if (cTicks > rTicks) {
+							frameDelta =
+							    op2_c3_ticks_to_us(
+							    cTicks - rTicks);
+						}
+						perCountUs = op2_c3_ticks_to_us(
+						    (cTicks > rTicks) ?
+						    ((cTicks - rTicks) /
+						    countsPerFrame) : 0U);
+					}
+					IOLog("OP2 GPU8916 C3Y: b476 cost: "
+					    "%u counted frames paid %u us "
+					    "more than %u uncounted, %u us "
+					    "a count over %u counts\n",
+					    nCounted, frameDelta, nRaw,
+					    perCountUs, countsPerFrame);
+				}
+				/*
+				 * b467 -- SUSTAINED, as one number. The
+				 * per-frame average is the number the rest of
+				 * the project quotes, but a loop is only a loop
+				 * if it can be run for a while, and the run's
+				 * own total is the honest denominator: it
+				 * includes the frames that were slow.
+				 */
+				{
+					const uint32_t tot =
+					    op2_c3_ticks_to_us(fr.sum);
+					const uint32_t fps = (tot != 0U) ?
+					    (uint32_t)(((uint64_t)frames *
+					    1000000ULL) / tot) : 0U;
+
+					IOLog("OP2 GPU8916 C3Y: b476 "
+					    "sustain: %u frames in %u us, "
+					    "%u fps held, %u submissions, "
+					    "%u quads, %u wraps\n",
+					    frames, tot, fps, frames,
+					    1U + frames * blocks * 2U,
+					    gOP2C3Wraps);
+				}
+				IOLog("OP2 GPU8916 C3Y: b476 compose: blocks %u "
+				    "of %u, first slots %u, band %u of %u, "
+				    "above %u, below %u\n", atNew,
+				    blocks * bwF, atOld, band, blocks * bwF,
+				    above, below);
+				/*
+				 * b471 -- the batching claim, as numbers.
+				 * `subTotal` is the time inside
+				 * sysmem_run summed over the frames, so
+				 * it is the submit-and-wait half of the
+				 * frame and directly comparable with
+				 * b470's 6 x 289 us.
+				 *
+				 * b472 -- and the fence base is printed
+				 * with it, because b471's 51 us a batch
+				 * was a stale fence and no reader could
+				 * have told from the line. A base that
+				 * repeats is a number that means nothing.
+				 */
+				IOLog("OP2 GPU8916 C3Y: b476 batch: %u "
+				    "batches in %u frames, %u us a "
+				    "batch, last fence base 0x%08x "
+				    "target 0x%08x, %u of %u frames did "
+				    "not total %u fragments\n",
+				    gOP2C3Batches, frames,
+				    (fr.n != 0U) ?
+				    op2_c3_ticks_to_us(subTotal / fr.n) : 0U,
+				    gOP2C3FenceBase, gOP2C3FenceTgt,
+				    fragBad, frames, blocks * 2U * bwF);
+				/*
+				 * b472 -- is the batch number a GPU
+				 * number at all? The fill ladder's 52 us
+				 * per 1,000 fragments and 143 us per
+				 * submission put a floor under a
+				 * six-rectangle batch, and a batch
+				 * shorter than that floor did not wait
+				 * for the pipe. This is the instrument
+				 * checking itself, and it is the one
+				 * line in the boot whose answer does not
+				 * depend on the drain.
+				 */
+				{
+					const uint32_t floorUs =
+					    (blocks * 2U * bwF * 52U) / 1000U +
+					    143U;
+					const uint32_t avgUs =
+					    (fr.n != 0U) ?
+					    op2_c3_ticks_to_us(subTotal /
+					    fr.n) : 0U;
+
+					IOLog("OP2 GPU8916 C3Y: b476 "
+					    "drain: %u us a batch against "
+					    "a %u us floor from the fill "
+					    "ladder -- %s\n", avgUs,
+					    floorUs,
+					    (avgUs * 4U >= floorUs * 3U) ?
+					    "the fence is live, so this is "
+					    "the GPU's own time" :
+					    "THE FENCE IS STILL STALE and "
+					    "this batch number is not a "
+					    "measurement");
+				}
+				/*
+				 * b469 -- which damage cases the run
+				 * actually exercised. "0 trails" over a run
+				 * where every move was disjoint says nothing
+				 * about overlapping moves; this line is the
+				 * denominator for the verdict below, and the
+				 * verdict refuses to pass without both of the
+				 * cases this boot exists to test.
+				 */
+				IOLog("OP2 GPU8916 C3Y: b476 damage: %u "
+				    "disjoint, %u overlapping, %u teleport "
+				    "moves, step %u against a %u-wide "
+				    "block\n", nDisj, nOver, nTele, step, bw);
+
+				if (bgL != A306_D3_FENCES || bgF !=
+				    A306_PANEL_DW) {
+					IOLog("OP2 GPU8916 C3Y: b476 NO "
+					    "BACKGROUND -- fences %u/4, %u of "
+					    "%u fragments. Nothing below is a "
+					    "compositor test.\n", bgL, bgF,
+					    A306_PANEL_DW);
+				} else if (trail != 0U) {
+					/*
+					 * b467 -- the failure this boot
+					 * was built to name. A block that
+					 * stops erasing leaves a trail,
+					 * and a trail costs LESS work: the
+					 * frame gets faster and every
+					 * other number stays correct. So
+					 * it must be its own verdict, not
+					 * a line inside "frames failed".
+					 */
+					IOLog("OP2 GPU8916 C3Y: b476 "
+					    "TRAILED -- %u vacated "
+					    "rectangles still white across "
+					    "the %u sampled frames. The "
+					    "erase did not land, and the "
+					    "frame time improved because "
+					    "of it.\n", trail, nCounted);
+				} else if (ok != frames) {
+					IOLog("OP2 GPU8916 C3Y: b476 FRAMES "
+					    "FAILED -- %u of %u clean, %u "
+					    "trails, see the per-frame "
+					    "lines. Fences 4/4 with a short "
+					    "rectangle is the per-address "
+					    "fetch cache: a quad was drawn "
+					    "from a line that already held "
+					    "something else.\n", ok, frames,
+					    trail);
+				} else if (atOld != 0U) {
+					IOLog("OP2 GPU8916 C3Y: b476 SMEARED "
+					    "-- the first slots still have %u "
+					    "white dwords. The erase did not "
+					    "land.\n", atOld);
+				} else if (band != blocks * bwF || above != 0U ||
+				    below != 0U) {
+					IOLog("OP2 GPU8916 C3Y: b476 SPILLED "
+					    "-- band %u of %u, above %u, below "
+					    "%u. White outside the blocks' own "
+					    "rectangles.\n", band,
+					    blocks * bwF, above, below);
+				} else if (gOP2C3Wraps == 0U) {
+					/*
+					 * b467 -- this used to be the
+					 * good news. At 48 frames x 828
+					 * dwords the run crosses a
+					 * 16,384-dword ring twice, so no
+					 * wrap means the run was shorter
+					 * than it says it was.
+					 */
+					IOLog("OP2 GPU8916 C3Y: b476 NOT "
+					    "LONG ENOUGH -- %u frames of %u "
+					    "blocks and the ring never "
+					    "wrapped. At 828 dwords a frame "
+					    "a 16,384-dword ring must wrap "
+					    "twice, so the run did not do "
+					    "the work it claims.\n", frames,
+					    blocks);
+				} else if (nOver == 0U || nTele == 0U) {
+					/*
+					 * b469 -- the verdict that stops
+					 * a green run from meaning
+					 * nothing. If every move was
+					 * disjoint, the damage test was
+					 * b467's test and the overlap
+					 * case -- the one this boot
+					 * exists for -- never ran. A
+					 * case count of zero is not a
+					 * pass, it is an unexercised
+					 * field.
+					 */
+					IOLog("OP2 GPU8916 C3Y: b476 "
+					    "UNEXERCISED -- %u overlapping "
+					    "and %u teleport moves of %u. "
+					    "The damage model this boot "
+					    "exists to test did not run, so "
+					    "a clean result says nothing "
+					    "about it.\n", nOver, nTele,
+					    frames * blocks);
+				} else {
+					/*
+					 * b468 -- "0 trails" now names
+					 * the denominator. The trail
+					 * assertion ran on the sampled
+					 * frames only, so a verdict that
+					 * said "0 trails" without saying
+					 * over how many would assert a
+					 * measurement that did not
+					 * happen -- the b440 WRAPPED
+					 * mistake, one boot from being
+					 * repeated.
+					 */
+					IOLog("OP2 GPU8916 C3Y: b476 "
+					    "SUSTAINED -- %u frames of %u "
+					    "blocks, %u of %u clean, %u "
+					    "trails in %u of %u sampled, %u "
+					    "wraps; damage old-minus-new "
+					    "over %u overlapping and %u "
+					    "teleport moves of %u, the "
+					    "overlap erased then "
+					    "redrawn.\n",
+					    fr.n, blocks, ok, frames, trail,
+					    nCounted, frames, gOP2C3Wraps,
+					    nOver, nTele, frames * blocks);
+				}
+			}
+
+			/*
+			 * b470 -- WHAT A SUBMISSION COSTS.
+			 *
+			 * OP2GPU.cpp's submitIndirectBuffer is ONE
+			 * submission per command buffer: an arbitrary
+			 * number of draws, a single CP_WAIT_FOR_IDLE, a
+			 * single fence -- and submitPacket does not halt
+			 * the ME or poll at all. The wait happens once,
+			 * later, in waitForFence.
+			 *
+			 * op2_c3_panel_rect submits per DRAW. Six
+			 * rectangles are six ME enables, six WPTR writes
+			 * and six polls, and each poll waits for the GPU
+			 * to finish that rectangle before the next one
+			 * starts. The frame is SERIALISED, and the frame
+			 * model has been quoting the serialisation as GPU
+			 * work.
+			 *
+			 * So measure it, at CONSTANT FRAGMENTS so the only
+			 * variable is the submission count: 1,320
+			 * fragments as 1, 2, 4 and 11 submissions. Same
+			 * pixels, same fill, four different round-trip
+			 * counts.
+			 *
+			 *   cost(N) = N x S + 0.0524 x 1320 = N x S + 69
+			 *     S = 220 -> 289, 509, 949, 2489
+			 *     S = 144 -> 213, 357, 645, 1653
+			 *
+			 * The slope is what the batching work is worth.
+			 * The intercept says whether the fill model's own
+			 * 144 us is a submission cost or a fill ramp.
+			 *
+			 * `ensure_room` is called BEFORE each point, not
+			 * inside it, so a ring wrap lands between the
+			 * measurements instead of inside one and adding
+			 * its ~215 us to a point.
+			 */
+			{
+				static const uint32_t lN[4] = { 1U, 2U, 4U, 11U };
+				static const uint32_t lH[4] = { 44U, 22U, 11U, 4U };
+				uint32_t lUs[4], lW[4];
+				uint32_t li, lj;
+
+				for (li = 0U; li < 4U; li++) {
+					uint32_t tot = 0U, fr2 = 0U, pad = 0U;
+					const uint32_t w0 = gOP2C3Wraps;
+
+					(void)op2_c3_ensure_room(fGPU, ring,
+					    lN[li] * 900U + 256U, &pad);
+
+					for (lj = 0U; lj < lN[li]; lj++) {
+						uint32_t f = 0U, u = 0U;
+
+						(void)op2_c3_panel_rect(
+						    fGPU, st32, ring, statusPhys,
+						    vbBase,
+						    vboBase + (lj * vboStep),
+						    0.0f,
+						    (float)(lj * lH[li]),
+						    30.0f,
+						    (float)((lj + 1U) * lH[li]),
+						    0U, fkDw,
+						    A306_D4_FRAME_FENCE_V +
+						    900U + (li * 16U) + lj,
+						    &f, &u);
+						fr2 += f;
+						tot += u;
+					}
+					lUs[li] = tot;
+					lW[li] = gOP2C3Wraps - w0;
+					IOLog("OP2 GPU8916 C3Y: b476 "
+					    "ladder %u: %u submissions, "
+					    "%u fragments, %u us, %u "
+					    "wraps\n", li, lN[li], fr2,
+					    tot, lW[li]);
+				}
+
+				{
+					uint32_t slope = 0U, fixed = 0U;
+					uint32_t bi = 0U, bj = 0U, span2 = 0U;
+
+					for (li = 0U; li < 4U; li++) {
+						for (lj = li + 1U; lj < 4U;
+						    lj++) {
+							const uint32_t d =
+							    lN[lj] - lN[li];
+
+							if (lW[li] != 0U ||
+							    lW[lj] != 0U) {
+								continue;
+							}
+							if (d > span2 &&
+							    lUs[lj] > lUs[li]) {
+								span2 = d;
+								bi = li;
+								bj = lj;
+							}
+						}
+					}
+					if (span2 != 0U) {
+						slope = (lUs[bj] -
+						    lUs[bi]) / span2;
+						if (lUs[bi] > slope *
+						    lN[bi]) {
+							fixed = lUs[bi] -
+							    slope * lN[bi];
+						}
+					}
+					IOLog("OP2 GPU8916 C3Y: b476 "
+					    "submit: %u us per submission "
+					    "from %u and %u, %u us left "
+					    "for 1320 fragments, batching "
+					    "six into one saves %u us a "
+					    "frame\n", slope, lN[bi],
+					    lN[bj], fixed,
+					    (slope > 0U) ? (5U * slope) :
+					    0U);
+				}
+			}
+		}
+#endif /* A306_D4_COMPOSE */
+
+		/*
+		 * b424's rule, still in force for everything BELOW this point:
+		 * the ladder and the wide draw would be a further submission,
+		 * and this boot has now spent its second one deliberately. The
+		 * return here is what keeps a third from happening by accident.
 		 */
 		return true;
 	}
@@ -9872,7 +17098,8 @@ OP2GPU8916::drawSysmem(void)
 			uint32_t firstNzVal = 0U;
 
 			for (uint32_t i = 0; i < A306_D4_SAMPLE_N; i++) {
-				const uint32_t v = st32[A306_D4_SAMPLE_DW + i];
+				const uint32_t v = op2_c3_status_rd(st32,
+					    A306_D4_SAMPLE_DW + i);
 
 				if (v == A306_FILL) {
 					continue;
@@ -9904,7 +17131,8 @@ OP2GPU8916::drawSysmem(void)
 			 * and cannot be evidence of anything.
 			 */
 			for (uint32_t i = 0; i < A306_D4_SAMPLE_N; i++) {
-				const uint32_t v = st32[A306_D4_SAMPLE_DW + i];
+				const uint32_t v = op2_c3_status_rd(st32,
+					    A306_D4_SAMPLE_DW + i);
 
 				if (v != A306_FILL)
 					sum += v;
@@ -10654,7 +17882,7 @@ OP2GPU8916::drawProbe(void)
 	    "ring[%u] -> WPTR %u\n",
 	    gOP2C3.ibPhys, n, gOP2C3.statusPhys, tail, r);
 
-	op2_wr(fGPU, AXXX_CP_RB_WPTR, r);
+	op2_ring_publish(fGPU, r, "ib");
 	/* Plain 0, for the reason C2 documents: a masked clear leaves the ME
 	 * halted while the PFP keeps fetching. */
 	op2_wr(fGPU, AXXX_CP_ME_CNTL, 0);
@@ -10955,7 +18183,7 @@ op2_gpu8916_report_thread(__unused void *param, __unused wait_result_t wr)
 			continue;
 		}
 		IOLog("OP2 GPU8916 alive: powered=%u gdscr=0x%08x clk=%u/%u "
-		    "hwv=0x%08x rel=0x%08x cfg=0x%08x status=0x%08x idle=%u "
+		    "hwv=0x%08x rel=0x%08x cfg=0x%08x status=0x%08x hi_busy=%u "
 		    "ahb_err=0x%08x\n",
 		    gOP2GPUResult.powered ? 1 : 0, gOP2GPUResult.gdscr,
 		    gOP2GPUResult.clockSrc, gOP2GPUResult.clockDiv,
@@ -11062,6 +18290,8 @@ OP2GPU8916::start(IOService *provider)
 		return false;
 	}
 
+	gOP2GPU8916Instance = this;
+
 	/*
 	 * op2_gpu is a bitmask: 1 = run the probe, +2 = RBBM tuning/CP_PROTECT,
 	 * +4 = VBIF. Parsed here so both programBlock() and hwInit() read one
@@ -11070,7 +18300,8 @@ OP2GPU8916::start(IOService *provider)
 	fFlags = 0;
 	PE_parse_boot_argn("op2_gpu", &fFlags, sizeof(fFlags));
 	IOLog("OP2 GPU8916: op2_gpu=0x%x (probe=%u tune=%u vbif=%u tz=%u "
-	    "sec=%u cb=%u ring=%u state=%u draw=%u point=%u)\n",
+	    "sec=%u cb=%u ring=%u state=%u draw=%u point=%u sysmem=%u ib=%u "
+	    "pipe=%u)\n",
 	    fFlags, (fFlags & OP2_GPU_FLAG_ON) ? 1 : 0,
 	    (fFlags & OP2_GPU_FLAG_TUNE) ? 1 : 0,
 	    (fFlags & OP2_GPU_FLAG_VBIF) ? 1 : 0,
@@ -11080,7 +18311,10 @@ OP2GPU8916::start(IOService *provider)
 	    (fFlags & OP2_GPU_FLAG_RING) ? 1 : 0,
 	    (fFlags & OP2_GPU_FLAG_STATE) ? 1 : 0,
 	    (fFlags & OP2_GPU_FLAG_DRAW) ? 1 : 0,
-	    (fFlags & OP2_GPU_FLAG_POINT) ? 1 : 0);
+	    (fFlags & OP2_GPU_FLAG_POINT) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_SYSMEM) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_IB) ? 1 : 0,
+	    (fFlags & OP2_GPU_FLAG_PIPE) ? 1 : 0);
 
 	fGCC = (volatile uint32_t *)ml_io_map(GCC_OXILI_PHYS, GCC_OXILI_SIZE);
 	fBimc = (volatile uint32_t *)ml_io_map(GCC_BIMC_PHYS, GCC_BIMC_SIZE);
@@ -11118,16 +18352,67 @@ OP2GPU8916::start(IOService *provider)
 		bool b = hwInit();
 		IOLog("OP2 GPU8916: stage B %s\n", b ? "complete" : "failed");
 		/*
-		 * TZ last: stage B's results are already in the ring, so if the
+		 * C2 first, and OUTSIDE the TZ block (b496).
+		 *
+		 * The ring needs one thing from the secure world: a measurement
+		 * of whether the GPU's context banks translate. That used to be
+		 * expressed by nesting RING inside `if (fFlags & TZ)`, which made
+		 * a boot flag that reads `ring=1` a lie whenever TZ was clear --
+		 * and, because the nested guard had no `else`, printed nothing at
+		 * all. ringStart() now obtains the measurement itself
+		 * (ensureBypass()), so the flag means exactly what it says.
+		 *
+		 * Ordering is still load-bearing: everything below appends to this
+		 * ring, so C2 must precede it.
+		 */
+		if (fFlags & OP2_GPU_FLAG_RING) {
+			if (ringStart()) {
+				/*
+				 * b506 -- the draw from the kernel, before the
+				 * plugin. See drawBootProbe() in the header:
+				 * every draw that hangs runs inside the plugin,
+				 * every draw ever measured producing fragments
+				 * ran here, and this is the only way to vary
+				 * that without varying the stream.
+				 *
+				 * b506's RESULT: it hangs here too, with no
+				 * plugin in the process --
+				 *
+				 *   F4b BOOT: BEFORE THE PLUGIN fences 3/4
+				 *       tail wait=0 zpass=0 flush=0
+				 *       changed 0/4096 first 0xcdcdcdcd
+				 *
+				 * identical to the plugin's 41 submissions. So
+				 * the plugin is exonerated and the difference
+				 * from b380's fragment-producing ladder is
+				 * somewhere else.
+				 *
+				 * b507 gates this on TZ being clear, because
+				 * the one remaining candidate is the STATE
+				 * ladder itself: stateProbe() lives inside the
+				 * TZ block and behind OP2_GPU_FLAG_STATE, so a
+				 * `metal=2` boot (0x41) can never reach the
+				 * configuration that produced fragments. With
+				 * TZ set, this probe must stand aside or it
+				 * wedges the pipe before the ladder can run.
+				 */
+				if (!(fFlags & OP2_GPU_FLAG_TZ)) {
+					(void)OP2GPU8916::drawBootProbe();
+				}
+			}
+		}
+		/*
+		 * TZ after C2: the ring's results are already recorded, so if the
 		 * secure world does something unexpected the earlier evidence
 		 * survives.
 		 */
 		if (fFlags & OP2_GPU_FLAG_TZ) {
 			op2_gpu8916_probe_tz();
-			if (fFlags & OP2_GPU_FLAG_SEC) {
+			/* Only if ensureBypass() has not already done it. */
+			if ((fFlags & OP2_GPU_FLAG_SEC) && !gOP2TZ.secRan) {
 				op2_gpu8916_sec_setup();
 			}
-			if (fFlags & OP2_GPU_FLAG_CB) {
+			if ((fFlags & OP2_GPU_FLAG_CB) && !gOP2TZ.cbRan) {
 				/*
 				 * The SMMU's own clocks before any context-bank
 				 * read. Without them the read hangs the bus and
@@ -11149,14 +18434,6 @@ OP2GPU8916::start(IOService *provider)
 					    "running - NOT reading the context "
 					    "banks\n");
 				}
-			}
-			/*
-			 * C2 needs the bypass measurement above, so it is
-			 * gated on the same TZ bit and refuses on its own if
-			 * a context bank turns out to be translating.
-			 */
-			if (fFlags & OP2_GPU_FLAG_RING) {
-				ringStart();
 			}
 			/*
 			 * C3 depends on C2 having proved the ring, and says so
@@ -11222,6 +18499,1940 @@ OP2GPU8916::start(IOService *provider)
 	return true;
 }
 
+/*
+ * F4, first increment -- A FILL THAT PROVES THE PLUMBING (docs/11 §8).
+ *
+ * The ladder's F4 test is "the fence completes, rptr advances, and a known
+ * fill value appears in the surface". Everything in that sentence is a link in
+ * a chain that has never been closed end to end:
+ *
+ *   userspace names a surface by id  (F3, b495: IOSurfaceGetID)
+ *   the kernel resolves it to a phys (OP2Surface's memory descriptor)
+ *   the CP writes through that phys  (the ring, C2)
+ *   a fence retires                  (CP_MEM_WRITE into the status page)
+ *   the CPU reads the same surface   (kernelAddress + invalidate)
+ *
+ * A draw would test all of that AND a shader, a state group, a geometry and a
+ * rasteriser -- five more things that can fail, each of which would look like
+ * "the fill did not land". So this submits the smallest stream that can move
+ * bytes: single-word CP_MEM_WRITE packets, nothing else.
+ *
+ * WHY ONE WORD PER PACKET, which is three dwords of ring each:
+ * `cp_type3_packet(CP_MEM_WRITE_OP, 2)` followed by (address, value) is the
+ * shape every fence in this file uses, and those land on every boot -- it is
+ * the one packet whose count field is proved against silicon. A multi-word
+ * write would be three times cheaper in ring space and is NOT proved: the
+ * count field's unit for this opcode is exactly the kind of thing that is
+ * silent in both directions (see op2_c3_fence's note on dword vs byte
+ * addressing). 2048 words therefore costs 6,156 ring dwords of a 16,384-dword
+ * ring, and the wrap logic already handles the rest.
+ *
+ * The fences are the same four the draw ladder uses, at a dword window
+ * (800..803) no other experiment touches -- fences live at 48..108, counters
+ * at 384 -- so a stale value from an earlier boot-time test cannot be mistaken
+ * for this submission's.
+ */
+#define A306_FILL_MAX_WORDS     2048U
+#define A306_FILL_FENCE_DW      800U
+
+static uint32_t gOP2FillSeq;
+
+/*
+ * Wait until the CP has walked everything already published.
+ *
+ * b497 measured what a fixed wait costs. op2_c3_wait_idle() polls
+ * CP_ME_CNTL.BUSY for 20 ms -- the right bound for the draw ladder's ~100-dword
+ * streams, and far too short for a multi-thousand-dword fill. So chunk 1 was
+ * appended into a ring the CP was still walking: it reported `fences 0/4` and
+ * its data never appeared, and chunk 2 then found no room and was refused. The
+ * fill that DID land was the only one submitted to an idle CP.
+ *
+ * The bound therefore scales with the outstanding dwords, with a floor so an
+ * empty ring is free. RPTR == WPTR is the right predicate: every submission
+ * publishes WPTR after its packets are in place, so equality after a submit
+ * means "walked".
+ *
+ * NOTE ON THE RATE (b499): the "~0.24 ms per word" this comment used to quote
+ * came from b497, where the fence packets had been written out of range and the
+ * published WPTR was far beyond the ring -- so the CP was chasing a bogus
+ * pointer and the wait measured the bug, not the bus. With the cursor fixed,
+ * b499 measured 256 words in 0.3-13 ms. The scaling below is therefore a
+ * generous upper bound, which is the safe direction for a drain.
+ */
+static bool
+op2_fill_drain(volatile uint32_t *gpu, uint32_t budgetMs)
+{
+	uint32_t i;
+
+	if (budgetMs < 100U) {
+		budgetMs = 100U;
+	}
+	for (i = 0; i < budgetMs; i++) {
+		if (op2_rd(gpu, AXXX_CP_RB_RPTR) == op2_rd(gpu, AXXX_CP_RB_WPTR)) {
+			return true;
+		}
+		IODelay(1000);
+	}
+	return false;
+}
+
+bool
+OP2GPU8916::fillSurface(uint32_t id, uint32_t offset, uint32_t words,
+    uint32_t pattern, FillResult *out)
+{
+	volatile uint32_t *gpu;
+	uint32_t *ring, *st32, *kb;
+	uint32_t statusPhys, tgt, need, start, at, landed, rp = 0;
+	uint32_t i, bad = 0, fenceVal, pad = 0;
+	uint64_t phys, t0, t1;
+	IOPhysicalLength segLen = 0;
+	OP2Surface *s;
+
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (gOP2GPU8916Instance == NULL || gOP2GPU8916Instance->fGPU == NULL) {
+		IOLog("OP2 GPU8916 F4: no GPU instance - cannot submit\n");
+		return false;
+	}
+	/*
+	 * No ring, no submission -- but the ring is startable HERE.
+	 *
+	 * The boot flag is a convenience, not a requirement: a submit is the
+	 * moment the ring is actually needed, so if it is not up yet, start it
+	 * now and let the log say which path did. b496's failure was invisible
+	 * precisely because nothing in this chain printed why it gave up.
+	 */
+	if (!gOP2C2.ran) {
+		/*
+		 * `ran` is the single authority: it means the CP is pointed at a
+		 * ring that exists. ringStart()'s return value is its own
+		 * self-proof (scratch + magic), which is a different question --
+		 * if the proof failed the boot log says so, and the fences below
+		 * will report this fill on its own terms rather than inheriting
+		 * a verdict about two other packets.
+		 */
+		(void)gOP2GPU8916Instance->ringStart();
+		if (!gOP2C2.ran) {
+			IOLog("OP2 GPU8916 F4: ring is not up and cannot be "
+			    "started - refusing the submit\n");
+			return false;
+		}
+	}
+	if (words == 0) {
+		IOLog("OP2 GPU8916 F4: zero words is not a fill\n");
+		return false;
+	}
+	if (words > A306_FILL_MAX_WORDS) {
+		words = A306_FILL_MAX_WORDS;
+	}
+
+	s = op2_surface_copy(id);
+	if (s == NULL) {
+		IOLog("OP2 GPU8916 F4: no surface with id %u\n", id);
+		return false;
+	}
+	if (s->memory == NULL) {
+		IOLog("OP2 GPU8916 F4: surface %u has no memory descriptor\n", id);
+		s->release();
+		return false;
+	}
+	phys = (uint64_t)s->memory->getPhysicalSegment(0, &segLen);
+	if (phys == 0 || offset + (uint64_t)words * 4U > segLen) {
+		IOLog("OP2 GPU8916 F4: surface %u phys 0x%llx seg 0x%llx cannot "
+		    "hold off %u + %u words\n", id, phys, (uint64_t)segLen,
+		    offset, words);
+		s->release();
+		return false;
+	}
+	tgt = (uint32_t)phys + offset;
+
+	gpu = gOP2GPU8916Instance->fGPU;
+	ring = (uint32_t *)gOP2GPU8916Instance->fRingVirt;
+	st32 = (uint32_t *)gOP2GPU8916Instance->fStatusVirt;
+	statusPhys = (uint32_t)gOP2GPU8916Instance->fStatusPhys;
+	if (ring == NULL || st32 == NULL || statusPhys == 0) {
+		IOLog("OP2 GPU8916 F4: ring=%p status=%p phys=0x%08x - the ring "
+		    "was never allocated\n", ring, st32, statusPhys);
+		s->release();
+		return false;
+	}
+
+	/* three dwords per word written, plus four fences of three */
+	need = 3U * words + 12U;
+
+	/*
+	 * The CP must be caught up before this stream is appended, and the wait
+	 * has to know how much work it is waiting for (see op2_fill_drain).
+	 * A drain that fails is not fatal: the append below still either fits
+	 * or refuses honestly, and the fences report the truth either way.
+	 */
+	(void)op2_c3_wait_idle(gpu);
+	if (!op2_fill_drain(gpu, words / 2U)) {
+		IOLog("OP2 GPU8916 F4: CP did not catch up within %u ms "
+		    "(RPTR=%u WPTR=%u) - appending anyway\n", words / 2U,
+		    op2_rd(gpu, AXXX_CP_RB_RPTR), op2_rd(gpu, AXXX_CP_RB_WPTR));
+	}
+	(void)op2_c3_ensure_room(gpu, ring, need, &pad);
+	start = op2_gpu_ring_append(gpu, need, &rp);
+	if (start == ~0U) {
+		/* The append says "ring full" itself; do not pretend it ran. */
+		IOLog("OP2 GPU8916 F4: ring full (need %u dwords, ring %u)\n",
+		    need, A306_RB_CP_DWORDS);
+		s->release();
+		return false;
+	}
+
+	/*
+	 * ONE ABSOLUTE CURSOR, and this is the b498 bug.
+	 *
+	 * op2_c3_fence(ring, w, ...) takes an index into `ring`, not an offset,
+	 * and returns the next index. The first version of this loop wrote
+	 *
+	 *     w = op2_c3_fence(ring, start + w, ...)
+	 *
+	 * with `w` RELATIVE, so after the first call `w` held an absolute index
+	 * and the second call added `start` to it again. With start == 0 that
+	 * is correct by accident -- which is exactly why b497 landed chunk 0
+	 * and nothing else, and why the fault looked like a timeout. With
+	 * start == 6156 the third fence was written at 6156 + 18459 = 24615,
+	 * i.e. 32 KB PAST the end of a 64 KB ring, and the published WPTR
+	 * became 30777 on a 16384-dword ring. b498 then read back
+	 * `RPTR=27008 WPTR=37061`, refused the next append as ring-full, and
+	 * every later fill returned ok 0.
+	 *
+	 * A relative index and an absolute index differ only when the start is
+	 * not zero, so a test whose first submission starts at 0 cannot see the
+	 * difference. `at` is absolute from here to the end of the function.
+	 */
+	at = start;
+	for (i = 0; i < words; i++) {
+		ring[at++] = cp_type3_packet(CP_MEM_WRITE_OP, 2);
+		ring[at++] = tgt + i * 4U;
+		ring[at++] = pattern;
+	}
+
+	/*
+	 * A unique value per submission. The status page is pre-filled with a
+	 * pattern at ring start, so a constant here would match a stale dword
+	 * and report a fence that never landed -- the one way to turn a wedged
+	 * pipe into a clean verdict.
+	 */
+	fenceVal = 0x40000000U | ((gOP2FillSeq++ & 0x0fffffffU) << 2);
+	for (i = 0; i < 4; i++) {
+		at = op2_c3_fence(ring, at, statusPhys,
+		    A306_FILL_FENCE_DW + i, fenceVal + i);
+	}
+
+	/*
+	 * The cursor must not have left the ring. `need` was sized for exactly
+	 * this stream, so a mismatch here is a packet-length bug, and it is
+	 * worth a line of its own because the symptom downstream (WPTR past the
+	 * ring, everything after it refused) says nothing about the cause.
+	 */
+	if (at != start + need) {
+		IOLog("OP2 GPU8916 F4: stream is %u dwords but was sized %u "
+		    "(start %u) - NOT submitting\n", at - start, need, start);
+		s->release();
+		return false;
+	}
+
+	t0 = mach_absolute_time();
+	landed = op2_c3_sysmem_run(gpu, st32, ring, at,
+	    A306_FILL_FENCE_DW, fenceVal);
+	/*
+	 * sysmem_run's poll is 300 samples of 1 ms -- a CONSTANT, while the work
+	 * it waits for scales with `words`. Keep looking, with a bound that knows
+	 * the size of the stream.
+	 *
+	 * b497 reported `fences 1/4` here and the obvious reading was "the last
+	 * three were still in flight". b498/b499 showed the real cause was that
+	 * the fences had been written 32 KB past the ring (see the cursor note
+	 * above), so this wait was never going to see them. It is kept because a
+	 * constant poll for a variable amount of work is wrong on its own terms,
+	 * and b499 confirmed the four fences land inside it: the `landed < 4`
+	 * diagnostic below never printed once.
+	 */
+	if (landed < 4U) {
+		uint32_t extra = words / 2U, k;
+
+		for (i = 0; i < extra && landed < 4U; i++) {
+			op2_flush_dcache(
+			    (vm_offset_t)(st32 + A306_FILL_FENCE_DW), 16);
+			landed = 0;
+			for (k = 0; k < 4U; k++) {
+				if (st32[A306_FILL_FENCE_DW + k] ==
+				    fenceVal + k) {
+					landed++;
+				}
+			}
+			if (landed < 4U) {
+				IODelay(1000);
+			}
+		}
+	}
+	/*
+	 * A fence count below 4 is a claim about four dwords, so print the
+	 * dwords. Three answers are possible and they mean different things:
+	 *
+	 *   0xdeadbeef (A306_FILL)   the CP never wrote that fence -- it is
+	 *                            still the ring-start prefill
+	 *   the right value          the write landed and the COUNT was wrong,
+	 *                            i.e. the bug is in this function
+	 *   anything else            something wrote a different value there
+	 *
+	 * Without this line "fences 1/4" is compatible with all three, and b497
+	 * spent a boot reading it as the first when it may have been the third.
+	 */
+	if (landed < 4U) {
+		IOLog("OP2 GPU8916 F4: fences %u/4, want %u..%u, have "
+		    "0x%08x 0x%08x 0x%08x 0x%08x (prefill 0x%08x)\n",
+		    landed, fenceVal, fenceVal + 3U,
+		    st32[A306_FILL_FENCE_DW], st32[A306_FILL_FENCE_DW + 1],
+		    st32[A306_FILL_FENCE_DW + 2], st32[A306_FILL_FENCE_DW + 3],
+		    A306_FILL);
+	}
+	t1 = mach_absolute_time();
+
+	out->landed = landed;
+	out->words  = words;
+	out->phys   = phys;
+	out->us     = op2_c3_ticks_to_us(t1 - t0);
+
+	/*
+	 * Read it back through the kernel's own mapping, invalidated first:
+	 * the GPU wrote RAM behind the CPU's cache, so without the `dc civac`
+	 * the CPU can answer from a stale line and report a fill that DID land
+	 * as a fill that did not. That direction of error is the dangerous one
+	 * -- it would send the next rung chasing a working path.
+	 */
+	kb = (uint32_t *)s->kernelAddress();
+	if (kb != NULL) {
+		uint32_t *at = (uint32_t *)((uintptr_t)kb + offset);
+
+		op2_flush_dcache((vm_offset_t)at, (vm_size_t)words * 4U);
+		for (i = 0; i < words; i++) {
+			if (at[i] != pattern) {
+				bad++;
+			}
+		}
+		out->first = at[0];
+	}
+	out->wrong = bad;
+
+	s->release();
+	return true;
+}
+
+/*
+ * F4b-1 -- THE SAME SURFACE, DRAWN INTO BY THE 3D PIPE
+ * ---------------------------------------------------
+ * F4a wrote into surface 2 with CP_MEM_WRITE, which is a fill: three dwords per
+ * word, one address each, no geometry, no pitch, no target size. It proved the
+ * plumbing and it says nothing about the RB. This asks the question a fill
+ * cannot ask -- can the draw stream be pointed at a surface? -- and it is
+ * deliberately the SAME stream that has drawn since b420, unchanged, with only
+ * two things moved:
+ *
+ *   tgtPhys        the surface's physical address, resolved here from its id
+ *   gOP2C3Geom     a box the size of `box` px at the SURFACE's byte pitch
+ *
+ * Everything else -- the vertex buffer, the shader pages, the state -- is what
+ * the panel draw used in b476. The stream derives FBDIM, BUF_INFO's pitch,
+ * BIN_WIDTH, both scissors and MRT0.BUF_BASE from those two inputs and from
+ * nothing else, so "the pixels landed in a box at the surface's stride" is a
+ * statement about the target and not about a new draw.
+ *
+ * WHY THE FOOTPRINT IS THE VERDICT, AND NOT THE COLOUR
+ *
+ * b392 showed the fragment program produces a per-pixel spread
+ * (0000ff00, 000000ff, 0000ffff, ...), so there is no single value to test
+ * for. What is exact is the SHAPE of the change:
+ *
+ *   a fill   changes the first N dwords contiguously, because that is what
+ *            CP_MEM_WRITE does -- F4a's band is 2048 dwords, i.e. 1.6 rows
+ *   a draw   changes box x box dwords at the surface's stride, and nothing
+ *            outside that box
+ *
+ * So the read-back takes the box exactly, and takes a checksum over every dword
+ * OUTSIDE the box. `outside` is the guard on the whole experiment: if the pitch
+ * or the address were misdecoded the stream would write at the wrong stride,
+ * the box would miss it, and a naive count would report 0 changed and call the
+ * draw dead when it had in fact written somewhere real.
+ *
+ * NOTHING HERE READS THE PANEL. The target is the surface the plugin named, and
+ * the surface is read through the kernel's own mapping of it.
+ */
+#define A306_DRAW_BOX_MAX      64U   /* gOP2DrawBefore is box*box dwords */
+#define A306_DRAW_FENCE_DW     816U  /* clear of A306_FILL_FENCE_DW + 3  */
+#define A306_DRAW_RING_DWORDS  1024U /* 8 x 96 was b476's bound; kept */
+
+/*
+ * 64 x 64 dwords is 16 KB and a kernel stack is 16 KB, so the before-image
+ * lives here rather than on the stack. One draw per boot uses it.
+ */
+static uint32_t gOP2DrawBefore[A306_DRAW_BOX_MAX * A306_DRAW_BOX_MAX];
+
+/*
+ * b559 -- THE WINDOW MUST BE A BOX, NOT box*box DWORDS.
+ *
+ * b515 wrote the sentinel over the first box*box dwords "read LINEARLY --
+ * exactly the range drawInto compares". That is a 64x64 window only when the
+ * target is 64 dwords wide. The control page is (16384 bytes, 64 per row), so
+ * the control draw has always been right. The ARM SWEEP's target is the
+ * plugin's surface: 1242x2208 at pitch 5120 = 1280 dwords per row, so the
+ * same 4096 dwords are 3.2 ROWS. The window therefore saw the box's top four
+ * rows, the other sixty-one were never cleared, and they kept the grey from
+ * before the flip -- which is the box the panel went on showing in b558 while
+ * the log said `changed 0`.
+ *
+ * So the box is addressed by ROW now. `gOP2DrawStride` is the target's row
+ * length in dwords; the sentinel writes box dwords per row for box rows, and
+ * drawInto gathers the same footprint into a compact array so every loop
+ * below keeps reading a contiguous `box * box`. For the control target the
+ * stride is 64 and the gather is an identity copy, which is what makes the
+ * control a bit-exact regression test for this change.
+ */
+static uint32_t gOP2DrawStride = A306_DRAW_BOX_MAX;   /* dwords per target row */
+static uint32_t gOP2DrawBox[A306_DRAW_BOX_MAX * A306_DRAW_BOX_MAX];
+static uint32_t gOP2StrideSaid;                       /* the window line, once */
+
+/* Strided box -> compact box*box, in the order the extent loop already uses. */
+static void
+op2_draw_gather(const uint32_t *src, uint32_t box, uint32_t *dst)
+{
+	uint32_t r, c;
+
+	for (r = 0; r < box; r++) {
+		const uint32_t *row = src + (uint64_t)r * gOP2DrawStride;
+
+		for (c = 0; c < box; c++) {
+			dst[(uint64_t)r * box + c] = row[c];
+		}
+	}
+}
+
+/* Dwords the strided box occupies from the target's base -- the bound test. */
+static uint32_t
+op2_draw_need(uint32_t box)
+{
+	return (box - 1U) * gOP2DrawStride + box;
+}
+
+/*
+ * One draw, into one address, measured. The caller owns whatever memory `meas`
+ * describes; this function only writes to it through the GPU and reads it back.
+ *
+ * Split out of drawSurface() in b501 for one reason: the surface draw hangs the
+ * pipe, and a hang cannot be attributed without a control. The same stream into
+ * a page the driver owns -- and which the 3D pipe has written into since b382 --
+ * is that control, and it is the same code path with a different address.
+ */
+static void
+op2_draw_tail_sum(const uint32_t *px, uint32_t from, uint32_t total,
+    uint32_t *sum, uint32_t *xr, uint32_t *nz)
+{
+	uint32_t i, s = 0, x = 0, n = 0;
+
+	for (i = from; i < total; i++) {
+		const uint32_t v = px[i];
+
+		s += v;
+		x ^= v;
+		n += (v != 0U) ? 1U : 0U;
+	}
+	*sum = s;
+	*xr = x;
+	*nz = n;
+}
+
+/*
+ * b525 -- THE RING'S OWN ACCOUNTING, BECAUSE b524 COULD NOT SEE THE WRAP.
+ *
+ * b524's pipe survived 23 draws and then died at the one stream that began at
+ * ring offset 0, and the boot could not say what WPTR was before the wrap, what
+ * the pad was, or whether `ensure_room` wrapped at all -- `gOP2C3Wraps` is only
+ * printed by the fill path and `op2_c3_ring_wrap` logs nothing, so `start=0` was
+ * the only evidence. This counter gates a compact per-draw ring line so the log
+ * carries WPTR's progression rather than a single unexplained zero.
+ */
+static uint32_t gOP2DrawSeq;
+
+/*
+ * b528 -- HOW MANY DRAWS HAVE ENTERED, INCLUDING THE ONES THAT DIE EARLY.
+ *
+ * gOP2DrawSeq only advances on a draw that gets past the ring-full return, so
+ * in b527 it stayed at 0 for the whole boot and every draw reported "draw 0"
+ * or nothing at all. This counter advances on entry, which is what makes the
+ * b528 ENTER line a real denominator rather than another once-printed line.
+ */
+static uint32_t gOP2DrawSeen;
+
+/*
+ * b532 -- DRIVE THE RING TO THE EDGE, INSTEAD OF WAITING FOR THE SWEEP TO.
+ *
+ * b531's own null result is the reason these exist. b531 called
+ * op2_c3_ring_resync() from the wrap and was never asked: the whole 14-arm
+ * sweep advanced WPTR from 6333 to 10635 and stopped 5,749 dwords short of
+ * 16384, so `b531 WRAP` never printed. The premise behind the sweep -- "the
+ * arm table is 28 draws and a cycle is 40+, so it always crosses the wrap" --
+ * was inherited from b520's ring occupancy and is simply false in a boot that
+ * starts at 6333.
+ *
+ * The fix is not to make the sweep longer. It is to CONSTRUCT the state the
+ * experiment needs: fill the ring deliberately until `wptr + need` is past the
+ * end, then let the very next draw take the wrap. `gOP2EdgeDone` makes the
+ * fill one-shot, and `gOP2EdgeFilling` tells the per-draw instruments to stay
+ * quiet so sixty filler submissions do not bury the arm table they precede.
+ */
+static uint32_t gOP2EdgeDone;
+static uint32_t gOP2EdgeFilling;
+
+/*
+ * b536 -- HOW MANY BIND-ONLY SUBMISSIONS HAVE BEEN ISSUED.
+ *
+ * Capped, because `gOP2FsWhere` keeps the last arm's value for the rest of the
+ * boot: without a cap, every control draw after the sweep would re-bind the FS
+ * to arm 14's program and the control's own verdict would stop meaning what it
+ * has meant since b497. The cap is four rather than two because a plugin
+ * `-commit` runs once per process and the boot may load the plugin more than
+ * twice; the line prints its own index, so a pass that is missing is visible
+ * as a gap rather than as silence.
+ */
+static uint32_t gOP2BindOnlyN;
+
+bool
+OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
+    uint32_t box, const char *what, DrawResult *m)
+{
+	volatile uint32_t *gpu;
+	uint32_t *ring, *st32;
+	uint32_t statusPhys, need, start, w, landed, fenceVal, pad = 0, rp = 0;
+	uint32_t wp0, rp0, wrapped;
+	uint32_t region, i, k, changed = 0;
+	uint32_t sumA, xrA, nzA, sumB, xrB, nzB;
+	uint32_t minRow = ~0U, maxRow = 0, minCol = ~0U, maxCol = 0;
+	uint64_t t0, t1;
+
+	memset(m, 0, sizeof(*m));
+	region = box * box;
+	/*
+	 * b559 -- THE BOUND IS THE STRIDED FOOTPRINT, not box*box. The box's
+	 * last row starts at (box-1)*stride, so a target that holds box*box
+	 * dwords but is wider than box dwords per row would be written past
+	 * its end -- which is exactly b523's data abort in a new shape.
+	 */
+	if (measDwords < op2_draw_need(box)) {
+		IOLog("OP2 GPU8916 F4b: %s target holds %u dwords, too small "
+		    "for a %u box at stride %u (%u dwords)\n", what, measDwords,
+		    box, gOP2DrawStride, op2_draw_need(box));
+		return false;
+	}
+
+	gpu = gOP2GPU8916Instance->fGPU;
+	ring = (uint32_t *)gOP2GPU8916Instance->fRingVirt;
+	st32 = (uint32_t *)gOP2GPU8916Instance->fStatusVirt;
+	statusPhys = (uint32_t)gOP2GPU8916Instance->fStatusPhys;
+	if (ring == NULL || st32 == NULL || statusPhys == 0) {
+		IOLog("OP2 GPU8916 F4b: %s: ring=%p status=%p phys=0x%08x - the "
+		    "ring was never allocated\n", what, ring, st32, statusPhys);
+		return false;
+	}
+
+	/*
+	 * b540 -- SELECT AT INIT. One bind, before the first draw of the boot.
+	 *
+	 * The stream is the one b537 measured: op2_c3_shader_bind() plus four
+	 * fences and nothing else, submitted on its own so it retires before
+	 * the draw that follows it is built. The only thing that moved is
+	 * WHEN -- from arm 15's pass, after fourteen arms had drawn, to the
+	 * first drawInto of the boot, before anything has.
+	 *
+	 * WHAT EACH OUTCOME MEANS.
+	 *
+	 *   fences 4/4, box still 0xffffffff
+	 *       the bind retires before the cache exists and the SP STILL does
+	 *       not run the program. Then "the fetch is cached per address" is
+	 *       not the whole story and the route is the SP's own store, not
+	 *       any bind this driver can issue.
+	 *   fences 4/4, box goes 0x80808080 / 0x40404040
+	 *       the program loaded at INIT is the one the draws execute, and
+	 *       F4b-2a closes on ordering rather than on a new packet.
+	 *   fences 0/4
+	 *       a bind with no draw does NOT always retire -- b537's 8/8 was
+	 *       about where it ran, not about the packet, and that is a
+	 *       different finding from the one this boot is looking for.
+	 */
+	/*
+	 * b552 -- THE BIND WAITS FOR THE NAME.
+	 *
+	 * b551 showed the name reaches the kernel (prog 1 for fourteen arms,
+	 * prog 2 for where 9) and arrives TOO LATE: the init bind had already
+	 * named a page whose content was written before any name existed, so
+	 * every arm executed index 0's program -- kIr3MovOne, uniform white.
+	 * The SP takes the program ONCE and neither a new content (rewritten
+	 * and flushed on every draw) nor a new address (128 in-draw re-binds)
+	 * reaches it afterwards.
+	 *
+	 * So the one thing that decides the program is the page's content AT
+	 * THE MOMENT OF THE FIRST FETCH. That moment is this bind. This boot
+	 * therefore refuses to issue it until a name exists, and puts that
+	 * name's program on the page immediately before declaring it.
+	 *
+	 * WHY THE WRITE IS NEEDED HERE AT ALL. drawPrepare() writes the same
+	 * page, but it runs inside stateProbe(), which runs AFTER this block
+	 * -- so on the first named draw the page still holds whatever the
+	 * previous (unnamed) draw left, which is index 0's program.
+	 *
+	 * PREDICTION. The first named draw is an arm, and every arm but 9
+	 * sends fo1, so the page becomes kIr3MovHalf and the entry is 0
+	 * (b551). All four channels are then 0.5: the box goes 0x80808080 --
+	 * which is exactly `expect` for fo1, so the arm table's own column
+	 * becomes the prediction and should read MATCH.
+	 *
+	 * A boot that still shows 0xffffffff says the deferral did not take;
+	 * a boot that shows 0x40404040 says the first named draw was fo2.
+	 * Both are readable, and the DEFERRED BIND line names the program.
+	 */
+	if (!gOP2InitBound && !gOP2FsNamed) {
+		gOP2WaitN++;
+		/*
+		 * b553 -- THE PROGRAM ON THE PAGE BEFORE ANY NAME EXISTS, said
+		 * once. This boot's experiment is a constant, so the capture
+		 * has to carry it: a verdict that reads "0x40404040" from an
+		 * image still holding b552's initialiser would be a verdict
+		 * about another build.
+		 */
+		if (gOP2WaitN == 1U) {
+			IOLog("OP2 GPU8916 F4b-2a: b553 INITIAL PROG %u [%s] "
+			    "expect %08x -- the page the FIRST draw fetches\n",
+			    (unsigned)gOP2FsProg,
+			    kOp2FsProgs[gOP2FsProg].name,
+			    (unsigned)kOp2FsProgs[gOP2FsProg].expect);
+		}
+	}
+	if (!gOP2InitBound && gOP2FsNamed) {
+		uint32_t iNeed = 384U, iStart, iW, iLanded, iWrap, j;
+		uint32_t iPad = 0;
+
+		gOP2InitBound = true;
+		if (gOP2ShaderFsVirt != NULL) {
+			memcpy(gOP2ShaderFsVirt,
+			    kOp2FsProgs[gOP2FsProg].prog, A306_INSTRLEN * 8U);
+			op2_flush_dcache((vm_offset_t)gOP2ShaderFsVirt,
+			    PAGE_SIZE);
+		}
+		IOLog("OP2 GPU8916 F4b-2a: b552 DEFERRED BIND after %u unnamed "
+		    "draws, prog %u [%s], page virt %p phys 0x%08x\n",
+		    (unsigned)gOP2WaitN, (unsigned)gOP2FsProg,
+		    kOp2FsProgs[gOP2FsProg].name, gOP2ShaderFsVirt,
+		    (unsigned)gOP2ShaderFsPhys);
+		/*
+		 * b541 -- THE PROGRAM AT THE BOUND ADDRESS, MADE UNIQUE.
+		 *
+		 * b540 measured that this bind changes what the FS produces
+		 * (0xffffffff -> 0xffff0000, all 120 samples) and that the
+		 * value is not any program in kOp2FsProgs. It could not say
+		 * WHICH program, because at this moment the page at the FS
+		 * offset holds kIr3MovOne -- the same program that produced
+		 * 0xffffffff before -- so "the bind loaded the page" and "the
+		 * bind loaded something else" both started from the same
+		 * bytes and there was no way to tell them apart afterwards.
+		 *
+		 * So the bytes are made to say it. kIr3MovQuarter is 0.25,
+		 * which stores as 0x40404040 -- a value that appears nowhere
+		 * else in this boot: not in the fill (blue), not in the
+		 * probe's output (0xffff0000 with its constants at zero), not
+		 * in kIr3MovOne (white). The draw that follows this bind has
+		 * already written its own program into this page, and this
+		 * overwrites it, so the page holds 0.25 at the instant of the
+		 * bind and nothing else does.
+		 *
+		 *   arms read 0x40404040   the bind loaded the page. Then
+		 *                          F4b-2a closes on ordering, and the
+		 *                          remaining work is to have the NAME
+		 *                          decide what is in the page at the
+		 *                          moment of this bind.
+		 *   arms read 0xffff0000   the bind loaded something that is
+		 *                          not the page, and the search moves
+		 *                          to whatever else carries a program
+		 *                          into the SP.
+		 *   arms read their own    the fetch was never cached at all
+		 *   0x80808080/0x40404040  and b539's "cached per address" is
+		 *                          wrong -- a third outcome, and the
+		 *                          one that would reopen the sweep.
+		 */
+		/*
+		 * drawInto() is static, so the page comes through the
+		 * instance pointer -- the same one the control draw uses a
+		 * few dozen lines below.
+		 */
+		/*
+		 * b543 -- THE PROGRAM, IN THE CAPTURE.
+		 *
+		 * b541's page plant is GONE. It answered its question (the bind
+		 * does not load the page at the address it names) and left a
+		 * kIr3MovQuarter where the shared page carried kIr3MovOne at
+		 * offset 984 -- a second variable this boot would have carried
+		 * without measuring it. One variable this round: the program.
+		 *
+		 * The two dwords printed are the ones that changed, read from
+		 * the array itself, so "the build took" does not rest on a
+		 * rebuild that might have failed.
+		 */
+		IOLog("OP2 GPU8916 F4b-2a: b543 PROG kIr3FsProbeXY r0.z <- "
+		    "c0.x (0x%08x %08x) r0.w <- c0.y (0x%08x %08x), in page + "
+		    "block-6 upload + bind\n",
+		    kIr3FsProbeXY[4], kIr3FsProbeXY[5],
+		    kIr3FsProbeXY[6], kIr3FsProbeXY[7]);
+		/*
+		 * The OLD program is printed beside the new one, from its own
+		 * array, so the capture carries both and neither can be
+		 * confused with the other after the fact. It also keeps the
+		 * symbol referenced: an unused static array would be dropped
+		 * by the compiler, and "the old bytes are gone from the image"
+		 * would then be a fact about the build rather than the change.
+		 */
+		IOLog("OP2 GPU8916 F4b-2a: b543 PROG kIr3FsProbe (NOT uploaded) "
+		    "r0.z <- c0.z (0x%08x %08x) r0.w <- c1.x (0x%08x %08x)\n",
+		    kIr3FsProbe[4], kIr3FsProbe[5],
+		    kIr3FsProbe[6], kIr3FsProbe[7]);
+		/*
+		 * b542 -- THE CONSTANTS, IN THE CAPTURE. The experiment is a
+		 * value in this block, so "the change took" cannot rest on a
+		 * rebuild that might have failed: it is printed here, from
+		 * the array itself, on the one boot that reads it.
+		 */
+		IOLog("OP2 GPU8916 F4b-2a: b542 CONST c0 0x%08x 0x%08x "
+		    "0x%08x 0x%08x c1.x 0x%08x\n",
+		    kFsConst[0], kFsConst[1], kFsConst[2], kFsConst[3],
+		    kFsConst[4]);
+		/*
+		 * b544 -- THE INSTRUCTION COUNT, IN THE CAPTURE. This round's
+		 * experiment IS a register value, so the boot has to say which
+		 * value it wrote, from the same macro the three writes use --
+		 * otherwise "the register moved" would rest on a rebuild that
+		 * might have failed.
+		 */
+		IOLog("OP2 GPU8916 F4b-2a: b545 FS LEN %u (b544 ran 1) "
+		    "FS OFF %u (was %u) in SP_FS_CTRL_REG0\n",
+		    (unsigned)A306_FS_LEN_NOW,
+		    (unsigned)(128U - A306_INSTRLEN - A306_FS_OFF_SHIFT_B545),
+		    (unsigned)(128U - A306_INSTRLEN));
+	/*
+	 * b550 -- THE DECLARED ADDRESS, IN THE CAPTURE.
+	 *
+	 * The program is a data array and the address is a register, so the
+	 * boot must carry both: a verdict that reads "unchanged" from an
+	 * image still holding b549's print would be a verdict about another
+	 * build. The value printed is gOP2ShaderFsPhys -- the same global
+	 * op2_c3_shader_bind() reads -- not a second computation of it.
+	 */
+	{
+		const uint32_t fsPage = gOP2ShaderFsPhys;
+		const uint32_t *pp = kOp2FsProgs[gOP2FsProg].prog;
+
+		IOLog("OP2 GPU8916 F4b-2a: b550 FS OBJ_START = %s 0x%08x "
+		    "(off 0), FS page 0x%08x\n",
+		    (fsPage != 0U) ? "FS PAGE" : "SHARED (no FS page yet)",
+		    (unsigned)((fsPage != 0U) ? fsPage : gOP2ShaderPhys),
+		    (unsigned)fsPage);
+		/*
+		 * b552 -- THE PROGRAM, IN THE CAPTURE, READ FROM THE ARRAY THE
+		 * WRITE USES. b551 settled the entry at 0, so the dwords
+		 * printed are instructions 0 and 1 -- the two that execute --
+		 * and not 2 and 3. `expect` is printed beside them because the
+		 * prediction is now the table's own column.
+		 */
+		IOLog("OP2 GPU8916 F4b-2a: b552 FS PROG name %u [%s] instr0 "
+		    "%08x %08x instr1 %08x %08x expect %08x\n",
+		    (unsigned)gOP2FsProg, kOp2FsProgs[gOP2FsProg].name,
+		    pp[0], pp[1], pp[2], pp[3],
+		    (unsigned)kOp2FsProgs[gOP2FsProg].expect);
+	}
+		IOLog("OP2 GPU8916 F4b-2a: b540 INIT-BIND STEP 1: room for %u "
+		    "dwords, wptr %u rptr %u, first draw is (%s)\n", iNeed,
+		    op2_rd(gpu, AXXX_CP_RB_WPTR),
+		    op2_rd(gpu, AXXX_CP_RB_RPTR), what);
+		iWrap = op2_c3_ensure_room(gpu, ring, iNeed, &iPad);
+		iStart = op2_gpu_ring_append(gpu, iNeed, &rp);
+		if (iStart == ~0U) {
+			IOLog("OP2 GPU8916 F4b-2a: b540 INIT-BIND: ring full "
+			    "(need %u) - NOT submitted\n", iNeed);
+		} else {
+			iW = op2_c3_shader_bind(ring + iStart, 0U,
+			    gOP2ShaderPhys);
+			for (j = 0U; j < 4U; j++) {
+				iW = op2_c3_fence(ring + iStart, iW, statusPhys,
+				    A306_D5_BIND_DW + j,
+				    A306_D5_BIND_VAL + j);
+			}
+			IOLog("OP2 GPU8916 F4b-2a: b540 INIT-BIND STEP 2: "
+			    "submitting %u dwords at %u\n", iW, iStart);
+			iLanded = op2_c3_sysmem_run(gpu, st32, ring,
+			    iStart + iW, A306_D5_BIND_DW, A306_D5_BIND_VAL);
+			IOLog("OP2 GPU8916 F4b-2a: b540 INIT-BIND: %u dwords at "
+			    "%u, fences %u/4, wrap %u, rptr %u wptr %u -- %s\n",
+			    iW, iStart, iLanded, iWrap,
+			    op2_rd(gpu, AXXX_CP_RB_RPTR),
+			    op2_rd(gpu, AXXX_CP_RB_WPTR),
+			    (iLanded == 4U)
+			    ? "the program is in the SP's store before any "
+			    "draw can cache a fetch of it"
+			    : "the bind DID NOT retire before the first draw");
+		}
+	}
+
+	/*
+	 * b538 -- THE TRACE NOW SAYS WHICH DRAW IT IS, AND THE ANSWER TO
+	 * "WHY DID b537 PRINT 29 ENTRIES" IS THAT IT WAS PRINTING SOMEONE
+	 * ELSE'S DRAW.
+	 *
+	 * b537's version of this line tested `gOP2FsWhere == 14U` alone, and
+	 * gOP2FsWhere is never cleared -- it holds the last arm's value for
+	 * the rest of the boot. So every later draw printed it, including
+	 * F4b-1's own (where 99). The proof is in b537's own log: line 5301's
+	 * "ENTER (control)" is followed by "ARM where 99 prog 0", which is not
+	 * arm 15 at all. 29 entries were read as 29 attempts at the bind when
+	 * they were 15 arm-15 controls plus 14 F4b controls.
+	 *
+	 * `gOP2FsArm` is set by the KMD immediately before drawSurface() and
+	 * cleared immediately after, so it is true only for the draw that
+	 * actually belongs to a SHADED submission. Gating on it is the whole
+	 * fix: the line can no longer fire on a draw that is not the arm's.
+	 *
+	 * THE SECOND ERROR THAT BLOCK MADE, AND IT IS THE ONE THAT COST A
+	 * BOOT: it read "no ENTER (surface)" as "the control draw hung". The
+	 * control draw had returned -- its readback line is two lines above
+	 * the refusal in every one of the 29 cases. ENTER (surface) was
+	 * absent because drawInto(surface) was never CALLED: the b524 guard
+	 * returns before it, and it prints its own refusal. An inference from
+	 * an absence is only valid once you have checked that the code that
+	 * would have printed was reached.
+	 */
+	if (gOP2FsArm && gOP2FsWhere == 14U) {
+		IOLog("OP2 GPU8916 F4b-2a: b538 arm15 drawInto ENTER (%s) wptr %u "
+		    "rptr %u me 0x%08x\n", what,
+		    op2_rd(gpu, AXXX_CP_RB_WPTR),
+		    op2_rd(gpu, AXXX_CP_RB_RPTR),
+		    op2_rd(gpu, AXXX_CP_ME_CNTL));
+	}
+
+	/*
+	 * b532 -- FILL THE RING TO THE EDGE BEFORE THE SWEEP BEGINS.
+	 *
+	 * Three consecutive boots failed to test their own fix because the state
+	 * the fix needed never came into existence: b529's predicate could never
+	 * pass, b530's pointer never left the ring, and b531's ring never filled.
+	 * A half-open state depends on what the boot did before it, so an
+	 * experiment that needs one has to construct it. This constructs it.
+	 *
+	 * The fill is the draw that is already running -- same target, same
+	 * program, same stream, same fence -- only with an 8x8 box so the
+	 * measurement is 64 dwords instead of 4096. Nothing new is submitted:
+	 * sixty of these have retired 4/4 in every boot since b524, so a failure
+	 * in the fill cannot be blamed on a packet nobody has run before.
+	 *
+	 * It stops one draw SHORT of the wrap on purpose. The condition it tests
+	 * is the one op2_c3_ensure_room tests, so when it breaks, the next
+	 * draw's `ensure_room` takes the wrap -- and that draw is arm 0, which is
+	 * the stream whose fate this experiment is actually asking about.
+	 *
+	 * The recursion is safe because gOP2EdgeDone is set before the first
+	 * call, so the filler draws return through the same function without
+	 * re-entering here.
+	 */
+	if (gOP2EdgeDone == 0U && measDwords >= 64U) {
+		uint32_t i = 0, done = 0, w0, w1;
+		DrawResult fillM;
+
+		gOP2EdgeDone = 1U;
+		gOP2EdgeFilling = 1U;
+		w0 = op2_rd(gpu, AXXX_CP_RB_WPTR);
+		for (i = 0; i < 160U; i++) {
+			uint32_t here = op2_rd(gpu, AXXX_CP_RB_WPTR);
+
+			if (here + A306_DRAW_RING_DWORDS > A306_RB_CP_DWORDS) {
+				break;
+			}
+			if (!drawInto(tgtPhys, meas, measDwords, 8U,
+			    "b532 fill", &fillM)) {
+				IOLog("OP2 GPU8916 F4b-2a: b532 EDGE: fill draw "
+				    "%u failed at wptr %u - stopping\n", i, here);
+				break;
+			}
+			done++;
+			if ((done % 10U) == 0U) {
+				IOLog("OP2 GPU8916 F4b-2a: b532 fill %u wptr %u "
+				    "rptr %u headroom %u\n", done,
+				    op2_rd(gpu, AXXX_CP_RB_WPTR),
+				    op2_rd(gpu, AXXX_CP_RB_RPTR),
+				    A306_RB_CP_DWORDS -
+				    op2_rd(gpu, AXXX_CP_RB_WPTR));
+			}
+			/*
+			 * A wrap during the fill would reset WPTR and make the
+			 * loop run for ever. It cannot happen while the test
+			 * above breaks first, so this is a guard, not a path --
+			 * and a guard that fires says so.
+			 */
+			if (gOP2C3Wraps != 0U) {
+				IOLog("OP2 GPU8916 F4b-2a: b532 EDGE: a wrap was "
+				    "taken DURING the fill (%u) - the fill "
+				    "stopped early\n", gOP2C3Wraps);
+				break;
+			}
+		}
+		w1 = op2_rd(gpu, AXXX_CP_RB_WPTR);
+		gOP2EdgeFilling = 0U;
+		/*
+		 * The fill spent the draw budget. Both counters are reset so the
+		 * arm table that follows gets its own forty ring lines and its own
+		 * twelve ENTER lines -- the same budget every earlier boot had, and
+		 * the reason those lines exist at all. The fill's own progression
+		 * is already on the record above.
+		 */
+		gOP2DrawSeq = 0U;
+		gOP2DrawSeen = 0U;
+		IOLog("OP2 GPU8916 F4b-2a: b532 EDGE: wptr %u -> %u in %u fill "
+		    "draws, headroom %u need %u wraps %u - %s\n",
+		    w0, w1, done, A306_RB_CP_DWORDS - w1, A306_DRAW_RING_DWORDS,
+		    gOP2C3Wraps,
+		    (w1 + A306_DRAW_RING_DWORDS > A306_RB_CP_DWORDS)
+		    ? "the NEXT draw takes the wrap"
+		    : "the fill ran out before the edge");
+	}
+
+	/*
+	 * b528 -- THE RING'S STATE AT THE TOP OF THE DRAW, BEFORE ANY RETURN.
+	 *
+	 * b527's every draw died at "ring full", which returns from below this
+	 * point, so the log could not say what WPTR was when the draw arrived
+	 * -- only that it was already hopeless. This prints first and therefore
+	 * survives every early return in the function, which is the whole
+	 * reason it is here rather than next to the ring accounting further
+	 * down. `me` and `rbbm` come along because "the CP has stopped
+	 * consuming" and "the pipe is still busy" are different faults that
+	 * look the same in a WPTR count.
+	 *
+	 * b532 keeps it quiet during the fill: those draws are the same one
+	 * repeated, and twelve of them would use up the whole budget before the
+	 * arm table -- the thing this line exists to explain -- was reached.
+	 */
+	if (gOP2DrawSeen < 12U && gOP2EdgeFilling == 0U) {
+		IOLog("OP2 GPU8916 F4b: b528 ENTER draw %u (%s) wptr %u rptr %u "
+		    "me 0x%08x rbbm 0x%08x\n", gOP2DrawSeen, what,
+		    op2_rd(gpu, AXXX_CP_RB_WPTR),
+		    op2_rd(gpu, AXXX_CP_RB_RPTR),
+		    op2_rd(gpu, AXXX_CP_ME_CNTL),
+		    op2_rd(gpu, A3XX_RBBM_STATUS));
+	}
+	gOP2DrawSeen++;
+
+	/*
+	 * The before-image, after an invalidate: the CPU may hold lines for
+	 * this memory from whatever wrote it last, and a `before` read out of a
+	 * stale line would attribute an old value to this draw.
+	 */
+	op2_flush_dcache((vm_offset_t)meas, (vm_size_t)measDwords * 4U);
+	/*
+	 * b559 -- THE BEFORE-IMAGE IS THE STRIDED BOX, gathered compact. `outside`
+	 * stays a sum over the REAL target from the end of the box's footprint
+	 * onward, so it still asks the question it was written for: did the draw
+	 * write below the box, where a misdecoded pitch would put it. For the
+	 * control the footprint ends exactly where box*box did, so this is
+	 * bit-for-bit the old call.
+	 */
+	op2_draw_gather(meas, box, gOP2DrawBox);
+	for (i = 0; i < region; i++) {
+		gOP2DrawBefore[i] = gOP2DrawBox[i];
+	}
+	op2_draw_tail_sum(meas, op2_draw_need(box), measDwords,
+	    &sumA, &xrA, &nzA);
+
+	/*
+	 * The CP_MEM_WRITE probe that has proved "the stream reached the
+	 * target" since b418 would be a second author of a change inside the
+	 * region, so it is off for this submission.
+	 */
+	gOP2C3TargetProbeDw = ~0U;
+
+	(void)op2_c3_wait_idle(gpu);
+	if (!op2_fill_drain(gpu, 32U)) {
+		IOLog("OP2 GPU8916 F4b: %s: CP did not catch up (RPTR=%u "
+		    "WPTR=%u) - appending anyway\n", what,
+		    op2_rd(gpu, AXXX_CP_RB_RPTR), op2_rd(gpu, AXXX_CP_RB_WPTR));
+	}
+	/*
+	 * b540 -- THE BIND-ALONE SUBMISSION HAS MOVED TO INIT.
+	 *
+	 * It lived here, gated on `gOP2FsArm && gOP2FsWhere == 14U`, and it was
+	 * measured to death: b537 and b539 retired it 4/4 on its own fences 8
+	 * times out of 8, at eight different ring offsets across three wraps,
+	 * and the draw that followed it in the same pass still wrote
+	 * 0xffffffff. So the submission boundary was never the problem -- the
+	 * program had been fetched from that address long before the bind ran,
+	 * and this GPU caches fetches per address (b436).
+	 *
+	 * The same bind, byte for byte, is now issued ONCE at the top of this
+	 * function, before the first draw of the boot, where there is nothing
+	 * cached to answer for it. The record of the route is docs/11
+	 * §7.46-7.49; nothing is deleted from the argument, only from the path.
+	 */
+
+	/*
+	 * b555 -- THE FLIP'S OWN BIND: THE SAME BIND, A DIFFERENT ADDRESS.
+	 *
+	 * The draws from here on declare page B in their own OBJ_START, and
+	 * that is the declaration the SP reads immediately before it executes.
+	 * This bind exists because b540/b552 established that the program is
+	 * LOADED by a bind, so a boot that moved only the per-draw register
+	 * could not tell "the latch is per boot" from "only a bind loads the
+	 * store". Both writers now say page B, so a null here means the SP
+	 * holds one program for the whole boot and no address reaches it.
+	 *
+	 * The submission is the init bind's, byte for byte: op2_c3_shader_bind
+	 * plus four fences, issued on its own. That shape retired 4/4 at eight
+	 * different ring offsets across three wraps in b537/b539 and once more
+	 * in b552, so a failure here is attributable to the new address and not
+	 * to a packet nobody has run.
+	 *
+	 * gOP2FsDeclStart is cleared in the same breath as the call: it is a
+	 * one-shot for this bind, and an arm that issues its own bind (where 5,
+	 * 7, 8, 9, 13) must keep the address b550 measured.
+	 */
+	if (gOP2FsFlipPending) {
+		uint32_t j, iNeed2 = 384U, iStart2, iW2, iLanded2, iWrap2;
+		uint32_t iPad2 = 0, rp2 = 0;
+
+		gOP2FsFlipPending = false;
+		iWrap2 = op2_c3_ensure_room(gpu, ring, iNeed2, &iPad2);
+		iStart2 = op2_gpu_ring_append(gpu, iNeed2, &rp2);
+		if (iStart2 == ~0U) {
+			IOLog("OP2 GPU8916 F4b-2a: b555 FLIP BIND: ring full "
+			    "(need %u) -- NOT submitted, so the draws will "
+			    "declare page B without a bind behind it\n",
+			    iNeed2);
+		} else {
+			/*
+			 * b558 -- NO ADDRESS MOVES. The fragment stage keeps
+			 * the page it has always been given; this bind exists
+			 * to carry the VERTEX stage's mode pair, and its
+			 * VS_OBJ_START is the shared page either way.
+			 */
+			gOP2FsDeclStart = (uint32_t)gOP2ShaderFsPhys;
+			iW2 = op2_c3_shader_bind(ring + iStart2, 0U,
+			    gOP2ShaderPhys);
+			gOP2FsDeclStart = 0U;
+			for (j = 0U; j < 4U; j++) {
+				iW2 = op2_c3_fence(ring + iStart2, iW2,
+				    statusPhys, A306_D5_BIND_DW + j,
+				    A306_D5_BIND_VAL + j);
+			}
+			iLanded2 = op2_c3_sysmem_run(gpu, st32, ring,
+			    iStart2 + iW2, A306_D5_BIND_DW, A306_D5_BIND_VAL);
+			IOLog("OP2 GPU8916 F4b-2b: b558 FLIP BIND at arm draw "
+			    "%u: OBJ_START 0x%08x, %u dwords at %u, fences "
+			    "%u/4, wrap %u -- %s\n",
+			    (unsigned)gOP2ArmN,
+			    (unsigned)gOP2ShaderFsPhys,
+			    iW2, iStart2, iLanded2, iWrap2,
+			    (iLanded2 == 4U)
+			    ? "the shared page, with the VS mode pair, is in the SP's store before the next draw"
+			    : "the flip bind DID NOT retire");
+			/*
+			 * b556 -- READ THE REGISTER BACK. A null result is
+			 * only about the mode if the mode landed, and "the
+			 * write was ignored" and "the write arrived and the
+			 * fetch still did not move" are different findings.
+			 * SP_FS_CTRL_REG0 is a dword offset; op2_rd takes
+			 * bytes, so it is scaled here rather than at the
+			 * definition, which the packet writers use as-is.
+			 */
+			{
+				const uint32_t c0 = op2_rd(gpu,
+				    A3XX_SP_FS_CTRL_REG0 * 4U);
+
+				const uint32_t v0 = op2_rd(gpu,
+				    A3XX_SP_VS_CTRL_REG0 * 4U);
+
+				IOLog("OP2 GPU8916 F4b-2b: b558 VSCTRL0 "
+				    "readback 0x%08x: instrbuffer %s (bit1=%u) "
+				    "cacheinvalid bit2=%u -- %s\n",
+				    (unsigned)v0,
+				    ((v0 & (1U << 1)) != 0U) ? "BUFFER" : "CACHE",
+				    (unsigned)((v0 >> 1) & 1U),
+				    (unsigned)((v0 >> 2) & 1U),
+				    (((v0 & (1U << 1)) == 0U) &&
+				    ((v0 & (1U << 2)) != 0U))
+				    ? "the pair LANDED"
+				    : "the pair did NOT land");
+				IOLog("OP2 GPU8916 F4b-2a: b556 CTRL0 readback "
+				    "0x%08x: instrbuffer %s (bit1=%u) "
+				    "cacheinvalid bit2=%u -- %s\n",
+				    (unsigned)c0,
+				    ((c0 & (1U << 1)) != 0U) ? "BUFFER" : "CACHE",
+				    (unsigned)((c0 >> 1) & 1U),
+				    (unsigned)((c0 >> 2) & 1U),
+				    (((c0 & (1U << 1)) == 0U) &&
+				    ((c0 & (1U << 2)) != 0U))
+				    ? "the pair LANDED"
+				    : "the pair did NOT land");
+			}
+		}
+	}
+
+	need = A306_DRAW_RING_DWORDS;
+	/*
+	 * b525 -- INSTRUMENTATION ONLY. The same two calls, in the same order,
+	 * with the same arguments; the only change is that their results are
+	 * read and printed. `ensure_room`'s return was discarded, which is why
+	 * b524 could not tell a wrap from a reset.
+	 */
+	wp0 = op2_rd(gpu, AXXX_CP_RB_WPTR);
+	rp0 = op2_rd(gpu, AXXX_CP_RB_RPTR);
+	wrapped = op2_c3_ensure_room(gpu, ring, need, &pad);
+	start = op2_gpu_ring_append(gpu, need, &rp);
+	if (start == ~0U) {
+		IOLog("OP2 GPU8916 F4b: %s: ring full (need %u dwords, ring "
+		    "%u)\n", what, need, A306_RB_CP_DWORDS);
+		return false;
+	}
+	if (wrapped != 0U) {
+		/*
+		 * The wrap itself: where it was taken, how long the pad is, the
+		 * pad's first dword, the RPTR the wrap saw, and the WPTR the
+		 * append then read (0 if the wrap took).
+		 *
+		 * b525 -- AND THE PAD'S PARITY, which is the hypothesis this
+		 * boot tests. With both pad variants compiled out, the pad is
+		 * `pad` ZERO dwords, and a zero dword is a TYPE-0 packet --
+		 * header then payload -- not a skip. Consecutive zeros therefore
+		 * pair up: a pad of EVEN length ends its last packet at
+		 * wptr+pad-1 = 4095 and the CP arrives at 0 on a boundary. A pad
+		 * of ODD length leaves a TYPE-0 header at 4095 whose payload is
+		 * ring[0], so the CP eats the first dword of the next stream and
+		 * every packet after it is decoded one dword late. That would
+		 * explain a live pipe dying at the one stream that began at
+		 * offset 0 without any arm being at fault -- and it predicts an
+		 * ODD pad at the fatal wrap. An EVEN pad refutes it and sends the
+		 * search back to the draw.
+		 */
+		IOLog("OP2 GPU8916 F4b-2a: b526 WRAP draw %u (%s): at %u pad "
+		    "%u odd %u zpad %u hdr 0x%08x last 0x%08x rptr %u -> "
+		    "wptr %u start %u\n",
+		    gOP2DrawSeq, what, gOP2C3WrapAt, gOP2C3WrapPad,
+		    (unsigned)(gOP2C3WrapPad & 1U),
+		    (unsigned)(gOP2C3WrapPad & ~1U), gOP2C3WrapHdr,
+		    ring[A306_RB_CP_DWORDS - 1U],
+		    gOP2C3WrapRptr, op2_rd(gpu, AXXX_CP_RB_WPTR), start);
+	}
+	/*
+	 * The first forty draws, so WPTR's progression is on the record. Forty
+	 * is past the 24 b524 died at with room to see it coming; after that
+	 * only a wrap prints, so a dead ring does not bury the log.
+	 *
+	 * b532 -- EXCEPT DURING THE FILL, which is sixty draws of the same
+	 * stream. Those have their own compact line every ten, and letting them
+	 * through here would spend the forty-line budget on the filler and leave
+	 * the arm table with no ring accounting at all. The wrap line above is
+	 * deliberately NOT gated: if the fill somehow triggers the wrap, that is
+	 * the most important line in the boot.
+	 */
+	if (gOP2DrawSeq < 40U && gOP2EdgeFilling == 0U) {
+		IOLog("OP2 GPU8916 F4b-2a: b526 ring draw %u (%s): wptr %u "
+		    "rptr %u need %u pad %u wrap %u start %u\n",
+		    gOP2DrawSeq, what, wp0, rp0, need, pad, wrapped, start);
+	}
+	gOP2DrawSeq++;
+
+	fenceVal = 0x50000000U | ((gOP2FillSeq++ & 0x0fffffffU) << 2);
+	/*
+	 * b505 -- THE DRAIN IS BACK, and b504 is withdrawn.
+	 *
+	 * b504 passed drain=0 to drop CP_WAIT_FOR_IDLE and read the result as
+	 * "the CP is blocked at ZPASS_DONE". It was not: `drain == 0` returns
+	 * from the builder at F2, before the wait, the event, the flush and F3.
+	 * The stream went 138 -> 127 dwords -- the whole 11-dword tail -- and
+	 * the fourth fence dword was still the prefill, which the log printed
+	 * beside it (`have ... 0xdeadbeef (prefill 0xdeadbeef)`). So `fences
+	 * 3/4` was a count of a fence that was never emitted, and b504 measured
+	 * nothing about either packet.
+	 *
+	 * The experiment that actually separates them is the one that does not
+	 * remove anything: probe=1 adds a fence after CP_WAIT_FOR_IDLE and
+	 * another after ZPASS_DONE, so the CP's position inside the tail is
+	 * read directly. See the note on `probe` in the builder.
+	 */
+	w = op2_c3_sysmem_stream_d(ring + start, statusPhys, 0U, gOP2C3Verts,
+	    tgtPhys, A306_DRAW_FENCE_DW, fenceVal, 1U, 1U);
+
+	/*
+	 * The stream must fit in what was appended. `w` is relative to
+	 * `ring + start` because that is the base it was given, so this is a
+	 * comparison of like with like -- the b498 mistake was mixing the two.
+	 */
+	if (w > need) {
+		IOLog("OP2 GPU8916 F4b: %s: stream is %u dwords but was sized "
+		    "%u (start %u) - NOT submitting\n", what, w, need, start);
+		return false;
+	}
+
+	t0 = mach_absolute_time();
+	landed = op2_c3_sysmem_run(gpu, st32, ring, start + w,
+	    A306_DRAW_FENCE_DW, fenceVal);
+	/*
+	 * sysmem_run's poll is 300 samples of 1 ms -- a CONSTANT, and b424
+	 * already paid for reading that constant as a verdict. The wait below
+	 * knows the size of the work it waits for (box*box/8 ms) and re-reads
+	 * the four dwords instead of trusting the first answer.
+	 */
+	if (landed < 4U) {
+		const uint32_t extra = (box * box) / 8U;
+
+		for (i = 0; i < extra && landed < 4U; i++) {
+			/* b505 -- 32 B, not 16: the ladder reads six dwords. */
+			op2_flush_dcache(
+			    (vm_offset_t)(st32 + A306_DRAW_FENCE_DW), 32);
+			landed = 0;
+			for (k = 0; k < 4U; k++) {
+				if (st32[A306_DRAW_FENCE_DW + k] ==
+				    fenceVal + k) {
+					landed++;
+				}
+			}
+			if (landed < 4U) {
+				IODelay(1000);
+			}
+		}
+	}
+	t1 = mach_absolute_time();
+
+	/*
+	 * A short count is a claim about four dwords, so print the dwords. And
+	 * print RPTR beside them: b500 read `fences 3/4` as "still running" when
+	 * the CP was stopped, and only the next process's log showed RPTR frozen.
+	 *
+	 * RPTR is a FETCH pointer here, not a retirement pointer -- b501 showed
+	 * it equal to WPTR on a submission whose last fence never landed, and
+	 * then 81 dwords further on with the CP still stopped. So it says how
+	 * far the CP has read, which is why the fence dwords, not RPTR, are the
+	 * verdict and RPTR is the corroboration.
+	 */
+	if (landed < 4U) {
+		IOLog("OP2 GPU8916 F4b: %s: fences %u/4, want %u..%u, have "
+		    "0x%08x 0x%08x 0x%08x 0x%08x (prefill 0x%08x) "
+		    "RPTR=%u WPTR=%u start=%u w=%u fault=0x%08x int0=0x%08x "
+		    "me=0x%08x\n",
+		    what, landed, fenceVal, fenceVal + 3U,
+		    st32[A306_DRAW_FENCE_DW], st32[A306_DRAW_FENCE_DW + 1],
+		    st32[A306_DRAW_FENCE_DW + 2], st32[A306_DRAW_FENCE_DW + 3],
+		    A306_FILL, op2_rd(gpu, AXXX_CP_RB_RPTR),
+		    op2_rd(gpu, AXXX_CP_RB_WPTR), start, w,
+		    op2_rd(gpu, A3XX_CP_HW_FAULT),
+		    op2_rd(gpu, A3XX_RBBM_INT_0_STATUS),
+		    op2_rd(gpu, AXXX_CP_ME_CNTL));
+	}
+
+	/*
+	 * The pipe's own status, printed whether or not the fences landed.
+	 * `fences 4/4` says the CP walked past; it says nothing about whether
+	 * the pipe finished, and RBBM_STATUS is the register that does.
+	 *
+	 * b505 -- PRINT THE FIELDS, NOT THE DWORD. b504 logged `rbbm
+	 * 0xc0080001` and I read it as "the pipe reports itself busy", which
+	 * was wrong: blockbusy is bits 1..15 and that value has none of them
+	 * set. The set bits are 0 (ALWAYS_ON), 19 (the AHB field) and 30/31,
+	 * which this driver does not decode at all. A register decoded by hand
+	 * is a register read wrong -- so decode it here, and print the two high
+	 * bits rather than hiding them.
+	 */
+	{
+		const uint32_t rb = op2_rd(gpu, A3XX_RBBM_STATUS);
+		char busy[160];
+
+		op2_rbbm_busy_names(rb, busy, sizeof(busy));
+		IOLog("OP2 GPU8916 F4b: %s: fences %u/4 rbbm 0x%08x busy %s "
+		    "rptr %u wptr %u\n", what, landed, rb, busy,
+		    op2_rd(gpu, AXXX_CP_RB_RPTR),
+		    op2_rd(gpu, AXXX_CP_RB_WPTR));
+	}
+
+	/*
+	 * b505 -- THE TAIL LADDER, and the reason this boot can name a packet.
+	 *
+	 * Three waiting packets sit between F2 and F3. probe=1 put a fence
+	 * after the first and after the second, so their dwords say where the
+	 * CP stopped:
+	 *
+	 *   wait 0            parked at CP_WAIT_FOR_IDLE -- the PIPE never went
+	 *                     idle, so the draw is still holding it
+	 *   wait 1, zpass 0   the pipe went idle and the blocker is the Z pass
+	 *                     counter, which never arrives
+	 *   wait 1, zpass 1   both retired, so it is CACHE_FLUSH
+	 *   all three         the draw retired
+	 */
+	{
+		uint32_t fa, fb, f3, wa, zb, fl;
+		const char *where;
+
+		/* The GPU wrote RAM behind the CPU's cache. */
+		op2_flush_dcache((vm_offset_t)(st32 + A306_DRAW_FENCE_DW), 32);
+		fa = st32[A306_DRAW_FENCE_DW + 4U];
+		fb = st32[A306_DRAW_FENCE_DW + 5U];
+		f3 = st32[A306_DRAW_FENCE_DW + 3U];
+		wa = (fa == fenceVal + 4U) ? 1U : 0U;
+		zb = (fb == fenceVal + 5U) ? 1U : 0U;
+		fl = (f3 == fenceVal + 3U) ? 1U : 0U;
+
+		if (fl != 0U) {
+			where = "retired -- all three tail packets returned";
+		} else if (wa == 0U) {
+			where = "parked at CP_WAIT_FOR_IDLE: the PIPE never "
+			    "went idle, so the draw is holding it";
+		} else if (zb == 0U) {
+			where = "parked at ZPASS_DONE: the pipe went idle "
+			    "and the Z pass counter never arrived";
+		} else {
+			where = "parked at CACHE_FLUSH";
+		}
+
+		IOLog("OP2 GPU8916 F4b: %s: tail wait=%u zpass=%u flush=%u "
+		    "have 0x%08x 0x%08x 0x%08x want 0x%08x 0x%08x 0x%08x "
+		    "-- %s\n",
+		    what, wa, zb, fl, fa, fb, f3,
+		    fenceVal + 4U, fenceVal + 5U, fenceVal + 3U, where);
+
+		m->tailWait  = wa;
+		m->tailZpass = zb;
+		m->tailFlush = fl;
+	}
+
+	m->landed = landed;
+	m->total  = region;
+	m->us     = op2_c3_ticks_to_us(t1 - t0);
+
+	/*
+	 * The read-back, invalidated first for the same reason fillSurface does
+	 * it: the GPU wrote RAM behind the CPU's cache.
+	 */
+	op2_flush_dcache((vm_offset_t)meas, (vm_size_t)measDwords * 4U);
+	op2_draw_gather(meas, box, gOP2DrawBox);
+	for (i = 0; i < region; i++) {
+		if (gOP2DrawBox[i] != gOP2DrawBefore[i]) {
+			changed++;
+		}
+	}
+	op2_draw_tail_sum(meas, op2_draw_need(box), measDwords,
+	    &sumB, &xrB, &nzB);
+
+	m->changed = changed;
+	m->outside = (sumA != sumB || xrA != xrB || nzA != nzB) ? 1U : 0U;
+	m->first   = gOP2DrawBox[0];
+	/*
+	 * b541 -- WHAT THE BOX CONTAINS, NOT JUST ITS FIRST DWORD.
+	 *
+	 * Every line this project has read back reports `first` = meas[0] and
+	 * `changed` = how many dwords differ from the before-image. A box that
+	 * is uniformly red and a box that is red at dword 0 and green at pixel
+	 * 3000 print the same two numbers, so "the fragment shader wrote one
+	 * colour" has never been a measurement -- it has been an inference.
+	 * b540's panel read is what exposed it: the square was red with white
+	 * and yellow pixels in it, and the log could not say whether those
+	 * pixels were ours or the compositor's.
+	 *
+	 * Four buckets plus an overflow count, over the same region `changed`
+	 * uses. Read-only: it changes what the log says, not what the GPU does.
+	 * Gated on the first draws only, so a sweep cannot flood the capture.
+	 */
+	if (gOP2DrawSeen < 10U) {
+		uint32_t hv[4] = { 0U, 0U, 0U, 0U }, hc[4] = { 0U, 0U, 0U, 0U };
+		uint32_t hn = 0U, ho = 0U, k, b, seen = 0U;
+
+		/*
+		 * ONLY THE DWORDS THIS DRAW CHANGED. The first version of this
+		 * counted the whole 4096-dword window, which always holds at
+		 * least two values -- the box and the background it was drawn
+		 * over -- so it could never say "one colour" and would have
+		 * reported every box as varying. The box IS the set of changed
+		 * dwords; that is what `changed` already counts.
+		 */
+		for (b = 0; b < region; b++) {
+			if (gOP2DrawBox[b] == gOP2DrawBefore[b]) {
+				continue;
+			}
+			seen++;
+			for (k = 0; k < hn; k++) {
+				if (hv[k] == gOP2DrawBox[b]) {
+					break;
+				}
+			}
+			if (k < hn) {
+				hc[k]++;
+			} else if (hn < 4U) {
+				hv[hn] = meas[b];
+				hc[hn] = 1U;
+				hn++;
+			} else {
+				ho++;
+			}
+		}
+		IOLog("OP2 GPU8916 F4b: %s histogram: %u distinct in %u changed "
+		    "dwords -- 0x%08x x%u 0x%08x x%u 0x%08x x%u 0x%08x x%u "
+		    "other %u\n",
+		    what, hn, seen,
+		    hv[0], hc[0], hv[1], hc[1], hv[2], hc[2], hv[3], hc[3], ho);
+	}
+	/*
+	 * The bounding box is reported in the GRID THE RB WRITES IN -- 64 dwords
+	 * a row at kGeom64's pitch -- so a full square reads r0-63 c0-63.
+	 */
+	for (i = 0; i < region; i++) {
+		const uint32_t rr = i / box, cc = i % box;
+
+		if (gOP2DrawBox[i] == gOP2DrawBefore[i]) {
+			continue;
+		}
+		if (rr < minRow) { minRow = rr; }
+		if (rr > maxRow) { maxRow = rr; }
+		if (cc < minCol) { minCol = cc; }
+		if (cc > maxCol) { maxCol = cc; }
+	}
+	if (changed != 0U) {
+		m->minRow = minRow;
+		m->maxRow = maxRow;
+		m->minCol = minCol;
+		m->maxCol = maxCol;
+	}
+
+	return true;
+}
+
+/*
+ * b506 -- THE DRAW BEFORE THE PLUGIN EXISTS. See the header for the argument;
+ * this is the body.
+ *
+ * It goes through drawPrepare() and drawInto() exactly as the plugin's draw
+ * does, with the same box and the same control page, so the two contexts are
+ * compared with nothing else varying. `id` is not consulted: this probe only
+ * ever draws into the page the driver owns, because at boot there is no
+ * surface to name.
+ */
+bool
+OP2GPU8916::drawBootProbe(void)
+{
+	DrawResult m;
+
+	if (gOP2GPU8916Instance == NULL) {
+		return false;
+	}
+	memset(&m, 0, sizeof(m));
+	if (!gOP2GPU8916Instance->drawPrepare()) {
+		IOLog("OP2 GPU8916 F4b BOOT: the pages a draw needs are not "
+		    "there - the boot draw cannot run\n");
+		return false;
+	}
+	gOP2DrawStride = A306_DRAW_BOX_MAX;   /* b559: the boot page is 64 wide */
+	if (!drawInto((uint32_t)gOP2GPU8916Instance->fDrawTgtPhys,
+	    (uint32_t *)gOP2GPU8916Instance->fDrawTgtVirt,
+	    A306_DRAW_TGT_BYTES / 4U, A306_DRAW_BOX_MAX, "boot", &m)) {
+		return false;
+	}
+	/*
+	 * One line, and it is the comparison: `flush` is the whole answer. A
+	 * retired tail here against a parked one from the plugin in the same
+	 * boot names the plugin's registration as the variable.
+	 */
+	IOLog("OP2 GPU8916 F4b BOOT: BEFORE THE PLUGIN fences %u/4 tail wait=%u "
+	    "zpass=%u flush=%u changed %u/%u first 0x%08x\n",
+	    m.landed, m.tailWait, m.tailZpass, m.tailFlush,
+	    m.changed, m.total, m.first);
+	return true;
+}
+
+bool
+OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
+{
+	uint32_t *kb;
+	uint32_t tgt, dpr, rows, total, region;
+	uint64_t phys;
+	IOPhysicalLength segLen = 0;
+	OP2Surface *s;
+	DrawResult ctl, m;
+
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (gOP2GPU8916Instance == NULL || gOP2GPU8916Instance->fGPU == NULL) {
+		IOLog("OP2 GPU8916 F4b: no GPU instance - cannot draw\n");
+		return false;
+	}
+	if (box == 0U || box > A306_DRAW_BOX_MAX) {
+		box = A306_DRAW_BOX_MAX;
+	}
+
+	/*
+	 * The ring, then the pages. Both are the same shape of precondition and
+	 * both are obtained here rather than assumed: b496's lesson, and b500's
+	 * is that stateProbe() is not a caller on a metal=2 boot, so the pages
+	 * a draw needs do not exist until somebody asks for them.
+	 */
+	if (!gOP2C2.ran) {
+		(void)gOP2GPU8916Instance->ringStart();
+		if (!gOP2C2.ran) {
+			IOLog("OP2 GPU8916 F4b: ring is not up and cannot be "
+			    "started - refusing the draw\n");
+			return false;
+		}
+	}
+	/*
+	 * b511 -- THE LAYOUT MUST MATCH THE TARGET.
+	 *
+	 * b510 retired every submission (4/4 fences, all three tail packets)
+	 * and wrote nothing: `changed 0/4096` on the control AND on the
+	 * surface. The cause was not the draw. The vertex page holds the bar
+	 * at (27,600) -- panel coordinates, from when the target was the
+	 * panel -- while the target geometry is 64x64, so every fragment was
+	 * clipped before the rasteriser had anything to reject.
+	 *
+	 * Both submissions now use a quad covering the target's own first
+	 * 64x64 pixels. The two readings then have exact predicted values:
+	 *
+	 *   control   64x64 at pitch 256   the whole 4096-dword window is the
+	 *                                  box -> `changed 4096/4096`, every
+	 *                                  dword 0xffffffff
+	 *   surface   64x64 at the surface's pitch 5120 (1280 dwords/row)
+	 *                                  -> rows 0..3 x cols 0..63 fall in the
+	 *                                  window -> `changed 256/4096`
+	 *
+	 * 256 is the number that says "the pipe wrote 64 columns at the
+	 * surface's own row stride", which is the only thing F4b-1 needs to
+	 * show. A reading of 4096 on the surface would mean the pitch was
+	 * ignored, and 0 would mean the draw still writes nothing.
+	 *
+	 * b559 -- AND 256 IS EXACTLY WHY THIS PARAGRAPH IS NOW WRONG ABOUT THE
+	 * BOX. "rows 0..3 x cols 0..63 fall in the window" is a correct
+	 * description of a 3.2-row window and a false one of a box: the other
+	 * 61 rows were never in the window, never sentineled, and never read.
+	 * b558's panel still showed a box while this window said `changed 0`,
+	 * and the panel was right. From b559 the window is strided, so the
+	 * surface reads `changed 4096/4096` for a full box like the control
+	 * does -- and a surface reading of 256 is now the anomaly, not the
+	 * baseline. The old number is kept here because every capture up to
+	 * b558 must still be read against it.
+	 */
+	gOP2DrawQuad = 1U;
+	if (!gOP2GPU8916Instance->drawPrepare()) {
+		gOP2DrawQuad = 0U;
+		IOLog("OP2 GPU8916 F4b: the shader or constant page could "
+		    "not be allocated - refusing the draw\n");
+		return false;
+	}
+	if (gOP2C3VbPhys == 0U || gOP2C3Verts == 0U) {
+		IOLog("OP2 GPU8916 F4b: no vertex page (phys 0x%08x %u verts) "
+		    "- nothing to draw from, refusing\n",
+		    gOP2C3VbPhys, (unsigned)gOP2C3Verts);
+		return false;
+	}
+	if (gOP2GPU8916Instance->fDrawTgtVirt == NULL) {
+		IOLog("OP2 GPU8916 F4b: the control target was not allocated - "
+		    "there is nothing to attribute a hang to, refusing\n");
+		return false;
+	}
+
+	/*
+	 * THE CONTROL FIRST, AND THE SURFACE ONLY IF IT RETIRED.
+	 *
+	 * b500 and b501 both ended in `fences 3/4` with the box untouched, and
+	 * neither could say whether the draw or the surface was at fault: the
+	 * same number means "this stream is broken" and "this memory hangs the
+	 * pipe". The control separates them for the price of one 64x64 draw
+	 * into 16 KB the driver owns.
+	 *
+	 * A wedged pipe cannot answer a second question, so when the control
+	 * does not retire the surface draw is not attempted and `changed 0`
+	 * below is NOT a statement about the surface. The log says which.
+	 */
+	/*
+	 * b559 -- THE CONTROL DECLARES ITS OWN STRIDE. Its target is 16384 bytes
+	 * at 64 dwords a row, so the gather is an identity copy and every
+	 * number this line prints is bit-for-bit what it printed before the
+	 * window became strided -- which is what makes the control a regression
+	 * test for the change rather than a second experiment.
+	 */
+	gOP2DrawStride = A306_DRAW_BOX_MAX;
+	if (!drawInto((uint32_t)gOP2GPU8916Instance->fDrawTgtPhys,
+	    (uint32_t *)gOP2GPU8916Instance->fDrawTgtVirt,
+	    A306_DRAW_TGT_BYTES / 4U, box, "control", &ctl)) {
+		return false;
+	}
+	out->ctlLanded  = ctl.landed;
+	out->ctlChanged = ctl.changed;
+	out->ctlTotal   = ctl.total;
+	out->ctlFirst   = ctl.first;
+	/*
+	 * b524 -- AND WHICH ARM THIS WAS, ON THE LINE ITSELF.
+	 *
+	 * Since b524 refuses a surface that cannot hold the box, the CONTROL
+	 * draw is the only measurement an arm produces. Until now the control
+	 * line did not say which arm it belonged to, so the arm's answer could
+	 * only be recovered by counting lines backwards from the plugin's
+	 * `arm N` -- positional attribution across two processes' interleaved
+	 * output, which is exactly how b520's 140 arm lines were misread as
+	 * "the sweep runs twice".
+	 *
+	 * This adds a field and changes nothing else: `arm 99` means the draw
+	 * was not an arm (F4b-1's own draw, gOP2FsArm false), so a stale
+	 * gOP2FsWhere from a previous sweep can never be mistaken for a live
+	 * arm. The value printed is the one the submission used.
+	 */
+	if (gOP2FsArm) {
+		IOLog("OP2 GPU8916 F4b: control into the driver's own page "
+		    "0x%08x: fences %u/4 changed %u/%u outside %u first "
+		    "0x%08x (prefill 0x%08x) ARM where %u prog %u\n",
+		    (uint32_t)gOP2GPU8916Instance->fDrawTgtPhys,
+		    ctl.landed, ctl.changed, ctl.total, ctl.outside,
+		    ctl.first, A306_DRAW_TGT_PATTERN,
+		    (unsigned)gOP2FsWhere, (unsigned)gOP2FsProg);
+	} else {
+		IOLog("OP2 GPU8916 F4b: control into the driver's own page "
+		    "0x%08x: fences %u/4 changed %u/%u outside %u first "
+		    "0x%08x (prefill 0x%08x) ARM where 99 prog 0\n",
+		    (uint32_t)gOP2GPU8916Instance->fDrawTgtPhys,
+		    ctl.landed, ctl.changed, ctl.total, ctl.outside,
+		    ctl.first, A306_DRAW_TGT_PATTERN);
+	}
+
+	if (ctl.landed != 4U) {
+		IOLog("OP2 GPU8916 F4b: NO SURFACE VERDICT -- the control draw "
+		    "did not retire (%u/4 fences) into memory this driver owns "
+		    "and the pipe has written before, so the draw itself is "
+		    "what hangs and surface %u was never tested\n",
+		    ctl.landed, id);
+		return true;
+	}
+
+	s = op2_surface_copy(id);
+	if (s == NULL) {
+		IOLog("OP2 GPU8916 F4b: no surface with id %u\n", id);
+		return false;
+	}
+	if (s->memory == NULL) {
+		IOLog("OP2 GPU8916 F4b: surface %u has no memory descriptor\n",
+		    id);
+		s->release();
+		return false;
+	}
+	phys = (uint64_t)s->memory->getPhysicalSegment(0, &segLen);
+	if (phys == 0 || phys > 0xffffffffULL) {
+		IOLog("OP2 GPU8916 F4b: surface %u phys 0x%llx is not "
+		    "reachable with a 32-bit address - refusing\n", id, phys);
+		s->release();
+		return false;
+	}
+	tgt = (uint32_t)phys;
+
+	dpr = s->bytesPerRow / 4U;
+	rows = s->height;
+	if (dpr == 0U || (uint64_t)rows * s->bytesPerRow > (uint64_t)s->allocSize) {
+		rows = (dpr != 0U) ?
+		    (uint32_t)((uint64_t)s->allocSize / s->bytesPerRow) : 0U;
+	}
+	total = rows * dpr;
+
+	kb = (uint32_t *)s->kernelAddress();
+	if (kb == NULL) {
+		IOLog("OP2 GPU8916 F4b: surface %u has no kernel mapping - "
+		    "cannot measure the result\n", id);
+		s->release();
+		return false;
+	}
+
+	/*
+	 * b511 -- the surface's own geometry. The control above ran at the
+	 * 64x64 default because its target IS 64x64 at pitch 256; this one
+	 * has to describe the surface or the fragments land at a stride the
+	 * surface does not have. The width and height stay at the box size
+	 * because that is the region the measurement window can cover; the
+	 * PITCH is what has to be true.
+	 */
+	gOP2DrawGeom.w = A306_DRAW_BOX_MAX;
+	gOP2DrawGeom.h = A306_DRAW_BOX_MAX;
+	gOP2DrawGeom.pitch = s->bytesPerRow;
+	gOP2C3Geom = &gOP2DrawGeom;
+
+	/*
+	 * b515 -- A SENTINEL IN THE MEASURED WINDOW, so each arm is its own
+	 * statement.
+	 *
+	 * b514 submitted two draws into the same box and read `changed 0` for
+	 * the second, because the first had already put 0xffffffff there and
+	 * damage is `old \ new`. That zero was then read as "the program did
+	 * not change", which happened to be true -- but it would have read the
+	 * same way if the program HAD changed and the new value happened to
+	 * match. With a sentinel that no arm can produce, `changed` is a count
+	 * of dwords this submission wrote, and nothing else.
+	 *
+	 * The window is the first box*box dwords, read LINEARLY -- that is
+	 * exactly the range drawInto compares (region = box * box), so the
+	 * sentinel covers the measurement and nothing outside it.
+	 *
+	 * b524 -- BUT ONLY IF THE SURFACE IS THAT LARGE, AND THE CHECK WAS IN
+	 * THE WRONG FUNCTION.
+	 *
+	 * The loop below assumed the surface held at least box*box dwords. It
+	 * does not follow from anything: b523's surface held 128 dwords and
+	 * the box was 64x64 = 4096, so this loop wrote 16 KB into a 512-byte
+	 * buffer. The kernel took a data abort at exactly 0x80 bytes past the
+	 * end of the mapping -- and the log says why, two lines earlier:
+	 *
+	 *   surface target holds 128 dwords, too small for a 64 box (4096)
+	 *
+	 * That refusal came from drawInto, which is called AFTER this loop. A
+	 * guard that runs after the write cannot prevent the write. The check
+	 * has to be here, against the same region drawInto compares, before
+	 * the first store -- and a surface too small is then a REFUSED
+	 * MEASUREMENT, which the verdict can read, instead of a dead kernel,
+	 * which it cannot.
+	 *
+	 * `total` is the surface's own dword count (rows * bytesPerRow/4,
+	 * clamped to allocSize above), so this is the same number drawInto
+	 * will test -- it is not a second opinion, it is the same test moved
+	 * in front of the thing it protects.
+	 */
+	region = box * box;
+	/*
+	 * b559 -- THE SENTINEL COVERS THE BOX, NOT THE FIRST box*box DWORDS.
+	 *
+	 * b515's window was the first 4096 dwords read linearly, and on this
+	 * surface that is 3.2 ROWS of 1280: the box's top four rows and none of
+	 * the other sixty. b558 showed what that costs -- `changed 0` after the
+	 * flip, and the panel still showing a box, because the sixty rows the
+	 * sentinel never reached kept the pre-flip grey. The reading was not
+	 * wrong about the four rows; it was answering a question about four
+	 * rows and being read as one about the box.
+	 *
+	 * So the footprint is strided now: box dwords per row for box rows, at
+	 * the surface's own pitch. Same 4096 dwords, the right sixty-four rows.
+	 * drawInto gathers exactly this footprint, so `changed` becomes a count
+	 * over the whole box: a full box reads 4096/4096, not 256/4096.
+	 */
+	gOP2DrawStride = (dpr != 0U) ? dpr : A306_DRAW_BOX_MAX;
+	if (gOP2FsArm && total < op2_draw_need(box)) {
+		IOLog("OP2 GPU8916 F4b: b524 surface %u (%ux%u pitch %u) holds "
+		    "%u dwords, too small for a %u box at stride %u (%u "
+		    "dwords) - the sentinel was NOT written and the draw was "
+		    "NOT submitted, refusing\n", id, s->width, s->height,
+		    s->bytesPerRow, total, box, gOP2DrawStride,
+		    op2_draw_need(box));
+		gOP2DrawStride = A306_DRAW_BOX_MAX;
+		gOP2C3Geom = &kGeom64;
+		gOP2DrawQuad = 0U;
+		s->release();
+		return false;
+	}
+
+	if (gOP2FsArm) {
+		uint32_t rr, cc;
+
+		if (gOP2StrideSaid++ == 0U) {
+			/*
+			 * Integers only: a kext has no floating point here, and
+			 * %.2f would either fail to link or fault in the printf.
+			 * The row count is printed as hundredths.
+			 */
+			IOLog("OP2 GPU8916 F4b-2b: b559 WINDOW %ux%u at stride "
+			    "%u = %u dwords from the base; b515 read %u "
+			    "LINEARLY = %u.%02u rows here\n",
+			    box, box, gOP2DrawStride, op2_draw_need(box),
+			    region,
+			    (dpr != 0U) ? (region / dpr) : 0U,
+			    (dpr != 0U) ? (((region % dpr) * 100U) / dpr) : 0U);
+		}
+		for (rr = 0; rr < box; rr++) {
+			uint32_t *row = kb + (uint64_t)rr * gOP2DrawStride;
+
+			for (cc = 0; cc < box; cc++) {
+				row[cc] = 0xa5a5a5a5U;
+			}
+		}
+		op2_flush_dcache((vm_offset_t)kb,
+		    (vm_size_t)op2_draw_need(box) * 4U);
+	}
+
+	/*
+	 * b567 -- F5 TEST 3b: TWO QUADS THAT OVERLAP.
+	 *
+	 * b566 proved the RB reads the destination and applies both factors. The
+	 * composite F5 asks for is the same mechanism with a PARTIAL overlap: two
+	 * quads, one covering the whole box and one covering only its left half,
+	 * so ONE FRAME carries three regions -- the first quad alone, the
+	 * overlap, and nothing else. If the overlap is the second quad's colour
+	 * the RB replaced it; if it is a mix, the composite is real.
+	 *
+	 * Neither a second vertex page nor a second program is needed:
+	 *
+	 *   the overlap   GRAS_SC_SCREEN_SCISSOR (0x2074) is written from
+	 *                 gOP2C3ScissorW on every draw, so the second draw is
+	 *                 clipped to x < 32 with one global -- no vertex moves,
+	 *                 and b435's "a new address" rule does not apply to a
+	 *                 scissor at all.
+	 *   the colour    mip[0] follows gOP2TexB, which drawPrepare() writes
+	 *                 from a flag, so the two draws differ by ONE DWORD in
+	 *                 the mip table -- the b565 mechanism, unchanged.
+	 *
+	 * The destination of draw 2 is draw 1's output, which is constructed here
+	 * and not inherited: the pre-fill above puts 0xa5a5a5a5 in the box, draw 1
+	 * overwrites it opaquely, and draw 2 blends into that.
+	 *
+	 * THE PREDICTION IS COMPUTED PER CHANNEL, NOT TYPED. Draw 1 is page B
+	 * (magenta, alpha 1.0). Draw 2 is page A, whose (4,8) texel is green at
+	 * alpha 0x80, so with the blend off the left half is 0x8000ff00 and with
+	 * it on it is
+	 *
+	 *   R = 0*(128/255) + 255*(127/255) = 127   (0x7f)
+	 *   G = 255*(128/255) + 0*(127/255) = 128   (0x80)
+	 *   B = 0*(128/255) + 255*(127/255) = 127   (0x7f)
+	 *
+	 * i.e. 0x??7f807f. Both RGB terms are exact -- 255 divides -- so the
+	 * RGB cannot depend on the RB's rounding; alpha's product does not, which
+	 * is why the verdict masks it. Averaging the packed DWORDS instead
+	 * (0.5*0x8000ff00 + 0.5*0xffff00ff) would have predicted 0xbf7f807f and
+	 * a wrong 0xc0ff80ff before that: a dword is four channels, not a number.
+	 *
+	 * 0x8000ff00 -- the second quad's colour -- is exactly the "last quad
+	 * wins" the test has to exclude, and it is the same green page A's texel
+	 * has in rung 1, so a boot where the second draw never lands reads as
+	 * "left half unchanged from rung 1" and not as a pass.
+	 */
+	if (gOP2Overlap) {
+		/*
+		 * Draw 1: the whole box, page B. The scissor is the box's own
+		 * width -- gOP2C3ScissorW 0 means "the target's width", which is
+		 * what every draw before this boot has used.
+		 */
+		gOP2C3ScissorW = 0U;
+		gOP2TexB = true;
+		if (!gOP2GPU8916Instance->drawPrepare()) {
+			gOP2C3ScissorW = 0U;
+			gOP2DrawStride = A306_DRAW_BOX_MAX;
+			gOP2C3Geom = &kGeom64;
+			gOP2DrawQuad = 0U;
+			s->release();
+			return false;
+		}
+		if (!drawInto(tgt, kb, total, box, "overlap A", &m)) {
+			gOP2C3ScissorW = 0U;
+			gOP2DrawStride = A306_DRAW_BOX_MAX;
+			gOP2C3Geom = &kGeom64;
+			gOP2DrawQuad = 0U;
+			s->release();
+			return false;
+		}
+		/*
+		 * Draw 2: the left half only, page A (green at alpha 0x80).
+		 * drawPrepare() runs again because mip[0] is written there --
+		 * a flag alone would be overwritten by the table load, which is
+		 * the same trap b565 hit in the other direction.
+		 */
+		gOP2C3ScissorW = A306_OVERLAP_SPLIT;
+		gOP2TexB = false;
+		if (!gOP2GPU8916Instance->drawPrepare() ||
+		    !drawInto(tgt, kb, total, box, "overlap B", &m)) {
+			gOP2C3ScissorW = 0U;
+			gOP2DrawStride = A306_DRAW_BOX_MAX;
+			gOP2C3Geom = &kGeom64;
+			gOP2DrawQuad = 0U;
+			s->release();
+			return false;
+		}
+		gOP2C3ScissorW = 0U;
+		/*
+		 * b567 -- THE THREE REGIONS OF ONE FRAME, NAMED.
+		 *
+		 * `first` is dword 0 of the box -- row 0, col 0 -- which is in
+		 * the LEFT half, so the draw line above cannot say anything
+		 * about the right half at all. The whole test is "these two
+		 * halves disagree", so both have to be printed or the verdict
+		 * would be reading one region and claiming two.
+		 *
+		 * Col 31 and col 32 are both printed because they are the two
+		 * sides of the scissor edge: if the clip is off by one the pair
+		 * is where it shows, and a single probe at col 32 would report
+		 * "the right half is magenta" for a box clipped at 33.
+		 *
+		 * Read AFTER draw 2, so the left half is draw 1's output blended
+		 * with draw 2's, which is the thing being measured.
+		 */
+		{
+			/*
+			 * Indices from `box`, not from the macro: the gather is
+			 * box dwords a row, so a caller that drew a smaller box
+			 * would make a macro-derived index read the next arm's
+			 * memory. Clamped, so the line is always four dwords of
+			 * THIS box even when the split is outside it.
+			 */
+			const uint32_t *r0 = gOP2DrawBox;
+			const uint32_t last = (box > 0U) ? (box - 1U) : 0U;
+			const uint32_t cA = (last < A306_OVERLAP_SPLIT - 1U) ?
+			    last : (A306_OVERLAP_SPLIT - 1U);
+			const uint32_t cB = (last < A306_OVERLAP_SPLIT) ?
+			    last : A306_OVERLAP_SPLIT;
+
+			IOLog("OP2 GPU8916 F4b-2b: b567 REGIONS box %u r0 "
+			    "c0=0x%08x c%u=0x%08x c%u=0x%08x c%u=0x%08x "
+			    "r%u c0=0x%08x | blend %u overlap %u\n",
+			    box, r0[0], cA, r0[cA], cB, r0[cB],
+			    last, r0[last], last,
+			    r0[(uint64_t)last * box],
+			    (unsigned)(gOP2BlendOn ? 1U : 0U),
+			    (unsigned)(gOP2Overlap ? 1U : 0U));
+		}
+		gOP2TexB = false;
+	} else if (!drawInto(tgt, kb, total, box, "surface", &m)) {
+		gOP2DrawStride = A306_DRAW_BOX_MAX;
+		gOP2C3Geom = &kGeom64;
+		gOP2DrawQuad = 0U;
+		s->release();
+		return false;
+	}
+	gOP2DrawStride = A306_DRAW_BOX_MAX;
+	gOP2C3Geom = &kGeom64;
+	gOP2DrawQuad = 0U;
+
+	out->landed  = m.landed;
+	out->box     = box;
+	out->changed = m.changed;
+	out->total   = m.total;
+	out->outside = m.outside;
+	out->first   = m.first;
+	out->minRow  = m.minRow;
+	out->maxRow  = m.maxRow;
+	out->minCol  = m.minCol;
+	out->maxCol  = m.maxCol;
+	out->us      = m.us;
+	out->phys    = phys;
+
+	/*
+	 * One line, and every number in it is one the verdict tests. It says
+	 * `fences` and NOT `ok`: b500 printed a dword called `ok` here that
+	 * meant `landed == 4` while the OP2 KMD line immediately below printed
+	 * `ok` for this function's return value, and the two disagreed on the
+	 * same submission.
+	 */
+	IOLog("OP2 GPU8916 F4b: draw id %u phys 0x%08x %ux%u pitch %u box "
+	    "%u geom %ux%u/%u fences %u/4 changed %u/%u box r%u-%u "
+	    "c%u-%u outside %u first 0x%08x %u us\n",
+	    id, tgt, s->width, s->height, s->bytesPerRow, box,
+	    gOP2DrawGeom.w, gOP2DrawGeom.h, gOP2DrawGeom.pitch, m.landed,
+	    m.changed, m.total,
+	    m.minRow, m.maxRow, m.minCol, m.maxCol, m.outside, m.first, m.us);
+
+	s->release();
+	return true;
+}
 void
 OP2GPU8916::stop(IOService *provider)
 {

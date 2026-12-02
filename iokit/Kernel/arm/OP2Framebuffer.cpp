@@ -27,6 +27,7 @@
  */
 #include "OP2Surface.h"
 #include "OP2GPU.h"
+#include "OP2AGX.h"
 #include "op2_rpm.h"
 
 #if defined(ARM64_BOARD_CONFIG_MSM8994) || defined(ARM64_BOARD_CONFIG_MSM8916)
@@ -158,8 +159,73 @@ static const char *op2_fb_pipe_name = "none";
 /* The active pipe's CTL_FLUSH bit; op2_fb_kick_panel is defined before the
  * AppleCLCD class, so it cannot read the member directly. */
 static uint32_t op2_fb_flush_bit = 0;
+/* b512: one-shot so the flush value reaches the log exactly once per boot
+ * rather than once per kick (106 kicks in b511). */
+static uint32_t op2_fb_flush_log = 0;
+/* b512: the panel readout instrument -- see op2_fb_draw_bands(). */
+static uint32_t op2_fb_bands = 0;
+static uint64_t op2_fb_bands_drawn = 0;
+static void op2_fb_draw_bands(uintptr_t dst, uint32_t w, uint32_t h,
+    uint32_t rowBytes);
 static uint32_t op2_fb_last_shown = 0;    /* mirror of present()'s sLastShown */
 static uint64_t op2_fb_last_direct_phys = 0; /* physical address of presented surface */
+
+/*
+ * Rung F3 reads this from OP2Surface.cpp: a surface-create log that says
+ * "scanout 1" is a surface the panel is already reading, which distinguishes
+ * the compositor's target from an offscreen render without correlating two
+ * log lines by hand. A function rather than an extern variable so the writer
+ * above stays private.
+ */
+uint64_t
+op2_fb_scanout_phys(void)
+{
+	return op2_fb_last_direct_phys;
+}
+
+/* b476: when userland last swapped, so the vsync timer can tell "no new frame
+ * yet" from "nothing has been submitted for ten seconds". */
+static uint64_t op2_fb_last_swap_abs = 0;
+/*
+ * b477: the two instruments the 60 s timeline calls, declared here because both
+ * are defined far below -- the census next to presentClientScan, because it
+ * reads the same surface table, and the ASCII dump next to the copy path,
+ * because it reads fPixels. The timer is defined between them.
+ *
+ * op2_fb_census_n is DEFINED here, not just declared: this is a .cpp, where a
+ * bare `static uint32_t x;` is a definition, so a second one below would be a
+ * redefinition rather than a tentative definition.
+ */
+static uint32_t op2_fb_census_n = 0;
+static void op2_fb_census(void);
+extern "C" void op2_fb_ascii_panel(const char *tag);
+/*
+ * b476: the MDP5 blocks, kept so the inventory can be printed a SECOND time
+ * late in the boot. The comment above is the reason: start()'s own lines are
+ * overwritten by the ramoops ring before the boot finishes, and the inventory
+ * is the one thing in this file that has to survive to the captured log.
+ */
+static volatile uint32_t *op2_fb_p_rgb0 = NULL;
+static volatile uint32_t *op2_fb_p_vig0 = NULL;
+static volatile uint32_t *op2_fb_p_dma0 = NULL;
+static volatile uint32_t *op2_fb_p_lm0  = NULL;
+/*
+ * b512: the blocks that decide what actually reaches the panel, none of which
+ * this driver has ever read.
+ *
+ *  - lm0lo is the page this file used to call LM0 (mdp + 0x43000). The mdp5
+ *    hardware catalog puts the layer mixers at { 0x44000, 0x45000 }, so LM0 is
+ *    mdp + 0x44000 = 0x1a45000 and the old base read a page of nothing. That is
+ *    why every `b476 lm0` dump in this project is all zeros: it was reading a
+ *    hole, so the mixer has never actually been observed. Both are dumped, so
+ *    the diff between them is the proof of which is which.
+ *  - dspp0 and intf1 are the two blocks between the mixer and the DSI, and the
+ *    DSI is the block that decides video vs command mode.
+ */
+static volatile uint32_t *op2_fb_p_lm0lo = NULL;
+static volatile uint32_t *op2_fb_p_dspp0 = NULL;
+static volatile uint32_t *op2_fb_p_intf1 = NULL;
+static volatile uint32_t *op2_fb_p_dsi0  = NULL;
 /*
  * Copy-path telemetry.
  *
@@ -218,10 +284,70 @@ static uint64_t op2_fb_swap_count;
 static uint64_t op2_fb_present_no_target;
 static uint8_t op2_fb_last_rec[0x278];    /* last swap record, for deadline dump */
 static uint32_t op2_fb_last_nz = 0;       /* its sampled content */
+/* b477: the denominator of op2_fb_last_nz -- see op2_fb_sample_total(). */
+static uint32_t op2_fb_last_nz_total = 0;
 static uint32_t op2_fb_last_cx0 = 0, op2_fb_last_cx1 = 0;   /* content extent */
 static uint32_t op2_fb_last_cy0 = 0, op2_fb_last_cy1 = 0;
 static uint32_t op2_fb_last_cw = 0;       /* surface width it was measured in */
 static uint64_t op2_fb_last_pc = 0;
+
+/*
+ * b512: the panel is the only instrument that reads the SCANOUT path, and the
+ * only reader of the panel is a human. Every memory-side measurement this
+ * project owns -- panel_nz, dst_nz, bbox, the ASCII dumps -- reads the buffer
+ * we WROTE, not the buffer the pipe READ. They agreed with each other for
+ * eleven boots while the panel showed dashes, because they were all answering
+ * the same question. This writes the question the panel can answer.
+ *
+ * The pattern is three full-width horizontal bands and nothing else:
+ *
+ *   - if the pipe latched our 32bpp / 1920-byte-row configuration, the panel
+ *     shows three horizontal bands -- red, green, blue, top to bottom;
+ *   - if it did not latch and is still scanning LK's 24bpp / 1440-byte-row
+ *     frame, each row advances 1440 bytes while the content advances 1920, so
+ *     every band shears down-and-left by 480 bytes = 120 px per row, and three
+ *     horizontal bands become three diagonal stripes. Over 854 rows the drift
+ *     is 410 KB, so they repeat and wrap.
+ *
+ * Horizontal vs diagonal cannot be confused, and neither shape can be produced
+ * by the other hypothesis. The colours are full-width and saturated so that a
+ * wrong channel order still reads as a band: geometry is what is measured here,
+ * not colour. Deliberately, all three colours survive a 24bpp misread with
+ * their hue intact (00 FF 00 00 -> green, FF 00 00 00 -> blue, 00 00 FF 00 ->
+ * red under both 32bpp BGRA and 24bpp BGR), so a hue change cannot masquerade
+ * as a stride change.
+ *
+ * Called AFTER the copy, so it is what the pipe reads on every frame and the
+ * copy cannot erase it. Cost: 3 x w x 54 stores per frame, against the copy's
+ * own w x h, i.e. about 19% of the work already being done at 15 Hz.
+ */
+static void
+op2_fb_draw_bands(uintptr_t dst, uint32_t w, uint32_t h, uint32_t rowBytes)
+{
+	uint8_t *base = (uint8_t *)dst;
+	if (base == NULL || w == 0 || h < 162 || rowBytes < (uint64_t)w * 4) {
+		return;
+	}
+	static const uint32_t colour[3] = { 0x00FF0000u, 0x0000FF00u, 0x000000FFu };
+	uint32_t top[3];
+	top[0] = 0;
+	top[1] = h / 2 - 27;
+	top[2] = h - 54;
+	for (uint32_t b = 0; b < 3; b++) {
+		uint32_t y0 = top[b];
+		uint32_t y1 = top[b] + 54;
+		if (y1 > h) {
+			y1 = h;
+		}
+		for (uint32_t y = y0; y < y1; y++) {
+			uint32_t *row = (uint32_t *)(base + (uint64_t)y * rowBytes);
+			for (uint32_t x = 0; x < w; x++) {
+				row[x] = colour[b];
+			}
+		}
+	}
+	op2_fb_bands_drawn++;
+}
 
 static void
 op2_fb_kick_panel(volatile uint32_t *ctl)
@@ -249,20 +375,45 @@ op2_fb_kick_panel(volatile uint32_t *ctl)
 
 	__asm__ volatile("dsb sy" ::: "memory");
 	/*
-	 * CTL_FLUSH. This used to be the constant 0x00020041, i.e. VIG0 (bit 0)
-	 * | LM0 (bit 6) | CTL (bit 17). That only works when the active pipe
-	 * happens to be VIG0: on MSM8916 LK may leave RGB0 or DMA0 scanning, and
-	 * flushing a pipe bit that does not belong to the active pipe means the
-	 * SRC0/size/stride writes above never latch -- the pipe keeps its old
-	 * configuration and the panel shows a stride-mismatched smear.
+	 * CTL_FLUSH.
 	 *
-	 * Use the pipe's own flush bit instead, keeping the LM and CTL bits.
+	 * History: this was the constant 0x00020041 -- VIG0 (bit 0) | LM0 (bit 6)
+	 * | CTL (bit 17) -- which only latches anything when the active pipe is
+	 * VIG0. It was then changed to index a per-pipe table, `0x00020040 |
+	 * flushBit`, with the table
+	 *
+	 *     VIG0 -> 1u << 0     RGB0 -> 1u << 3     DMA0 -> 1u << 6
+	 *
+	 * and that table contradicts itself: DMA0's bit is LM0's bit. Whatever
+	 * the real layout is, it cannot both put LM0 at 6 and DMA0 at 6, so at
+	 * least one of those entries is wrong -- and the entry that matters here
+	 * is RGB0's. If the layout runs VIG0,VIG1,RGB0,RGB1,DMA0,DMA1 then RGB0
+	 * is bit 2 and `1u << 3` flushes RGB1 instead: the SRC0/SRC0_STRIDE/
+	 * FORMAT writes below never latch, the pipe keeps scanning LK's frame
+	 * forever, and the panel shows a sheared version of a buffer we are not
+	 * even looking at. That is precisely the "stride-mismatched smear" this
+	 * comment block was originally about -- and it is why a picture that is
+	 * provably correct in memory (panel_nz, dst_nz, bbox all agree) can be
+	 * wrong on the panel.
+	 *
+	 * The reason the error survived: VIG0 is the only pipe the MSM8994 path
+	 * ever ran, and bit 0 is VIG0 under any ordering. A field that has only
+	 * ever held one value is unexercised.
+	 *
+	 * So do not index the table. MSM8916's hardware catalog declares
+	 * `.flush_hw_mask = 0xffffffff`, i.e. every flush bit is real, so
+	 * flushing all of them is sanctioned by the hardware description; a
+	 * flush bit for a block that is not in this CTL's pipeline is a no-op.
+	 * Bits 0..17 cover every pipe (VIG0..DMA1), every layer mixer, the
+	 * DSPPs, the cursors and CTL itself; nothing above 17 is defined.
 	 */
-	uint32_t flushBit = 0x1u;   /* VIG0, the MSM8994 default */
-	if (op2_fb_flush_bit != 0) {
-		flushBit = op2_fb_flush_bit;
+	ctl[0x18 / 4] = 0x0003FFFFu;
+	if (op2_fb_flush_log == 0) {
+		op2_fb_flush_log = 1;
+		IOLog("OP2 FB: b512 CTL_FLUSH=0x%08x (all blocks; pipe was %s, "
+		    "table entry 0x%x NOT used)\n", 0x0003FFFFu, op2_fb_pipe_name,
+		    op2_fb_flush_bit);
 	}
-	ctl[0x18 / 4] = 0x00020040u | flushBit;
 	__asm__ volatile("dsb sy" ::: "memory");
 	ctl[0x1c / 4] = 1;                       /* CTL0_START: kick DSI command-mode transfer */
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -326,15 +477,24 @@ AGXAccelerator::newUserClient(task_t owningTask, void *securityID,
 #else
 	/*
 	 * MSM8916: OP2GPU.cpp is MSM8994-only, so there is no Adreno driver in
-	 * this build for the accelerator to forward to. Refuse the client
-	 * instead of pretending to have a GPU -- QuartzCore then stays on the
-	 * CPU renderer, which is exactly what AppleCLCD composites.
+	 * this build for the accelerator to forward to.
+	 *
+	 * This used to return kIOReturnNotReady, which is why no Metal driver
+	 * ever talked to this kernel: the service existed, the name matched,
+	 * and every attempt to open it was refused at the door. The log proved
+	 * it -- b483 published the accelerator and recorded zero selector
+	 * calls, because the client never opened.
+	 *
+	 * The stub client answers the KMD contract without touching hardware,
+	 * so the driver keeps talking and names what it wants next. If it
+	 * cannot be created the old refusal stands.
 	 */
-	(void)owningTask;
-	(void)securityID;
-	(void)type;
-	(void)properties;
-	(void)handler;
+	IOUserClient *uc = op2_agx_user_client(this, owningTask, securityID,
+	    type, properties);
+	if (uc != NULL) {
+		*handler = uc;
+		return kIOReturnSuccess;
+	}
 #endif
 	return kIOReturnNotReady;
 }
@@ -443,6 +603,19 @@ public:
 	uint64_t            fFlipPhys;
 	void flipAndKick(void);
 
+	/*
+	 * b476: a present with no swap behind it.
+	 *
+	 * b476 measured swap=2 begin=2 end_ok=2 for a whole boot, with 1830 vsync
+	 * notifications delivered to clients that never asked for a third frame.
+	 * present() only ever runs when a swap arrives, so the GPU-less "show the
+	 * fullest client surface" policy -- which is the only thing that can put a
+	 * UI on this panel -- has never once executed. fForceScan makes a
+	 * synthetic present skip the "re-show the last surface" fallback and go
+	 * straight to the scan.
+	 */
+	bool                fForceScan;
+	void presentClientScan(uint64_t idleTicks);
 	static void presentNowFired(OSObject *owner, IOTimerEventSource *sender);
 	void presentPending(void);
 
@@ -824,6 +997,90 @@ op2_cpu_boost(void)
 	    vlevel, sts, waited, mux, glb[0x54 / 4], mhz);
 }
 
+/*
+ * b476: dump an MDP5 register block as hex, eight dwords a line.
+ *
+ * Why read rather than recall: on this board the working pipe is RGB0 and LK
+ * configured it, so RGB0's live registers are the only authoritative template
+ * for what an MDP5 pipe on MSM8916 needs -- FORMAT, UNPACK_PATTERN, OPMODE,
+ * DST_FORMAT, and the LM0 stage map are all values nothing in this file ever
+ * writes, and every one of them is required to bring up a second pipe. VIG0 is
+ * the pipe that carries the QSEED phase-step downscaler and it is idle with
+ * SRC0 = 0, so bringing it up means copying RGB0's shape. Two boots of guessing
+ * against one boot of reading is not a trade worth making.
+ *
+ * dwords is always a multiple of 8, so no line is partly out of range; the
+ * whole block is inside the 0x1000 mapping either way.
+ */
+static void
+op2_fb_dump_block(const char *tag, volatile uint32_t *p, uint32_t off,
+    uint32_t dwords)
+{
+	if (p == NULL) {
+		IOLog("OP2 FB: b476 %s unmapped\n", tag);
+		return;
+	}
+	for (uint32_t i = 0; i < dwords; i += 8) {
+		uint32_t b = off + i * 4;
+		IOLog("OP2 FB: b476 %s +%03x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		    tag, b,
+		    p[(b + 0x00) / 4], p[(b + 0x04) / 4], p[(b + 0x08) / 4],
+		    p[(b + 0x0c) / 4], p[(b + 0x10) / 4], p[(b + 0x14) / 4],
+		    p[(b + 0x18) / 4], p[(b + 0x1c) / 4]);
+	}
+}
+
+/*
+ * b476: the whole display-hardware inventory, in one place so it can be
+ * printed twice -- once at boot with LK's values, and once at the first swap
+ * with our own, which is the copy that survives the ramoops ring.
+ */
+static void
+op2_fb_dump_mdp(const char *when, volatile uint32_t *ctl, volatile uint32_t *pp,
+    bool hasScaler, uint32_t flushBit)
+{
+	IOLog("OP2 FB: b476 mdp %s active=%s scaler=%d flush=0x%x\n",
+	    when, op2_fb_pipe_name, hasScaler ? 1 : 0, flushBit);
+	op2_fb_dump_block("rgb0", op2_fb_p_rgb0, 0x00, 0x40);
+	op2_fb_dump_block("rgb0", op2_fb_p_rgb0, 0x200, 0x20);
+	op2_fb_dump_block("vig0", op2_fb_p_vig0, 0x00, 0x40);
+	op2_fb_dump_block("vig0", op2_fb_p_vig0, 0x200, 0x20);
+	op2_fb_dump_block("dma0", op2_fb_p_dma0, 0x00, 0x20);
+	op2_fb_dump_block("ctl0", ctl, 0x00, 0x40);
+	/*
+	 * b512: CTL1 and CTL2 share CTL0's page -- the catalog gives
+	 * .ctl.base = {0x1000, 0x1200, 0x1400}, so they are +0x200 and +0x400
+	 * from the same mapping. Dumped because "which CTL drives INTF1/DSI" is
+	 * a question this file has never answered, and an earlier session left
+	 * it open as "likely CTL1 (0x1a03000)" -- a guess that the catalog
+	 * rules out, since 0x1a03000 is not a CTL base at all.
+	 */
+	op2_fb_dump_block("ctl1", ctl + 0x200 / 4, 0x00, 0x20);
+	op2_fb_dump_block("ctl2", ctl + 0x400 / 4, 0x00, 0x20);
+	op2_fb_dump_block("lm0", op2_fb_p_lm0, 0x00, 0x40);
+	op2_fb_dump_block("lm0lo", op2_fb_p_lm0lo, 0x00, 0x40);
+	op2_fb_dump_block("dspp0", op2_fb_p_dspp0, 0x00, 0x20);
+	op2_fb_dump_block("intf1", op2_fb_p_intf1, 0x00, 0x20);
+	op2_fb_dump_block("dsi0", op2_fb_p_dsi0, 0x00, 0x20);
+	op2_fb_dump_block("pp0", pp, 0x00, 0x20);
+	/*
+	 * b512: two comparisons, not field decodes. Which CTL is live is "which
+	 * of the three has a non-zero LAYER_0"; which page is the mixer is
+	 * "which of lm0 / lm0lo is not all zero". Both are zero/non-zero
+	 * questions, so neither depends on knowing a bit layout -- which is the
+	 * only way this file has ever got a register question wrong.
+	 */
+	{
+		uint32_t c0 = ctl[0x00 / 4];
+		uint32_t c1 = ctl[0x200 / 4];
+		uint32_t c2 = ctl[0x400 / 4];
+		uint32_t l0 = (op2_fb_p_lm0 != NULL) ? op2_fb_p_lm0[0x00 / 4] : 0;
+		uint32_t ll = (op2_fb_p_lm0lo != NULL) ? op2_fb_p_lm0lo[0x00 / 4] : 0;
+		IOLog("OP2 FB: b512 layer0 ctl0=0x%08x ctl1=0x%08x ctl2=0x%08x "
+		    "| lm0@45000=0x%08x lm0lo@44000=0x%08x\n", c0, c1, c2, l0, ll);
+	}
+}
+
 bool
 AppleCLCD::start(IOService *provider)
 {
@@ -1092,9 +1349,24 @@ AppleCLCD::start(IOService *provider)
 			volatile uint32_t *vig0 = (volatile uint32_t *)ml_io_map(0x1a05000, 0x1000);
 			volatile uint32_t *rgb0 = (volatile uint32_t *)ml_io_map(0x1a15000, 0x1000);
 			volatile uint32_t *dma0 = (volatile uint32_t *)ml_io_map(0x1a25000, 0x1000);
+			/*
+			 * b512: LM0 is mdp+0x44000. The catalog for this MDP5 family
+			 * (msm8917, the same layout) gives .lm.base = {0x44000,
+			 * 0x45000} alongside .ctl.base = {0x1000,0x1200,0x1400},
+			 * .pipe_rgb.base = {0x14000,...}, .pipe_dma.base =
+			 * {0x24000} and .pp.base = {0x70000} -- four of which
+			 * already match this file exactly, which is what makes the
+			 * fifth authoritative rather than a guess.
+			 */
+			volatile uint32_t *lm0 = (volatile uint32_t *)ml_io_map(0x1a45000, 0x1000);
+			volatile uint32_t *lm0lo = (volatile uint32_t *)ml_io_map(0x1a44000, 0x1000);
 			fMdpCtl = (volatile uint32_t *)ml_io_map(0x1a02000, 0x1000);
 			fMdpPP = (volatile uint32_t *)ml_io_map(0x1a71000, 0x1000);
 			fDsi0 = (volatile uint32_t *)ml_io_map(0x1a98000, 0x1000);
+			op2_fb_p_dspp0 = (volatile uint32_t *)ml_io_map(0x1a55000, 0x1000);
+			op2_fb_p_intf1 = (volatile uint32_t *)ml_io_map(0x1a6b800, 0x1000);
+			op2_fb_p_lm0lo = lm0lo;
+			op2_fb_p_dsi0  = fDsi0;
 
 			/*
 			 * Which pipe did LK leave scanning out? SRC0 is at +0x14 and
@@ -1132,6 +1404,33 @@ AppleCLCD::start(IOService *provider)
 					IOLog("OP2 FB: msm8916 active pipe is %s\n", pipes[i].name);
 				}
 			}
+
+			/*
+			 * b476: inventory the display hardware BEFORE this file writes
+			 * anything to it, so what is read is LK's configuration and not
+			 * our own. Three facts are established here and none of them can
+			 * be recalled:
+			 *
+			 *  - which pipe LK left running, and whether it is the one that
+			 *    carries the scaler (RGB0 has none; VIG0 does);
+			 *  - the running pipe's complete configuration, which is the
+			 *    template a second pipe must copy in order to compose --
+			 *    FORMAT, UNPACK_PATTERN, OPMODE and DST_FORMAT are values
+			 *    nothing in this file writes, and all of them are needed;
+			 *  - CTL0's layer-stage map and LM0's geometry, which say whether
+			 *    a second stage is wired to the mixer at all.
+			 *
+			 * Read-only: no register is written in this block.
+			 */
+			IOLog("OP2 FB: b476 pipes rgb0=%d vig0=%d dma0=%d active=%s scaler=%d flush=0x%x\n",
+			    (rgb0 != NULL) ? 1 : 0, (vig0 != NULL) ? 1 : 0,
+			    (dma0 != NULL) ? 1 : 0, op2_fb_pipe_name,
+			    fPipeHasScaler ? 1 : 0, fPipeFlushBit);
+			op2_fb_p_rgb0 = rgb0;
+			op2_fb_p_vig0 = vig0;
+			op2_fb_p_dma0 = dma0;
+			op2_fb_p_lm0  = lm0;
+			op2_fb_dump_mdp("lk", fMdpCtl, fMdpPP, fPipeHasScaler, fPipeFlushBit);
 
 			if (fActivePipe != NULL) {
 				/*
@@ -1220,6 +1519,21 @@ AppleCLCD::start(IOService *provider)
 		PE_parse_boot_argn("op2fb_rot180", &rot, sizeof(rot));
 		fRotate180 = (rot != 0);
 	}
+	{
+		/*
+		 * b512: the panel readout. Off by default: it overwrites the
+		 * splash and paints over every composited frame, so it is a
+		 * deliberate per-run instrument, not a behaviour change.
+		 */
+		uint32_t bd = 0;
+		PE_parse_boot_argn("op2fb_bands", &bd, sizeof(bd));
+		op2_fb_bands = (bd != 0) ? 1 : 0;
+		if (op2_fb_bands != 0) {
+			IOLog("OP2 FB: b512 bands ON -- three horizontal bands, "
+			    "red/green/blue at rows 0/%u/%u of %u\n",
+			    fHeight / 2 - 27, fHeight - 54, fHeight);
+		}
+	}
 	fVsync->setTimeoutUS(OP2_FB_VSYNC_US);
 
 	IOLog("OP2 FB: fPixels=0x%lx fPhys=0x%llx %ux%u stride=%u\n",
@@ -1301,6 +1615,7 @@ AppleCLCD::start(IOService *provider)
 	fEarlyCopy = false;
 	fEarlyRejected = false;
 	fFlipPending = false;
+	fForceScan = false;
 	{
 		uint32_t db = 1;   /* 2026-11-17: back on. Only panel-sized surfaces use the carveout now (OP2Surface), so slot 1 is free; single-buffered copies write the buffer the DSI is reading (flashes). op2fb_double=0 turns it off. */
 		PE_parse_boot_argn("op2fb_double", &db, sizeof(db));
@@ -1354,26 +1669,76 @@ AppleCLCD::start(IOService *provider)
 	 * Phase 1 Metal Bring-Up: Publish IOAcceleratorES service.
 	 * CoreAnimation and Metal.framework discover graphics accelerators via
 	 * IOServiceMatching("IOAcceleratorES") and IOServiceMatching("AGXAccelerator").
-	 * When boot-arg metal=N is present (e.g. metal=1, metal=2), we set
-	 * MetalPluginName and MetalPluginClassName so userland loads OP2Metal.bundle.
 	 * By default (metal=0), no accelerator is published so CoreAnimation uses
 	 * its native, fully-functional CPU software rasterizer.
+	 *
+	 * The two names below are not a guess: Metal.framework's loader reads
+	 * exactly these two properties off this service and nothing else
+	 * (0x182fd84d4 in the dyld cache -- IORegistryEntryCreateCFProperty for
+	 * "MetalPluginName" and "MetalPluginClassName", then
+	 * /System/Library/Extensions/<name>.bundle, then
+	 * [[cls alloc] initWithAcceleratorPort:svc]).
+	 *
+	 * metal=1  AGXMetalA8 / AGXPrincipalDevice
+	 *          Apple's A8 driver. It is real code for the wrong silicon: it
+	 *          proves the door opens (b485: backboardd opened our user client
+	 *          and called selectors 7 and 2) and cannot draw. Note that
+	 *          AGXPrincipalDevice is a class that REFUSES -- its only method
+	 *          logs "Attempting to load Metal bundle via AGXPrincipalDevice is
+	 *          not supported!" and returns nil -- so this level can never
+	 *          produce a device. The class that would is AGXA8Device.
+	 *
+	 * metal=2  OP2Metal, NO class property
+	 *          The loader's -[NSBundle classNamed:] branch is skipped
+	 *          entirely and it goes straight to -principalClass, which reads
+	 *          NSPrincipalClass out of the plist. b486 showed why this
+	 *          matters: with the class property set, the bundle loaded and
+	 *          +load ran, but neither classNamed: nor principalClass returned
+	 *          a class, so the initialiser was never called. Removing one of
+	 *          the two lookups tests which one is lying.
+	 *
+	 * metal=3  OP2Metal / OP2MetalDevice
+	 *          Both properties, i.e. the classNamed: branch. Kept so the two
+	 *          paths can be compared without rebuilding the rootfs.
 	 */
 	uint32_t metal = 0;
 	PE_parse_boot_argn("metal", &metal, sizeof(metal));
 	if (metal > 0) {
+		const char *pluginName = (metal >= 2) ? "OP2Metal" : "AGXMetalA8";
+		const char *pluginClass = (metal >= 3) ? "OP2MetalDevice" :
+		    (metal == 2 ? NULL : "AGXPrincipalDevice");
+
 		AGXAccelerator *accelerator = OSTypeAlloc(AGXAccelerator);
 		if (accelerator != NULL) {
 			if (accelerator->init() && accelerator->attach(this)) {
 				accelerator->setName("sgx");
-				accelerator->setProperty("MetalPluginName", "OP2Metal");
-				accelerator->setProperty("MetalPluginClassName", "OP2MetalDevice");
-				accelerator->setProperty("IOGLBundleName", "OP2Metal");
-				accelerator->setProperty("IOGLPluginName", "OP2Metal");
-				accelerator->setProperty("IOGLESBundleName", "AGXGLDriver");
-				accelerator->setProperty("IOGLESMetalBundleName", "AGXGLDriver");
-				IOLog("OP2 FB: metal=%u: published IOAcceleratorES/AGXAccelerator naming OP2Metal\n", metal);
-				accelerator->setProperty(kIOUserClientClassKey, "OP2GPUUserClient");
+				accelerator->setProperty("MetalPluginName",
+				    pluginName);
+				if (pluginClass != NULL) {
+					accelerator->setProperty(
+					    "MetalPluginClassName", pluginClass);
+				}
+				/*
+				 * The GL names stay on Apple's driver at every
+				 * level. Only the Metal path is the experiment;
+				 * pointing IOGLESBundleName at a bundle with no
+				 * GL entry points would break a path that
+				 * currently works.
+				 */
+				accelerator->setProperty("IOGLBundleName",
+				    "AGXMetalA8");
+				accelerator->setProperty("IOGLPluginName",
+				    "AGXMetalA8");
+				accelerator->setProperty("IOGLESBundleName",
+				    "AGXGLDriver");
+				accelerator->setProperty("IOGLESMetalBundleName",
+				    "AGXMetalA8");
+				IOLog("OP2 FB: metal=%u: published AGXAccelerator "
+				    "naming %s/%s\n", metal, pluginName,
+				    pluginClass != NULL ? pluginClass :
+				    "(principalClass)");
+				accelerator->setProperty(kIOUserClientClassKey,
+				    "OP2AGXUserClient");
 				accelerator->registerService();
 			}
 			accelerator->release();
@@ -1448,10 +1813,23 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		 */
 		uint32_t tl_active = (op2_fb_instance->fActivePipe != NULL) ?
 		    op2_fb_instance->fActivePipe[0x14 / 4] : 0;
-		IOLog("OP2 FB TL min%llu: presents=%llu kicks=%llu shown=%u panel_nz=%u "
-		    "surface_nz=%u active=0x%08x direct=0x%llx fphys=0x%llx off=%d\n",
+		/*
+		 * b477: panel_nz is printed WITH its denominator.
+		 *
+		 * The loop above stops at whichever comes first -- the 2000-sample
+		 * cap or the end of the buffer -- and on a 480x854 panel stepping
+		 * by 997 the buffer runs out after 412 samples, so the cap never
+		 * binds and `panel_nz=410` means 410 of 412, i.e. 99.5% of the
+		 * panel is non-black, not the 20% it looks like against a cap of
+		 * 2000. A count whose denominator lives in another file is a
+		 * count that gets misread, so print both.
+		 */
+		IOLog("OP2 FB TL min%llu: presents=%llu kicks=%llu shown=%u "
+		    "panel_nz=%u/%u surface_nz=%u/%u active=0x%08x direct=0x%llx "
+		    "fphys=0x%llx off=%d\n",
 		    count / 3600, op2_fb_present_count, op2_fb_kick_count,
-		    op2_fb_last_shown, tl_nz, op2_fb_last_nz, tl_active,
+		    op2_fb_last_shown, tl_nz, tl_n, op2_fb_last_nz,
+		    op2_fb_last_nz_total, tl_active,
 		    op2_fb_last_direct_phys, op2_fb_instance->fPhys,
 		    (int)op2_fb_instance->fPowerOff);
 		/*
@@ -1507,6 +1885,34 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		IOLog("OP2 FB SRC: src_nz_at_copy=%u (cap 200) dst_nz=%u panel_nz=%u "
 		    "surface_nz=%u\n", op2_fb_dbg_src_nz, op2_fb_dbg_dst_nz, tl_nz,
 		    op2_fb_last_nz);
+		/*
+		 * b477: the surface census, once a minute for the whole boot.
+		 *
+		 * b476 ran its census four times inside the first forty seconds
+		 * and found one surface -- the boot logo -- because that is what
+		 * exists at forty seconds. The home screen arrives around minute
+		 * five, by which time the samples were spent. A measurement
+		 * window shorter than the event it waits for cannot report the
+		 * event.
+		 *
+		 * The question this boot answers: does a SECOND surface with
+		 * content exist under the home screen? A surface with nz over
+		 * ~1000 that is not the presented one is a wallpaper that
+		 * exists and is never composed -- a display-driver job. Only the
+		 * presented surface having content means SpringBoard is not
+		 * drawing a wallpaper at all, and the lever is elsewhere.
+		 */
+		op2_fb_census();
+		/*
+		 * Every other minute, photograph the panel as ASCII. The census
+		 * says what is in memory; this says what is on the glass, and
+		 * the two disagreeing is itself the finding -- a surface with
+		 * thousands of nonzero pixels and a blank photo is the copy
+		 * path, not the content.
+		 */
+		if ((op2_fb_census_n % 2) == 0) {
+			op2_fb_ascii_panel("min");
+		}
 		/*
 		 * Panel geometry. Three boots went by without a single log line
 		 * saying how big the scanout buffer actually is, which is why
@@ -1585,6 +1991,22 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	sender->setTimeoutUS(OP2_FB_VSYNC_US);
 	if (flush) {
 		fb->presentPending();   /* safety net; SwapEnd normally presents at once */
+	}
+
+	/*
+	 * b476: nobody is swapping, so nothing is presenting.
+	 *
+	 * Every 10 s, if no swap has arrived for 5 s, run the client-surface scan
+	 * and present what it finds. The 5 s floor is well clear of a real frame
+	 * interval at any rate this device can run, so a swap in progress is never
+	 * pre-empted; and the flush above already returns early when fDirty is
+	 * clear, which is the same condition.
+	 */
+	if (fb->fClientUI && (count % 600) == 0 && !flush) {
+		uint64_t idle = now - op2_fb_last_swap_abs;
+		if (op2_fb_last_swap_abs != 0 && idle > (5ULL * 19200000ULL)) {
+			fb->presentClientScan(idle);
+		}
 	}
 }
 
@@ -1782,6 +2204,27 @@ op2_fb_sample_nz(OP2Surface *s, uint32_t cap)
 }
 
 /*
+ * How many pixels op2_fb_sample_nz() visits for this surface -- the
+ * denominator of every nz reading.
+ *
+ * A count without its denominator is a count that gets misread, and both of
+ * this project's nz numbers were. `nz~5001` on a 1242x2208 surface was the
+ * CAP (5000) plus one, i.e. "at least 11.6%", not 5,001 pixels of content; and
+ * `panel_nz=410` looked like 20% of a 2,000-sample cap until the stride was
+ * recomputed and it turned out to be 410 of 412 -- 99.5%. The two errors point
+ * in opposite directions, which is why the fraction, not the count, is what
+ * the log now prints.
+ */
+static uint32_t
+op2_fb_sample_total(OP2Surface *s)
+{
+	if (s == NULL) {
+		return 0;
+	}
+	return ((s->height + 7) / 8) * ((s->width + 7) / 8);
+}
+
+/*
  * Bottom-half non-zero sample (rows height/2..height, every 8th pixel).
  * Catches the "bottom half flashes black" frame: top half rendered, bottom
  * half still zeros because the GPU had not finished when we scanned out.
@@ -1819,6 +2262,113 @@ op2_fb_sample_nz_bottom(OP2Surface *s, uint32_t cap)
 static uint64_t op2_fb_direct_cur;   /* pipe SRC0 set by direct scanout, 0 = copy mode */
 
 /*
+ * b476: report every layer the swap record names, not only the one present()
+ * picks.
+ *
+ * present() takes the FIRST enabled layer with a usable surface id and drops
+ * the rest. Userland sends mask 0x80000007 -- three layers enabled -- and one
+ * surface reaches the glass. That is the whole reason there is no wallpaper
+ * under the UI and no status bar over it, and it is invisible from the log
+ * because layers 1 and 2 have never been printed once.
+ *
+ * Fires on the first eight swaps and whenever the (mask, ids) signature
+ * changes, because a wallpaper appearing is exactly such a change and it is
+ * the event worth capturing. Bounded at 40 dumps: the ramoops window is
+ * 256 KB and shared with the kernel console, which is also the panel.
+ *
+ * The sampler clobbers its own extent statics; present() re-measures and
+ * re-snapshots them immediately after its own call, so the digitizer's view of
+ * the boot splash is unaffected.
+ */
+static void
+op2_fb_dump_layers(const uint8_t *rec, uint64_t swapId)
+{
+	uint32_t mask = get32(rec, 0xc8);
+	if (mask == 0) {
+		mask = get32(rec, 0x104);
+	}
+
+	uint32_t sig = mask;
+	for (uint32_t l = 0; l < 3; l++) {
+		uint32_t a = get32(rec, 0x44 + 4 * l);
+		uint32_t b = get32(rec, 0x54 + 4 * l);
+		sig = sig * 31u + (a != 0 ? a : b) * 7u + (a != 0 ? 1u : 0u);
+	}
+
+	static uint32_t sLastSig = 0xffffffffu;
+	static uint32_t sDumps = 0;
+	if (swapId > 8 && sig == sLastSig) {
+		return;
+	}
+	sLastSig = sig;
+	if (++sDumps > 40) {
+		return;
+	}
+
+	IOLog("OP2 FB: b478 swap %llu layers mask 0x%x id44=%u id48=%u id4c=%u id54=%u id58=%u id5c=%u\n",
+	    swapId, mask, get32(rec, 0x44), get32(rec, 0x48), get32(rec, 0x4c),
+	    get32(rec, 0x54), get32(rec, 0x58), get32(rec, 0x5c));
+
+	for (uint32_t l = 0; l < 3; l++) {
+		uint32_t idA = get32(rec, 0x44 + 4 * l);
+		uint32_t idB = get32(rec, 0x54 + 4 * l);
+		uint32_t id = (idA != 0) ? idA : idB;
+		uint32_t en = (mask & (1u << l)) ? 1u : 0u;
+		if (id == 0) {
+			IOLog("OP2 FB: b476 L%u en=%u id 0 (none)\n", l, en);
+			continue;
+		}
+		OP2Surface *s = op2_surface_copy(id);
+		if (s == NULL) {
+			IOLog("OP2 FB: b476 L%u en=%u id %u (no surface)\n", l, en, id);
+			continue;
+		}
+		/*
+		 * b477: uncapped, and with the denominator. 5000 saturated at
+		 * 11.6% of a 1242x2208 surface, so every full-screen frame
+		 * printed the same `nz~5001` and the number could not separate
+		 * "icons on black" from "a wallpaper covering the screen".
+		 */
+		uint32_t nz = op2_fb_sample_nz(s, 0x7fffffffu);
+		IOLog("OP2 FB: b478 L%u en=%u id %u %ux%u bpr %u nz~%u/%u bbox x %u..%u y %u..%u\n",
+		    l, en, id, s->width, s->height, s->bytesPerRow, nz,
+		    op2_fb_sample_total(s),
+		    op2_fb_samp_x0, op2_fb_samp_x1, op2_fb_samp_y0, op2_fb_samp_y1);
+		s->release();
+	}
+}
+
+/*
+ * b476 one-shot: dump the first swap record as hex.
+ *
+ * The per-layer ids are known at 0x44..0x4c (fallback 0x54..0x5c) and the
+ * enable mask at 0xc8 (fallback 0x104) -- both were derived from a record dump
+ * on MSM8994 -- but nothing here knows where layers 1 and 2 keep their
+ * destination rects, and composing them without that is guesswork. 0x40..0x140
+ * covers the ids, the documented layer-0 source rect at 0x50, both mask
+ * locations, and the region immediately after them where a second and third
+ * rect would have to live. Printed once, on swap 1.
+ */
+static void
+op2_fb_dump_record(const uint8_t *rec, uint64_t swapId)
+{
+	static bool sDone = false;
+	if (sDone) {
+		return;
+	}
+	sDone = true;
+	IOLog("OP2 FB: b476 record swap %llu, 0x40..0x140\n", swapId);
+	for (uint32_t off = 0x40; off < 0x140; off += 0x20) {
+		IOLog("OP2 FB: b476 rec +%03x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		    off,
+		    get32(rec, off + 0x00), get32(rec, off + 0x04),
+		    get32(rec, off + 0x08), get32(rec, off + 0x0c),
+		    get32(rec, off + 0x10), get32(rec, off + 0x14),
+		    get32(rec, off + 0x18), get32(rec, off + 0x1c));
+	}
+}
+
+/*
  * Swap records the latest frame submitted by userland (IOMobileFramebufferSwapEnd).
  */
 void
@@ -1839,6 +2389,33 @@ AppleCLCD::swap(const uint8_t *rec)
 	fDirty = true;
 	fLastSwapEndID = get32(rec, 0x40);
 	IOLockUnlock(fLock);
+	op2_fb_last_swap_abs = mach_absolute_time();
+
+	/*
+	 * b476: after the unlock, never inside it -- the sampler takes surface
+	 * locks and present() takes them from the workloop without fLock held, so
+	 * nesting them the other way round here would be a deadlock waiting for a
+	 * frame rate to expose it.
+	 */
+	op2_fb_dump_record(rec, op2_fb_swap_count);
+	op2_fb_dump_layers(rec, op2_fb_swap_count);
+
+	/*
+	 * b476: a second copy of the inventory, here because start()'s copy does
+	 * not survive the ramoops ring. The values are ours now rather than LK's,
+	 * but every field this file never writes is still LK's -- FORMAT,
+	 * UNPACK_PATTERN, OPMODE, DST_FORMAT and the CTL0 stage map -- and those
+	 * are exactly the ones a second pipe has to copy.
+	 */
+	{
+		static bool sMdpAgain = false;
+		if (!sMdpAgain) {
+			sMdpAgain = true;
+			op2_fb_dump_mdp("again", fMdpCtl, fMdpPP, fPipeHasScaler,
+			    fPipeFlushBit);
+		}
+	}
+
 	if (fPresentNow != NULL && fFlushTicks <= 1) {
 		fPresentNow->setTimeoutUS(1);
 	}
@@ -1887,6 +2464,38 @@ op2_blend_pixel(uint32_t p0, uint32_t p1, uint32_t w0, uint32_t w1)
 	return rb | ag;
 }
 
+/*
+ * b476: say WHY the hardware scaler refused.
+ *
+ * Until now every refusal was silent, which makes "the scaler is not
+ * programmed" indistinguishable from "the scaler was never asked" -- and the
+ * two call for completely different work. On this board the answer turned out
+ * to be structural rather than incidental: LK leaves RGB0 running, RGB0 has no
+ * phase-step scaler, and VIG0 (which does) sits idle with SRC0 = 0. A line
+ * saying so costs nothing and was worth a boot.
+ */
+static void
+op2_fb_hwscale_refuse(OP2Surface *s, uint64_t direct_phys, uint64_t segLen,
+    uint64_t frameLen, uint32_t outSize, const char *why)
+{
+	static uint32_t sTotal = 0;
+	static const char *sPrevWhy = NULL;
+	sTotal++;
+	if (sTotal > 3 && (sTotal % 60) != 0 && why == sPrevWhy) {
+		return;
+	}
+	sPrevWhy = why;
+	IOLog("OP2 FB: b476 hwscale refused (%s) surf %u %ux%u bpr %u phys 0x%llx off %llu len %llu seg %llu out 0x%x #%u\n",
+	    why,
+	    (s != NULL) ? s->id : 0,
+	    (s != NULL) ? s->width : 0,
+	    (s != NULL) ? s->height : 0,
+	    (s != NULL) ? s->bytesPerRow : 0,
+	    direct_phys,
+	    (s != NULL) ? (uint64_t)s->offset : 0ULL,
+	    frameLen, segLen, outSize, sTotal);
+}
+
 static bool
 op2_fb_try_hwscale(AppleCLCD *fb, OP2Surface *s, uint64_t direct_phys, uint64_t segLen)
 {
@@ -1899,30 +2508,61 @@ op2_fb_try_hwscale(AppleCLCD *fb, OP2Surface *s, uint64_t direct_phys, uint64_t 
 	if (sHwScale <= 0) {
 		return false;
 	}
-	bool want = (sHwScale != 0 && fb->fPipeHasScaler && s != NULL &&
-	    s->width == 1242 && s->height == 2208 && fb->fActivePipe != NULL);
+
+	const char *why = NULL;
+	bool want = true;
+	if (!fb->fPipeHasScaler) {
+		want = false;
+		why = "the active pipe carries no scaler";
+	} else if (s == NULL) {
+		want = false;
+		why = "no surface";
+	} else if (s->width != 1242 || s->height != 2208) {
+		want = false;
+		why = "geometry is not 1242x2208";
+	} else if (fb->fActivePipe == NULL) {
+		want = false;
+		why = "no active pipe";
+	}
 	uint32_t outSize = 0;
 	if (want) {
 		outSize = fb->fActivePipe[0x0C / 4];
-		if (outSize != (uint32_t)(((uint64_t)fb->fHeight << 16) | fb->fWidth))
+		if (outSize != (uint32_t)(((uint64_t)fb->fHeight << 16) | fb->fWidth)) {
 			want = false;
+			why = "pipe OUT_SIZE is not the panel size";
+		}
 	}
 	uint64_t frameLen = 0;
 	if (want) {
-		if (s->bytesPerRow < (uint64_t)s->width * 4)
+		if (s->bytesPerRow < (uint64_t)s->width * 4) {
 			want = false;
-		else {
+			why = "bpr below width*4";
+		} else {
 			frameLen = (uint64_t)s->bytesPerRow * s->height;
-			if (direct_phys == 0 || s->offset + frameLen > segLen)
+			if (direct_phys == 0) {
 				want = false;
-			/*
-			 * Qualcomm MSM8994 MDP5 hardware pipe DMA can ONLY access memory within
-			 * the Little Kernel continuous splash carveout window (0x03400000 to 0x05600000).
-			 * Fetching from general DRAM causes MDP5 AXI bus faults / underflows,
-			 * wedging DSI command transfers and leaving the physical panel frozen.
-			 */
-			if (direct_phys < OP2_CARVEOUT_BASE || (direct_phys + s->offset + frameLen) > (OP2_CARVEOUT_BASE + OP2_CARVEOUT_SIZE))
+				why = "surface has no physical address";
+			} else if (s->offset + frameLen > segLen) {
 				want = false;
+				why = "frame crosses the segment";
+			} else if (direct_phys < OP2_CARVEOUT_BASE ||
+			    (direct_phys + s->offset + frameLen) > (OP2_CARVEOUT_BASE + OP2_CARVEOUT_SIZE)) {
+				/*
+				 * Qualcomm MSM8994 MDP5 hardware pipe DMA can ONLY access memory within
+				 * the Little Kernel continuous splash carveout window (0x03400000 to 0x05600000).
+				 * Fetching from general DRAM causes MDP5 AXI bus faults / underflows,
+				 * wedging DSI command transfers and leaving the physical panel frozen.
+				 *
+				 * This is an MSM8994 lesson carried over unverified. It is also
+				 * contradicted by this board's own operation: RGB0 fetches the
+				 * panel buffer at 0x83200000 -- plain DRAM, 2 GB away from that
+				 * carveout -- on every frame this device has ever drawn. Whether
+				 * the rule holds for a surface allocated by IOMallocContiguous is
+				 * the open question b476 is meant to expose, not settle.
+				 */
+				want = false;
+				why = "address is outside the LK carveout";
+			}
 		}
 	}
 	if (!want) {
@@ -1930,6 +2570,7 @@ op2_fb_try_hwscale(AppleCLCD *fb, OP2Surface *s, uint64_t direct_phys, uint64_t 
 			fb->fActivePipe[0x204 / 4] = 0;
 			op2_fb_hwscale_active = false;
 		}
+		op2_fb_hwscale_refuse(s, direct_phys, segLen, frameLen, outSize, why);
 		return false;
 	}
 	/* Cache-clean the GPU-written source so the pipe fetches fresh pixels. */
@@ -2001,7 +2642,14 @@ void
 AppleCLCD::present(const uint8_t *rec)
 {
 	uint64_t pc = ++op2_fb_present_count;
-	memcpy(op2_fb_last_rec, rec, sizeof(op2_fb_last_rec));
+	/*
+	 * b476: a synthetic present carries no record, so it must not overwrite
+	 * the last real one -- the timeline's REC line reads it, and a zeroed
+	 * record there would erase the only evidence of what userland sent.
+	 */
+	if (!fForceScan) {
+		memcpy(op2_fb_last_rec, rec, sizeof(op2_fb_last_rec));
+	}
 	op2_fb_last_pc = pc;
 	if (!fConsolePaused) {
 		int quiet = 0;
@@ -2036,7 +2684,7 @@ AppleCLCD::present(const uint8_t *rec)
 	static uint32_t sLastPresentedID = 0;
 
 	/* Fallback: if swap record had no surface ID specified, maintain previous active surface */
-	if (target_id == 0 && sLastPresentedID != 0) {
+	if (target_id == 0 && !fForceScan && sLastPresentedID != 0) {
 		target_id = sLastPresentedID;
 	}
 
@@ -2161,8 +2809,16 @@ AppleCLCD::present(const uint8_t *rec)
 		}
 	}
 
-	uint32_t shown_nz = op2_fb_sample_nz(s, 5000);
+	/*
+	 * b477: no cap. 5000 saturated at 11.6% of a 1242x2208 surface, so
+	 * every full-screen frame reported the same `nz~5001` and the number
+	 * could not say "icons on black" from "a wallpaper covering the
+	 * screen". A full walk costs one load per 8x8 block -- 43k loads
+	 * against a copy path that already touches 2.7M pixels.
+	 */
+	uint32_t shown_nz = op2_fb_sample_nz(s, 0x7fffffffu);
 	op2_fb_last_nz = shown_nz;
+	op2_fb_last_nz_total = op2_fb_sample_total(s);
 	/*
 	 * Snapshot the extent measured by the call above, so the digitizer can
 	 * tell the boot splash apart from a real lock screen. Copied here rather
@@ -2614,6 +3270,18 @@ AppleCLCD::present(const uint8_t *rec)
 			}
 		}
 
+		/*
+		 * b512: paint the readout pattern over whatever the copy produced.
+		 * This is the only thing in the file that writes a shape whose
+		 * appearance on the panel distinguishes "the pipe latched our
+		 * geometry" from "the pipe is still scanning LK's". See
+		 * op2_fb_draw_bands() for why horizontal vs diagonal is a
+		 * sufficient discriminator.
+		 */
+		if (op2_fb_bands != 0) {
+			op2_fb_draw_bands(dstPixels, fWidth, fHeight, fRowBytes);
+		}
+
 		/* Flip: make the freshly written buffer the scanout source. The
 		 * FLUSH in op2_fb_kick_panel latches SRC0 before START. In early-copy
 		 * mode the flip and kick wait for flipAndKick(). */
@@ -2658,6 +3326,119 @@ AppleCLCD::present(const uint8_t *rec)
 	if (!fEarlyCopy) {
 		op2_fb_kick_panel(fMdpCtl);
 	}
+}
+
+/*
+ * b476: present the fullest client surface when nobody is swapping.
+ *
+ * b476's census line is the reason this exists: `swap=2 begin=2 end_ok=2` for a
+ * whole boot, with `nsent=1830` vsync notifications delivered to clients that
+ * never asked for a third frame. b439 -- the earliest full log still on disk --
+ * reads the same two, so this is not a regression, it is what the port has
+ * always done. present() runs only when a swap arrives, so the GPU-less policy
+ * of "show the fullest client surface" has never executed once, and the panel
+ * has shown the ProgressUI boot logo on every boot of this project.
+ *
+ * The census is printed before the present because it is the question: a
+ * surface that exists with nz~0 was never rasterised, and one with thousands of
+ * pixels is a UI waiting to be shown. Either reading is worth more than another
+ * guess about why the screen is stuck.
+ *
+ * Called from vsyncFired (workloop), the same context presentPending uses, so
+ * there is no reentrancy: both are serialised by the workloop.
+ */
+/*
+ * b477: the surface census, as a function of its own so it can run long after
+ * the UI has arrived.
+ *
+ * The lesson from b476 is about sampling, not about surfaces. Its census ran
+ * four times in the first forty seconds and found exactly one surface -- the
+ * boot logo -- because that is what exists at forty seconds. The home screen
+ * does not appear until about minute five, and by then the four samples were
+ * spent. A measurement window shorter than the event it is waiting for cannot
+ * report the event.
+ *
+ * So: sampled from the vsync timer every 60 s, up to 20 times, which covers a
+ * fifteen-minute boot. Whole id space, no geometry filter, and a full-screen
+ * surface is listed even when it is empty -- "allocated but never drawn" is a
+ * different finding from "never allocated".
+ */
+static void
+op2_fb_census(void)
+{
+	if (++op2_fb_census_n > 20) {
+		return;
+	}
+	uint32_t found = 0, full = 0, listed = 0;
+	uint32_t bestId = 0, bestNz = 0, bestTot = 0, bestW = 0, bestH = 0;
+	uint64_t bestPct = 0;
+	for (uint32_t sid = 2; sid < OP2_SURFACE_MAX_ID; sid++) {
+		OP2Surface *cand = op2_surface_copy(sid);
+		if (cand == NULL) {
+			continue;
+		}
+		found++;
+		bool fs = (cand->width >= 1000 && cand->height >= 1000);
+		if (fs) {
+			full++;
+		}
+		if (cand->width >= 64 && cand->height >= 64) {
+			uint32_t tot = op2_fb_sample_total(cand);
+			uint32_t nz = op2_fb_sample_nz(cand, 0x7fffffffu);
+			/*
+			 * Rank by FRACTION, not by count: a 1242x2208 surface
+			 * visits 43k samples and a 1242x64 status bar visits
+			 * 1,240, so a raw count always crowns the biggest
+			 * surface whatever is drawn on it.
+			 */
+			uint64_t pct = tot ? (((uint64_t)nz * 1000) / tot) : 0;
+			if (pct > bestPct) {
+				bestPct = pct;
+				bestNz = nz;
+				bestTot = tot;
+				bestId = cand->id;
+				bestW = cand->width;
+				bestH = cand->height;
+			}
+			if ((fs || nz > 0) && listed < 16) {
+				listed++;
+				IOLog("OP2 FB: b478 surf %u %ux%u bpr %u nz~%u/%u bbox x %u..%u y %u..%u\n",
+				    cand->id, cand->width, cand->height,
+				    cand->bytesPerRow, nz, tot,
+				    op2_fb_samp_x0, op2_fb_samp_x1,
+				    op2_fb_samp_y0, op2_fb_samp_y1);
+			}
+		}
+		cand->release();
+	}
+	IOLog("OP2 FB: b478 census #%u %u surfaces, %u full-screen, fullest %u %ux%u nz~%u/%u (%llu.%llu%%) shown %u nz~%u/%u\n",
+	    op2_fb_census_n, found, full, bestId, bestW, bestH, bestNz, bestTot,
+	    bestPct / 10, bestPct % 10,
+	    op2_fb_last_shown, op2_fb_last_nz, op2_fb_last_nz_total);
+}
+
+void
+AppleCLCD::presentClientScan(uint64_t idleTicks)
+{
+	/* The early window only: four samples before the UI exists, so the log
+	 * shows the table going from empty to populated. After that the vsync
+	 * timer owns the cadence (once a minute). */
+	if (op2_fb_census_n < 4) {
+		op2_fb_census();
+	}
+
+	uint8_t *rec = (uint8_t *)IOMallocData(OP2_FB_SWAP_REC_SIZE);
+	if (rec == NULL) {
+		return;
+	}
+	memset(rec, 0, OP2_FB_SWAP_REC_SIZE);
+	uint32_t before = op2_fb_last_shown;
+	fForceScan = true;
+	present(rec);
+	fForceScan = false;
+	IOFreeData(rec, OP2_FB_SWAP_REC_SIZE);
+	IOLog("OP2 FB: b476 no swap for %llu s -- scan shows %u, was %u (nz~%u)\n",
+	    idleTicks / 19200000ULL, op2_fb_last_shown, before, op2_fb_last_nz);
 }
 
 /* Workloop context. Finish an early-copied frame: point the pipe at the

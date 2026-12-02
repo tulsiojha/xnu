@@ -1,26 +1,36 @@
 /*
- * OP2AGX.cpp - stub AGXAccelerator service for MSM8916 (vivo Y21L).
+ * OP2AGX.cpp - user client for the AGX accelerator stub (MSM8916).
  *
  * Why this exists
  * ---------------
- * The Metal driver for the A8 identity is AGXMetalA8, and its binary is inside
- * the dyld shared cache rather than on disk. Its C strings name the entire
- * kernel contract:
+ * The Metal driver for the A8 identity is AGXMetalA8, and its binary lives in
+ * the dyld shared cache rather than on disk. Its own strings name the kernel
+ * contract it expects:
  *
  *     acceleratorPort
  *     IOConnectCallStructMethod method:%u for:%s
  *     getDriverInfo
  *     *** Could not query driver information from the KMD
  *
- * so it opens a user client on a service, calls struct method `getDriverInfo`,
- * and gives up with that message if the call fails. Nothing in our kernel
- * publishes anything that matches, which is one of the reasons CoreAnimation
- * falls back to software rendering and the render server refuses to composite.
+ * and the call site, read out of the cache at 0x1a16ff074, is exact:
  *
- * This service publishes the name and answers every struct method with success
- * and zeroed data. It is deliberately NOT a GPU driver: its job is to make the
- * driver keep talking, because the driver names the method and selector that
- * failed, so each round trip is a measurement of what the next stub must do.
+ *     mov w8, #0x1c8        ; 456-byte reply
+ *     str x8, [sp, #0x38]   ; size pointer
+ *     add x4, sp, #0x50     ; output buffer
+ *     add x5, sp, #0x38
+ *     mov x0, x19           ; connection
+ *     mov x2, #0            ; no input
+ *     mov x3, #0
+ *     mov w1, #0xb          ; selector 11 = getDriverInfo
+ *     bl  IOConnectCallStructMethod
+ *     cbnz w0, <log "*** Could not query driver information from the KMD">
+ *     ldrb w8, [sp, #0x134] ; 0x134 - 0x50 = 0xE4
+ *     cbz  w8, <log checkDeviceConnectionSanity line 70>
+ *
+ * 0xE4 is the only byte of the reply the function tests, and a zero there is a
+ * hard failure, so a zeroed answer can never get past it. This client sets
+ * exactly that byte and leaves the rest zero, so the next complaint still
+ * names a real field.
  *
  * It touches no hardware, allocates nothing and has no timer, so the worst
  * failure mode is that the driver rejects the answers and logs why.
@@ -37,45 +47,58 @@
 #include <string.h>
 
 #include "OP2AGX.h"
+#include "OP2KMD.h"
+#include "OP2GPU8916.h"
 
-OSDefineMetaClassAndStructors(OP2AGXAccelerator, IOService);
-
-bool
-OP2AGXAccelerator::start(IOService *provider)
-{
-	if (!IOService::start(provider)) {
-		return false;
-	}
-
-	/*
-	 * IOServiceMatching("AGXAccelerator") compares against the service's
-	 * own properties, and registerService() publishes the C++ class name as
-	 * IOClass -- which is OP2AGXAccelerator, not what the driver asks for.
-	 * Overriding IOClass is what makes the lookup succeed.
-	 */
-	setProperty("IOClass", "AGXAccelerator");
-	setProperty("IOMatchCategory", "AGXAccelerator");
-	setProperty(kIOUserClientClassKey, "OP2AGXUserClient");
-	registerService();
-	IOLog("OP2 AGX: AGXAccelerator published (stub, no hardware)\n");
-	return true;
-}
-
-class OP2AGXUserClient : public IOUserClient {
-	OSDeclareDefaultStructors(OP2AGXUserClient);
-
-public:
-	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
-	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
-	    IOExternalMethodDispatch *dispatch, OSObject *target,
-	    void *reference) APPLE_KEXT_OVERRIDE;
-};
+/*
+ * b514 -- F4b-2a. The name -> program table lives in OP2GPU8916.cpp next to the
+ * ir3 programs it selects, because the table's values ARE those programs and a
+ * second copy of the names anywhere else would be a place for them to drift.
+ */
+extern "C" int op2_c3_fs_select(const char *name);
+extern "C" uint32_t op2_c3_fs_expect(void);
+extern "C" const char *op2_c3_fs_name(void);
+/* b515 -- which copy of the program carries the selection, and the sentinel. */
+extern "C" void op2_c3_fs_where(uint32_t where);
+extern "C" void op2_c3_fs_arm(bool armed);
+/*
+ * b555 -- one tick per SUB_SHADED submission. The flip that moves the FS's
+ * declared address is counted here rather than in drawInto() because the
+ * b532 fill draws are nested inside an arm's own drawInto with the arm flag
+ * still set: a counter there would count up to 160 draws for one arm.
+ */
+extern "C" void op2_c3_fs_arm_tick(void);
+/*
+ * b554 -- the name WITHOUT the draw. The plugin has to be able to say which
+ * program it wants before the first draw of the boot, because b553 measured
+ * that the first draw is where the program is decided. Select-without-drawing
+ * is the only shape of that request the kernel can accept.
+ */
+extern "C" int op2_c3_fs_declare(const char *name);
 
 OSDefineMetaClassAndStructors(OP2AGXUserClient, IOUserClient);
+
+bool
+OP2AGXUserClient::initWithTask(task_t owningTask, void *securityToken,
+    UInt32 type, OSDictionary *properties)
+{
+	if (!IOUserClient::initWithTask(owningTask, securityToken, type,
+	    properties)) {
+		return false;
+	}
+	/*
+	 * A client that opens and calls nothing is a different defect from a
+	 * client that never opens, and without this line the log cannot tell
+	 * them apart: both would show zero "sel" lines.
+	 */
+	IOLog("OP2 AGX: user client opened (type=%u)\n", (unsigned)type);
+	return true;
+}
 
 IOReturn
 OP2AGXUserClient::clientClose(void)
 {
+	IOLog("OP2 AGX: user client closed\n");
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -84,12 +107,423 @@ OP2AGXUserClient::clientClose(void)
 static uint64_t op2_agx_seen;
 static uint32_t op2_agx_calls;
 
+/*
+ * ORDERED TRACE (b489).
+ *
+ * The first-occurrence log below cannot answer "which call failed". It records
+ * each selector once, so a second call to the same selector with different
+ * arguments is invisible -- and the return code was never recorded at all.
+ *
+ * MTLIOAccelDevice's -initWithAcceleratorPort: makes a short fixed sequence
+ * (IOServiceOpen type=1, then a 16-byte owner name, then a 600-byte reply) and
+ * then returns nil. The order and the rc are the entire question, so the first
+ * few dozen calls are logged in full, in order, with their results.
+ */
+#define OP2_AGX_TRACE 96
+static uint32_t op2_agx_trace;
+
+/*
+ * Our own ABI (OP2KMD.h). Kept separate from the AGX path above because the
+ * two have opposite purposes: the AGX selectors are answered to LEARN what
+ * Apple's driver wants, these are answered to SERVE our own plugin. Mixing
+ * them would mean one day changing a field for a probe and breaking the
+ * renderer.
+ */
+static IOReturn
+op2_kmd_get_info(IOExternalMethodArguments *args)
+{
+	struct op2_kmd_info info;
+	OP2GPU8916::Info   g;
+
+	if (args->structureOutput == NULL ||
+	    args->structureOutputSize < sizeof(info)) {
+		IOLog("OP2 KMD: GET_INFO needs %u bytes of output, got %u\n",
+		    (unsigned)sizeof(info),
+		    (unsigned)args->structureOutputSize);
+		return kIOReturnBadArgument;
+	}
+
+	memset(&info, 0, sizeof(info));
+	info.version   = OP2_KMD_VERSION;
+	info.max_fence = 0xffffffffu;
+
+	if (OP2GPU8916::getInfo(&g)) {
+		info.ring_phys  = g.ringPhys;
+		info.ring_dwords = g.ringBytes / 4;
+		info.gpu_id     = g.hwVersion;
+		if (g.ringUp) {
+			info.flags |= OP2_KMD_F_RING_UP;
+		}
+		info.flags |= OP2_KMD_F_SMMU_BYPASS;
+	}
+
+	memcpy(args->structureOutput, &info, sizeof(info));
+	IOLog("OP2 KMD: GET_INFO ver=%u gpu=0x%08x ring=%u dw @0x%llx "
+	    "flags=0x%x\n",
+	    info.version, info.gpu_id, info.ring_dwords,
+	    (unsigned long long)info.ring_phys, info.flags);
+	return kIOReturnSuccess;
+}
+
+static IOReturn
+op2_kmd_log(IOExternalMethodArguments *args)
+{
+	const struct op2_kmd_log *in = (const struct op2_kmd_log *)args->structureInput;
+	char buf[201];
+	uint32_t n;
+
+	if (in == NULL || args->structureInputSize < 8) {
+		return kIOReturnBadArgument;
+	}
+	n = in->len;
+	if (n > sizeof(buf) - 1) {
+		n = sizeof(buf) - 1;
+	}
+	memcpy(buf, in->msg, n);
+	buf[n] = '\0';
+	/* Strip a trailing newline; IOLog adds its own. */
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+		buf[--n] = '\0';
+	}
+	IOLog("OP2 METAL: %s\n", buf);
+	return kIOReturnSuccess;
+}
+
+/*
+ * F4, first increment (docs/11 §8): a fill that proves the plumbing.
+ *
+ * The verdict is printed as a fraction, not as a flag. "ok 1" on its own has
+ * been wrong in both directions in this project: a submission that never ran
+ * and a fill that landed in the wrong place both look like success until the
+ * read-back is counted. So the line carries fences landed / 4, wrong / words,
+ * the first dword, the surface's physical address and the time.
+ */
+static IOReturn
+op2_kmd_submit(IOExternalMethodArguments *args)
+{
+	struct op2_kmd_submit in;
+	struct op2_kmd_submit_out out;
+	OP2GPU8916::FillResult r;
+	bool ok = false;
+	/* b515 -- a refusal is a successful call with a refusal status. */
+	bool refused = false;
+
+	if (args->structureInput == NULL ||
+	    args->structureInputSize < sizeof(in)) {
+		IOLog("OP2 KMD: SUBMIT needs %u bytes of input, got %u\n",
+		    (unsigned)sizeof(in),
+		    (unsigned)args->structureInputSize);
+		return kIOReturnBadArgument;
+	}
+	memcpy(&in, args->structureInput, sizeof(in));
+	if (in.version != OP2_KMD_VERSION) {
+		IOLog("OP2 KMD: SUBMIT version %u, want %u\n",
+		    (unsigned)in.version, (unsigned)OP2_KMD_VERSION);
+		return kIOReturnBadArgument;
+	}
+
+	memset(&out, 0, sizeof(out));
+	out.version = OP2_KMD_VERSION;
+
+	/*
+	 * b554 -- F4b-2a, THE NAME ALONE.
+	 *
+	 * b553 proved the program is decided by the page's content at the FIRST
+	 * draw of the boot, and b552 proved that draw is 65 draws before the
+	 * first submission that carried a name. So a name that can only travel
+	 * inside a draw is a name that always arrives too late -- that is the
+	 * lifecycle defect, and this branch is the whole fix for it.
+	 *
+	 * There is deliberately no surface, no draw and no arm here: this call
+	 * must be safe to make at +load, before the plugin has a device, a
+	 * queue or a texture. It refuses an unknown name by name, exactly as
+	 * SUB_SHADED does, and leaves the selection untouched on a refusal.
+	 */
+	if (in.kind == OP2_KMD_SUB_DECLARE) {
+		int d;
+
+		in.fsName[sizeof(in.fsName) - 1] = '\0';
+		d = op2_c3_fs_declare(in.fsName);
+		out.ok     = (d >= 0) ? 1u : 0u;
+		out.status = (d >= 0) ? 0u : kIOReturnNotFound;
+		/*
+		 * b554 -- BOTH FLAGS, AND THE SUCCESS ONE IS NOT OPTIONAL.
+		 *
+		 * The tail of this function returns kIOReturnSuccess only when
+		 * `ok || refused`. A declare sets neither `landed` nor any of
+		 * the fill/draw results, so `ok` is false by default -- and a
+		 * SUCCESSFUL declare would then have returned kIOReturnError,
+		 * which is the b515 trap running in the other direction: IOKit
+		 * does not copy the structure output back on an error return,
+		 * so the plugin would have read out.ok 0 / status 0x0 for a
+		 * declare that worked. `ok` is set from the same expression
+		 * that sets out.ok so the two cannot disagree.
+		 *
+		 * `refused` stays what it was for SUB_SHADED: a refusal is a
+		 * successful call whose request was refused, reported in
+		 * out.status rather than by the method result.
+		 */
+		ok      = (d >= 0);
+		refused = (d < 0);
+		goto done;
+	}
+
+	if (in.kind == OP2_KMD_SUB_DRAW || in.kind == OP2_KMD_SUB_SHADED) {
+		OP2GPU8916::DrawResult d;
+		int fsIdx = 0;
+
+		/*
+		 * b514 -- F4b-2a. The fragment name selects the program. A name
+		 * the table does not carry is refused HERE, before any state is
+		 * touched, and it is refused by name in the log. Defaulting to
+		 * entry 0 would make a typo look exactly like a working mapping,
+		 * which is the one failure this rung exists to exclude.
+		 */
+		if (in.kind == OP2_KMD_SUB_SHADED) {
+			in.fsName[sizeof(in.fsName) - 1] = '\0';
+			in.vsName[sizeof(in.vsName) - 1] = '\0';
+			fsIdx = op2_c3_fs_select(in.fsName);
+			if (fsIdx < 0) {
+				IOLog("OP2 KMD: F4b-2a name \"%s\" is not in the "
+				    "program table -- REFUSING, not defaulting "
+				    "(vs \"%s\")\n", in.fsName, in.vsName);
+				out.ok = 0;
+				out.status = kIOReturnNotFound;
+				/*
+				 * b515 -- RETURN SUCCESS FOR A REFUSAL.
+				 *
+				 * b514 returned kIOReturnError here and the
+				 * plugin never saw the status: IOKit does not
+				 * copy the structure output back when the
+				 * method returns an error, so `out` arrived
+				 * all zeros and the plugin reported
+				 * "ACCEPTED (WRONG -- the table defaulted)"
+				 * for a refusal that was correct. The call
+				 * itself SUCCEEDED -- the request was
+				 * refused, and out.status is where a refused
+				 * request is reported. So the refusal flag,
+				 * not the return code, carries it.
+				 */
+				refused = true;
+				goto done;
+			}
+			op2_c3_fs_where(in.fsWhere);
+			op2_c3_fs_arm(true);
+			op2_c3_fs_arm_tick();
+		}
+
+		memset(&d, 0, sizeof(d));
+		ok = OP2GPU8916::drawSurface(in.surface_id, in.words, &d);
+		out.ok       = ok ? 1u : 0u;
+		out.landed   = d.landed;
+		out.words    = 0;
+		out.wrong    = 0;
+		out.first    = d.first;
+		out.us       = d.us;
+		out.phys     = d.phys;
+		out.box      = d.box;
+		out.total    = d.total;
+		out.changed  = d.changed;
+		out.outside  = d.outside;
+		out.minRow   = d.minRow;
+		out.maxRow   = d.maxRow;
+		out.minCol   = d.minCol;
+		out.maxCol   = d.maxCol;
+		out.ctlLanded  = d.ctlLanded;
+		out.ctlChanged = d.ctlChanged;
+		out.ctlTotal   = d.ctlTotal;
+		out.ctlFirst   = d.ctlFirst;
+		out.tailWait   = d.tailWait;
+		out.tailZpass  = d.tailZpass;
+		out.tailFlush  = d.tailFlush;
+		out.status   = ok ? 0u : kIOReturnError;
+
+		/*
+		 * The verdict in one line, and it is the footprint rather than
+		 * a colour: a draw changes box*box dwords at the surface's
+		 * stride and nothing outside them. `outside 1` invalidates the
+		 * rest, so it is printed next to the count and not after it.
+		 */
+		IOLog("OP2 KMD: draw id %u box %u -> ok %u fences %u/4 "
+		    "changed %u/%u box r%u-%u c%u-%u outside %u first 0x%08x "
+		    "phys 0x%llx %u us\n",
+		    (unsigned)in.surface_id, (unsigned)d.box, (unsigned)out.ok,
+		    (unsigned)d.landed, (unsigned)d.changed, (unsigned)d.total,
+		    (unsigned)d.minRow, (unsigned)d.maxRow,
+		    (unsigned)d.minCol, (unsigned)d.maxCol,
+		    (unsigned)d.outside, (unsigned)d.first,
+		    (unsigned long long)d.phys, (unsigned)d.us);
+		IOLog("OP2 KMD: control fences %u/4 changed %u/%u first "
+		    "0x%08x\n", (unsigned)d.ctlLanded,
+		    (unsigned)d.ctlChanged, (unsigned)d.ctlTotal,
+		    (unsigned)d.ctlFirst);
+		/*
+		 * b505 -- the tail ladder, as one word the runner can count:
+		 * `tail wait zpass flush`. Any of the three being 0 names the
+		 * packet the CP stopped at, because a fence behind a waiting
+		 * packet only lands if that packet retired.
+		 */
+		IOLog("OP2 KMD: draw tail wait %u zpass %u flush %u\n",
+		    (unsigned)d.tailWait, (unsigned)d.tailZpass,
+		    (unsigned)d.tailFlush);
+
+		/*
+		 * b514 -- the F4b-2a verdict, and it is a COMPARISON rather than
+		 * a colour report: the program placed at the FS offset predicts
+		 * `expect`, and the dword that came back is either that or not.
+		 * A program that was placed but never executed cannot pass by
+		 * finding the right value already in memory, because the target
+		 * is prefilled and the two programs disagree.
+		 */
+		if (in.kind == OP2_KMD_SUB_SHADED) {
+			/*
+			 * b515 -- THE VALUE IS NOT THE VERDICT; THE WRITE IS.
+			 *
+			 * b514 compared `first` alone and printed MATCH for
+			 * fo0 on a submission that wrote nothing: the box
+			 * already held 0xffffffff from the draw before it, so
+			 * the right value was there to be found. A read-back
+			 * that can pass without being written is not a
+			 * measurement of the program. `changed` is now part of
+			 * the test, and the case where the value is right but
+			 * nothing was written gets its own label instead of
+			 * being folded into MATCH.
+			 */
+			bool wrote = (d.changed > 0U);
+			bool right = (d.first == op2_c3_fs_expect());
+
+			IOLog("OP2 KMD: F4b-2a fs \"%s\" prog %d where %u "
+			    "expect 0x%08x -> first 0x%08x changed %u/%u %s "
+			    "(vs \"%s\")\n",
+			    op2_c3_fs_name(), fsIdx, (unsigned)in.fsWhere,
+			    op2_c3_fs_expect(), (unsigned)d.first,
+			    (unsigned)d.changed, (unsigned)d.total,
+			    (wrote && right) ? "MATCH" :
+			    (right ? "MATCH-WITHOUT-A-WRITE" : "MISMATCH"),
+			    in.vsName);
+		}
+		goto done;
+	}
+
+	if (in.kind != OP2_KMD_SUB_FILL) {
+		IOLog("OP2 KMD: SUBMIT kind %u not implemented\n",
+		    (unsigned)in.kind);
+		out.status = kIOReturnUnsupported;
+		goto done;
+	}
+
+	memset(&r, 0, sizeof(r));
+	ok = OP2GPU8916::fillSurface(in.surface_id, in.offset, in.words,
+	    in.pattern, &r);
+	out.ok     = ok ? 1u : 0u;
+	out.landed = r.landed;
+	out.words  = r.words;
+	out.wrong  = r.wrong;
+	out.first  = r.first;
+	out.us     = r.us;
+	out.phys   = r.phys;
+	out.status = ok ? 0u : kIOReturnError;
+
+	IOLog("OP2 KMD: fill id %u off %u words %u/%u pat 0x%08x -> ok %u "
+	    "fences %u/4 wrong %u first 0x%08x phys 0x%llx %u us\n",
+	    (unsigned)in.surface_id, (unsigned)in.offset,
+	    (unsigned)r.words, (unsigned)in.words, (unsigned)in.pattern,
+	    (unsigned)out.ok, (unsigned)r.landed, (unsigned)r.wrong,
+	    (unsigned)r.first, (unsigned long long)r.phys, (unsigned)r.us);
+
+done:
+	/* The arm is per-submission: the next draw must not inherit it. */
+	op2_c3_fs_arm(false);
+	if (args->structureOutput != NULL &&
+	    args->structureOutputSize >= sizeof(out)) {
+		memcpy(args->structureOutput, &out, sizeof(out));
+	}
+	return (ok || refused) ? kIOReturnSuccess : kIOReturnError;
+}
+
+static IOReturn
+op2_kmd_call(uint32_t selector, IOExternalMethodArguments *args)
+{
+	switch (selector) {
+	case OP2_KMD_GET_INFO:
+		return op2_kmd_get_info(args);
+
+	case OP2_KMD_LOG:
+		return op2_kmd_log(args);
+
+	case OP2_KMD_SUBMIT:
+		return op2_kmd_submit(args);
+
+	case OP2_KMD_ARENA:
+	case OP2_KMD_ALLOC:
+	case OP2_KMD_FREE:
+	case OP2_KMD_WAIT:
+	case OP2_KMD_SURFACE:
+		/*
+		 * Present and named, but not yet implemented. Naming them in the
+		 * log is deliberate: a plugin that calls one of these and gets
+		 * kIOReturnUnsupported learns exactly which one is missing,
+		 * instead of a generic failure.
+		 */
+		if (selector < 64 || !(op2_agx_seen & (1ULL << (selector & 63)))) {
+			IOLog("OP2 KMD: sel 0x%x not implemented yet\n",
+			    (unsigned)selector);
+		}
+		return kIOReturnUnsupported;
+
+	default:
+		IOLog("OP2 KMD: sel 0x%x unknown\n", (unsigned)selector);
+		return kIOReturnUnsupported;
+	}
+}
+
+/*
+ * A size is not an ABI. Every IOAccel struct method starts with a version or
+ * a magic word, and answering it needs the VALUE, not the length -- so dump
+ * the leading dwords of the input as well. IOLog truncates near 250 chars,
+ * hence six dwords and no more.
+ */
+static void
+op2_agx_dump(const char *tag, const void *p, uint32_t len)
+{
+	uint32_t v[6] = {0, 0, 0, 0, 0, 0};
+	uint32_t n = len / 4;
+
+	if (p == NULL || n == 0) {
+		return;
+	}
+	if (n > 6) {
+		n = 6;
+	}
+	memcpy(v, p, n * 4);
+	IOLog("OP2 AGX:  %s len=%u %08x %08x %08x %08x %08x %08x\n",
+	    tag, len, v[0], v[1], v[2], v[3], v[4], v[5]);
+}
+
 IOReturn
 OP2AGXUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
     __unused void *reference)
 {
 	op2_agx_calls++;
+
+	/* Our own ABI, above AGX's selector space. */
+	if (selector >= OP2_KMD_SEL_BASE) {
+		return op2_kmd_call(selector, args);
+	}
+
+	op2_agx_trace++;
+	if (op2_agx_trace <= OP2_AGX_TRACE) {
+		char tn[32] = {0};
+		proc_selfname(tn, sizeof(tn));
+		IOLog("OP2 AGX: T%u %s sel=%u in=%u out=%u scal=%u/%u ind=%d\n",
+		    (unsigned)op2_agx_trace, tn, selector,
+		    (unsigned)args->structureInputSize,
+		    (unsigned)args->structureOutputSize,
+		    (unsigned)args->scalarInputCount,
+		    (unsigned)args->scalarOutputCount,
+		    args->structureInputDescriptor != NULL ? 1 : 0);
+	}
 
 	if (selector < 64 && !(op2_agx_seen & (1ULL << selector))) {
 		op2_agx_seen |= (1ULL << selector);
@@ -102,6 +536,32 @@ OP2AGXUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
 		    (unsigned)args->scalarInputCount,
 		    (unsigned)args->scalarOutputCount,
 		    args->structureInputDescriptor != NULL ? 1 : 0);
+
+		/*
+		 * The request itself. A descriptor means the driver passed an
+		 * out-of-line buffer, which is the interesting case: that is
+		 * how a client hands over a page list or a command buffer.
+		 */
+		if (args->structureInputDescriptor != NULL) {
+			uint32_t tmp[8];
+			IOByteCount got = args->structureInputDescriptor->
+			    readBytes(0, tmp, sizeof(tmp));
+			op2_agx_dump("in.desc", tmp, (uint32_t)got);
+		} else {
+			op2_agx_dump("in", args->structureInput,
+			    (uint32_t)args->structureInputSize);
+		}
+		if (args->scalarInputCount > 0) {
+			IOLog("OP2 AGX:  scal %08llx %08llx %08llx %08llx\n",
+			    (unsigned long long)(args->scalarInputCount > 0 ?
+			    args->scalarInput[0] : 0),
+			    (unsigned long long)(args->scalarInputCount > 1 ?
+			    args->scalarInput[1] : 0),
+			    (unsigned long long)(args->scalarInputCount > 2 ?
+			    args->scalarInput[2] : 0),
+			    (unsigned long long)(args->scalarInputCount > 3 ?
+			    args->scalarInput[3] : 0));
+		}
 	}
 
 	/*
@@ -124,7 +584,48 @@ OP2AGXUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
 		memset(args->structureOutput, 0, args->structureOutputSize);
 	}
 
+	/* See the header comment: byte 0xE4 of getDriverInfo must be non-zero. */
+	if ((selector == 11 || args->structureOutputSize == 0x1c8) &&
+	    args->structureOutput != NULL &&
+	    args->structureOutputSize >= 0xe8) {
+		((uint8_t *)args->structureOutput)[0xe4] = 1;
+		IOLog("OP2 AGX:  getDriverInfo -> out[0xE4]=1 (%u bytes)\n",
+		    (unsigned)args->structureOutputSize);
+	}
+
+	if (op2_agx_trace <= OP2_AGX_TRACE) {
+		IOLog("OP2 AGX: T%u rc=0x%x sel=%u\n",
+		    (unsigned)op2_agx_trace, kIOReturnSuccess, selector);
+	}
 	return kIOReturnSuccess;
+}
+
+OP2AGXUserClient *
+op2_agx_user_client(IOService *provider, task_t owningTask, void *securityToken,
+    UInt32 type, OSDictionary *properties)
+{
+	OP2AGXUserClient *uc = new OP2AGXUserClient;
+
+	/*
+	 * Log the REQUEST, before the client exists. MTLIOAccelDevice's
+	 * initialiser opens the accelerator twice: once with type=1 for the
+	 * device and once with type=2 for something else. If the second open
+	 * never appears in the log, that open is where it stopped -- and
+	 * without this line a failed open is indistinguishable from one that
+	 * was never attempted.
+	 */
+	IOLog("OP2 AGX: newUserClient requested type=%u\n", (unsigned)type);
+
+	if (uc == NULL) {
+		return NULL;
+	}
+	if (!uc->initWithTask(owningTask, securityToken, type, properties) ||
+	    !uc->attach(provider) || !uc->start(provider)) {
+		IOLog("OP2 AGX: user client create failed\n");
+		uc->release();
+		return NULL;
+	}
+	return uc;
 }
 
 #endif /* ARM64_BOARD_CONFIG_MSM8916 */
