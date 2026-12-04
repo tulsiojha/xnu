@@ -144,6 +144,77 @@ op2_gpu_renders(void)
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
+/*
+ * b587 -- M3: hand the GPU the surface the display pipe is reading.
+ *
+ * The scanout surface is created in start() over LK's framebuffer, so this
+ * file owns its id and the GPU driver does not know it. That is the whole
+ * gap: the driver has been proved correct on a helper surface while the panel
+ * reads nz ~212 of 43,056. One call, one boot argument, one surface.
+ */
+extern "C" int op2_gpu8916_draw_into(uint32_t id, uint32_t box);
+/*
+ * b589 -- the same entry, with a geometry. `w` and `h` are device pixels of the
+ * band the vertex page is built for; the measurement window stays the 64x64
+ * box, so `outside` is expected to read 1 on a band boot.
+ */
+extern "C" int op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w,
+    uint32_t h);
+static uint32_t op2_fb_gputest_at;      /* vsync tick to draw at; 0 = off */
+static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
+/* b589: rows of the band, and the last band draw's own numbers. */
+#define OP2_FB_BAND_ROWS 256U
+/*
+ * b592: THE DRAW IS REPEATED, BECAUSE THE CAPTURE IS THE FRAGILE PART.
+ *
+ * b589, b590 and b591 each made exactly one band draw per boot, and each time
+ * the measurement was one reader away from being lost: b589's draw killed the
+ * boot a tick later, b591's fell inside a console stall that resumed only at
+ * ~126 s (the draw was at ~120 s) and the capture had already given up. A
+ * single event at a single tick makes the experiment as reliable as the
+ * weakest of the console, the reader and the tick.
+ *
+ * So the same draw is made OP2_FB_GPU_REPS times, OP2_FB_GPU_PERIOD ticks
+ * apart. This is NOT a new experiment: every rep re-fills the sentinel and
+ * re-draws the identical stream into the identical surface, so the reps must
+ * agree, and disagreement is itself a finding.
+ *
+ * THE SPACING IS MEASURED, NOT CHOSEN FOR TIDINESS. The tick rate is 60 Hz
+ * (OP2_FB_VSYNC_US = 16667), and the b590 capture confirms it the hard way:
+ * the draw landed at vsync 2153 about 36 s in, and the 3600-tick timeline
+ * lines sit ~62 s apart. So a period of 600 ticks is TEN SECONDS, and four
+ * reps at 30/40/50/60 s would all fall inside the console stall that ate
+ * b591 -- which resumed at about 126 s. A repetition whose whole span is
+ * shorter than the outage it is meant to survive buys nothing.
+ *
+ * Hence 1800 ticks (30 s) x 8: vsync 1810..14410, i.e. 30 s to 240 s. The
+ * first rep stays at 1810 so it is still directly comparable with b589,
+ * b590 and b591, and the last four land after the observed resume. Every
+ * tick is 1810 + k*1800, and 1800 is a multiple of 600, so each rep is still
+ * 10 ticks past a presentClientScan -- the property the original tick was
+ * chosen for.
+ *
+ * The risk this is checked against, not assumed away: draw_band() calls
+ * drawSurface(), which the plugin's sweep already calls 122 times a boot, so
+ * the path is self-contained per call -- it arms, binds and flushes each time.
+ * A rep is the same shape as the sweep's 121st draw, which is why b591's
+ * scissor fix had to exist before this could be written.
+ */
+#define OP2_FB_GPU_PERIOD 1800U
+#define OP2_FB_GPU_REPS      8U
+/*
+ * b590: the sentinel the band's rows are filled with, and the shape of the
+ * map. Defined HERE rather than beside the probe because vsyncFired() -- which
+ * is 200 lines above the probe's body -- passes the value to it. A macro is
+ * only defined below its user if the user is below it too (b472's lesson, the
+ * other way round).
+ */
+#define OP2_FB_BAND_SENT 0xffab12cdU
+#define OP2_FB_BAND_MAPC 48U
+#define OP2_FB_BAND_MAPR  8U
+static uint32_t op2_fb_band_w, op2_fb_band_h, op2_fb_band_id;
+static uint32_t op2_fb_band_nz0, op2_fb_band_nz1, op2_fb_band_tot;
+
 static uint64_t op2_fb_last_kick = 0;
 static uint64_t op2_fb_kick_count = 0;
 static uint64_t op2_fb_present_count; /* moved up: vsyncFired timeline reads it */
@@ -290,6 +361,22 @@ static uint32_t op2_fb_last_cx0 = 0, op2_fb_last_cx1 = 0;   /* content extent */
 static uint32_t op2_fb_last_cy0 = 0, op2_fb_last_cy1 = 0;
 static uint32_t op2_fb_last_cw = 0;       /* surface width it was measured in */
 static uint64_t op2_fb_last_pc = 0;
+/*
+ * b588 -- the sampler, forward-declared for vsyncFired(). It is defined with
+ * the census block far below, and the M3 draw needs it to read the scanout
+ * either side of the draw rather than waiting for the count % 600 readout that
+ * b587's panic never reached.
+ */
+static uint32_t op2_fb_sample_nz(OP2Surface *s, uint32_t cap);
+static uint32_t op2_fb_sample_total(OP2Surface *s);
+static uint32_t op2_fb_samp_x0, op2_fb_samp_x1;
+static uint32_t op2_fb_samp_y0, op2_fb_samp_y1;
+/* b590: the band's sentinel and its reader -- defined next to the sampler,
+ * forward-declared here because the one-shot in vsyncFired() uses them. */
+static void op2_fb_band_fill(OP2Surface *s, uint32_t w, uint32_t h,
+    uint32_t v);
+static void op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h,
+    uint32_t sent);
 
 /*
  * b512: the panel is the only instrument that reads the SCANOUT path, and the
@@ -1534,6 +1621,33 @@ AppleCLCD::start(IOService *provider)
 			    fHeight / 2 - 27, fHeight - 54, fHeight);
 		}
 	}
+	/*
+	 * b587 -- when to make the GPU draw into the scanout, in vsync ticks.
+	 *
+	 * The cmdline has 8 bytes of headroom (247 of 255), which is why the
+	 * argument is a FLAG and the tick is a constant here rather than a
+	 * value on the command line. Off is the default: this is a measurement,
+	 * not a behaviour, and a boot without the flag draws nothing new.
+	 *
+	 * The tick is chosen, not guessed. `presentClientScan` runs when
+	 * (count % 600) == 0 and can copy a client surface over the scanout, so
+	 * the draw is placed just AFTER one of those: 1810 is ten ticks past
+	 * 1800, which leaves a full 590 ticks (about 39 s at 15 Hz) before the
+	 * next scan can overwrite it -- and the panel readout samples every
+	 * 10 s, so it cannot miss a box that lives that long.
+	 */
+	{
+		uint32_t gt = 0;
+		PE_parse_boot_argn("op2gt", &gt, sizeof(gt));
+		op2_fb_gputest_at = (gt != 0) ? 1810U : 0U;
+		if (op2_fb_gputest_at != 0) {
+			IOLog("OP2 FB: b592 M3 armed: %u GPU draws into the "
+			    "scanout, first at vsync %u, then every %u ticks\n",
+			    (unsigned)OP2_FB_GPU_REPS,
+			    (unsigned)op2_fb_gputest_at,
+			    (unsigned)OP2_FB_GPU_PERIOD);
+		}
+	}
 	fVsync->setTimeoutUS(OP2_FB_VSYNC_US);
 
 	IOLog("OP2 FB: fPixels=0x%lx fPhys=0x%llx %ux%u stride=%u\n",
@@ -1980,6 +2094,125 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		}
 	}
 
+	/*
+	 * b587 -- M3: ONE GPU DRAW INTO THE SURFACE THE PIPE IS READING.
+	 *
+	 * Everything F5 proved was proved on a helper surface, so the driver
+	 * could be completely correct and the panel still blank -- and it is
+	 * (nz ~212 of 43,056). This is the first draw in this port aimed at the
+	 * surface the display actually scans out, and it is the same
+	 * drawSurface() the sweep calls: the ONLY variable is the surface id.
+	 *
+	 * One shot, on a boot flag, after the progress bar has finished with
+	 * the surface. The result line carries `changed`, because a draw that
+	 * reports the right colour but wrote nothing is the b514 failure.
+	 * (b592: "one shot" is now OP2_FB_GPU_REPS shots of the same draw --
+	 * see the macro's comment. Everything below describes one rep.)
+	 *
+	 * b588 -- AND THE SURFACE IS SAMPLED EITHER SIDE OF THE DRAW. b587's
+	 * boot died at vsync 1811, one tick after its draw, so the `no swap`
+	 * readout at count % 600 never arrived and the capture had no panel
+	 * number at all. `nz` is the same measure the readout uses, taken here
+	 * from the same surface, so the delta is attributable whether or not
+	 * the boot survives to 2400. The sampler strides 8 in x and y: a 64x64
+	 * box at (0,0) is 64 of this surface's 6,420 samples.
+	 *
+	 * b589 -- AND THE TARGET IS THE SURFACE THE COMPOSITOR SHOWS, NOT THE
+	 * PANEL BUFFER. b588 measured why the panel never moved: `present()`
+	 * COPIES surface 2 -- the client's 1242x2208 render surface at
+	 * 0x95f54000 -- over 0x83200000 on every present (`FB CP: copy=4 …
+	 * dst_nz=1`), and `direct=0x95f54000` is the flip this driver does not
+	 * make. So a draw into the panel buffer is erased before the panel can
+	 * see it. This boot aims at `op2_fb_last_shown_id`, waits for a present
+	 * to have happened so the id is real, and draws a BAND rather than a
+	 * 64x64 box -- 4,096 px of a 2,743,296-px surface is 0.15%, which is
+	 * under one pixel of the panel after the 1242->480 downsampler, so the
+	 * box could never have been visible even in the right surface.
+	 *
+	 * b590 -- AND THE BAND'S EXTENT IS MEASURED, NOT INFERRED. b589 read
+	 * `nz 212 -> 308`, i.e. +96 samples, and no colour in that number can
+	 * say whether the band is 32 px of cyan or 1242 px of black. So the
+	 * rectangle is filled with a sentinel before the draw and classified
+	 * after it (see op2_fb_band_probe). Nothing about the draw changes on
+	 * this boot: same stream, same program, same geometry, same target.
+	 *
+	 * The prefill is NOT drawSurface()'s: that one is gated on
+	 * `gOP2FsArm` and writes 0xa5a5a5a5 to nothing at all on arm 0
+	 * (`fillW = !gOP2FsArm ? 0U : …`), which is why b589's `changed
+	 * 0/4096` was a statement about the client's own pixels and not about
+	 * the draw. Here the sentinel is written by this block, once, on the
+	 * path that also makes the draw.
+	 */
+	if (op2_fb_gputest_at != 0 && op2_fb_gputest_n < OP2_FB_GPU_REPS &&
+	    fb->fSurface != NULL && op2_fb_last_shown_id != 0 &&
+	    count >= (uint64_t)op2_fb_gputest_at +
+	    (uint64_t)op2_fb_gputest_n * (uint64_t)OP2_FB_GPU_PERIOD) {
+		OP2Surface *tgt = op2_surface_copy(op2_fb_last_shown_id);
+		uint32_t nzBefore = 0, nzAfter = 0, nzTotal = 0;
+		uint32_t sw = 0, sh = 0, bw = 0, bh = 0;
+		int wrote;
+
+		/*
+		 * b592: the count is bumped BEFORE the work, not after. A rep that
+		 * refuses (no surface, no service) must consume its slot, or the
+		 * gate re-fires on the very next tick and a refusal becomes a
+		 * 15 Hz loop -- the b560 shape, a flag that never advances.
+		 */
+		op2_fb_gputest_n++;
+		IOLog("OP2 FB: b592 rep %u of %u at vsync %u -- the same draw, "
+		    "repeated so a capture that starts late still sees one\n",
+		    (unsigned)op2_fb_gputest_n, (unsigned)OP2_FB_GPU_REPS,
+		    (unsigned)count);
+		if (tgt != NULL) {
+			sw = tgt->width;
+			sh = tgt->height;
+			bw = sw;
+			bh = (OP2_FB_BAND_ROWS < sh) ?
+			    OP2_FB_BAND_ROWS : sh;
+			nzBefore = op2_fb_sample_nz(tgt, 0x7fffffffu);
+			nzTotal  = op2_fb_sample_total(tgt);
+			IOLog("OP2 FB: b590 before: surface %u %ux%u bpr %u nz "
+			    "%u/%u content x %u..%u y %u..%u\n",
+			    (unsigned)op2_fb_last_shown_id, sw, sh,
+			    (unsigned)tgt->bytesPerRow, nzBefore, nzTotal,
+			    (unsigned)op2_fb_samp_x0,
+			    (unsigned)op2_fb_samp_x1,
+			    (unsigned)op2_fb_samp_y0,
+			    (unsigned)op2_fb_samp_y1);
+			op2_fb_band_fill(tgt, sw, bh, OP2_FB_BAND_SENT);
+		}
+		op2_fb_band_w = bw;
+		op2_fb_band_h = bh;
+		op2_fb_band_id = op2_fb_last_shown_id;
+		wrote = op2_gpu8916_draw_band(op2_fb_last_shown_id, 64, bw, bh);
+		if (tgt != NULL) {
+			nzAfter = op2_fb_sample_nz(tgt, 0x7fffffffu);
+			IOLog("OP2 FB: b590 after: nz %u/%u content x %u..%u "
+			    "y %u..%u\n", nzAfter, nzTotal,
+			    (unsigned)op2_fb_samp_x0,
+			    (unsigned)op2_fb_samp_x1,
+			    (unsigned)op2_fb_samp_y0,
+			    (unsigned)op2_fb_samp_y1);
+			op2_fb_band_probe(tgt, sw, bh, OP2_FB_BAND_SENT);
+			tgt->release();
+		}
+		op2_fb_band_nz0 = nzBefore;
+		op2_fb_band_nz1 = nzAfter;
+		op2_fb_band_tot = nzTotal;
+		IOLog("OP2 FB: b590 M3 band into the COMPOSITOR's surface %u at "
+		    "vsync %u -> %d dword(s); the band is %ux%u of a %ux%u "
+		    "surface, and `present()` copies that surface over the "
+		    "panel buffer\n",
+		    (unsigned)op2_fb_last_shown_id, (unsigned)count, wrote,
+		    (unsigned)bw, (unsigned)bh, sw, sh);
+		IOLog("OP2 FB: b590 M3 source nz %u -> %u of %u (delta %d) on "
+		    "surface %u -- this is the surface the compositor reads, so "
+		    "panel_nz must follow within one present\n",
+		    nzBefore, nzAfter, nzTotal,
+		    (int)nzAfter - (int)nzBefore,
+		    (unsigned)op2_fb_last_shown_id);
+	}
+
 	IOLockLock(fb->fLock);
 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
 		IOMobileFramebufferUserClient *client =
@@ -2163,9 +2396,12 @@ get32(const uint8_t *p, uint32_t off)
  * i.e. 16% of the width), while a lock screen's clock and date span the
  * upper area at most of the width. Tracking the extent costs nothing -- the
  * sampler already visits these pixels.
+ *
+ * b588 -- the four variables are DEFINED near the top of this file, next to
+ * the other things vsyncFired() reads, and forward-declared here by that
+ * definition rather than repeated: a second `static uint32_t op2_fb_samp_x0;`
+ * at file scope is a redefinition, not a redeclaration.
  */
-static uint32_t op2_fb_samp_x0, op2_fb_samp_x1;
-static uint32_t op2_fb_samp_y0, op2_fb_samp_y1;
 
 static uint32_t
 op2_fb_sample_nz(OP2Surface *s, uint32_t cap)
@@ -2255,6 +2491,237 @@ op2_fb_sample_nz_bottom(OP2Surface *s, uint32_t cap)
 		}
 	}
 	return nz;
+}
+
+/*
+ * b590 -- THE BAND'S OWN EXTENT, AND WHY A COLOUR IS NOT AN EXTENT.
+ *
+ * b589's band reached the panel (a cyan P, docs/11 §7.123) but it is narrow
+ * where the geometry asked for 1242, and that number is an INFERENCE: `nz 212
+ * -> 308` is a count on an 8-pixel grid and more than one (width, height) pair
+ * fits it. The user's eye picked 32 -- "half the square's width" against the
+ * 64-pixel box -- and an eye is not a measurement either.
+ *
+ * Three states have to be separated, and only a sentinel separates them:
+ *
+ *   the draw wrote nothing there     -> the sentinel survives
+ *   the draw wrote BLACK there       -> zero, which a count of non-zero
+ *                                       samples reads as "nothing"
+ *   the draw wrote a colour there    -> neither
+ *
+ * b589 could not tell the first from the second, because both read as an
+ * absence of non-zero samples -- and that is the whole reason its band could
+ * have been 1242 wide and black, or 32 wide and cyan, with the same `+96`.
+ * So the band's rows are filled with a value no program in this driver
+ * produces (0xffab12cd) BEFORE the draw, and every pixel afterwards is
+ * classified against it:
+ *
+ *   ours       opaque cyan within the dithering b579 recorded (G 0x77/0x78)
+ *   zero       a black write
+ *   other      a blend, or a third writer -- its value is printed
+ *   untouched  the sentinel, i.e. the draw never reached that pixel
+ *
+ * The extent below is the bbox of everything that is NOT the sentinel, so it
+ * does not depend on the colour at all: it is the same number whether the
+ * band came out cyan, black or blended.
+ *
+ * The sentinel is also a ruler for the panel: 1242 rows of it are copied down
+ * to 480 on the next present, so a boot that shows a full-width band of it
+ * with a narrow cyan strip inside has measured the downsampler as well as the
+ * draw -- and a boot that shows the strip alone has measured the draw.
+ */
+/*
+ * True for a fragment of the probe's own output.
+ *
+ * b591 -- THE BYTE ORDER IS MEASURED, NOT ASSUMED, AND b590 GOT IT WRONG.
+ * b590 tested R in bits 0..7 and B in bits 16..23, which is the reading a
+ * dword has if you think of it as RGBA. It is not: this driver's fragments are
+ * BGRA in memory, so byte 0 is B, byte 1 is G, byte 2 is R and byte 3 is A --
+ * the same order RULES records from b554 ("0xffff0000 is RED, byte 2"). The
+ * consequence was a label and not a measurement: the band's 8192 pixels were
+ * counted as `other` and printed as `other first ff78ffff/8192`, which is the
+ * fragment colour to the byte, so the extent and the untouched count were
+ * right and only the bucket was wrong. 0xff78ffff is B=ff G=ff R=78 A=ff.
+ */
+static bool
+op2_fb_band_ours(uint32_t v)
+{
+	const uint32_t b = v & 0xffU;
+	const uint32_t g = (v >> 8) & 0xffU;
+	const uint32_t r = (v >> 16) & 0xffU;
+
+	return (v >> 24) == 0xffU && b >= 0xf0U && g >= 0xf0U &&
+	    r >= 0x60U && r <= 0x90U;
+}
+
+/* The sentinel, over rows 0..h-1 of `w` columns, at the surface's own pitch. */
+static void
+op2_fb_band_fill(OP2Surface *s, uint32_t w, uint32_t h, uint32_t v)
+{
+	uintptr_t base;
+	uint32_t y, x;
+
+	if (s == NULL || w == 0U || h == 0U || s->memory == NULL) {
+		IOLog("OP2 FB: b590 sentinel NOT written -- no surface\n");
+		return;
+	}
+	if ((uint64_t)s->offset + (uint64_t)h * s->bytesPerRow >
+	    s->memory->getLength() || (uint64_t)w * 4U > s->bytesPerRow) {
+		IOLog("OP2 FB: b590 sentinel NOT written -- %ux%u does not fit "
+		    "bpr %u of %llu bytes\n", w, h, s->bytesPerRow,
+		    s->memory->getLength());
+		return;
+	}
+	base = s->kernelAddress() + s->offset;
+	for (y = 0; y < h; y++) {
+		uint32_t *row = (uint32_t *)(base + (uint64_t)y * s->bytesPerRow);
+
+		for (x = 0; x < w; x++) {
+			row[x] = v;
+		}
+	}
+	/* Clean+invalidate by VA: b586 measured that this, not the flush alone,
+	 * is what makes a page the CPU wrote coherent for the GPU. */
+	op2_civac((vm_offset_t)base, (vm_size_t)((uint64_t)h * s->bytesPerRow));
+	IOLog("OP2 FB: b590 sentinel 0x%08x into rows 0..%u of %u columns, "
+	    "bpr %u\n", v, h - 1U, w, s->bytesPerRow);
+}
+
+/* What the draw did to the sentinel, over the same rectangle. */
+static void
+op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h, uint32_t sent)
+{
+	static const uint32_t rows[] = { 0U, 1U, 63U, 64U, 128U, 255U };
+	uintptr_t base;
+	uint32_t y, x, i;
+	uint32_t nSent = 0U, nZero = 0U, nOurs = 0U, nOther = 0U;
+	uint32_t bx0 = 0xffffffffU, bx1 = 0U, by0 = 0xffffffffU, by1 = 0U;
+	uint32_t ov[4] = { 0U, 0U, 0U, 0U }, oc[4] = { 0U, 0U, 0U, 0U };
+
+	if (s == NULL || w == 0U || h == 0U || s->memory == NULL ||
+	    (uint64_t)s->offset + (uint64_t)h * s->bytesPerRow >
+	    s->memory->getLength() || (uint64_t)w * 4U > s->bytesPerRow) {
+		IOLog("OP2 FB: b590 probe NOT run -- the rectangle does not fit\n");
+		return;
+	}
+	base = s->kernelAddress() + s->offset;
+	/* The GPU wrote here; read RAM, not a stale line. */
+	op2_civac((vm_offset_t)base, (vm_size_t)((uint64_t)h * s->bytesPerRow));
+
+	for (y = 0; y < h; y++) {
+		const uint32_t *row =
+		    (const uint32_t *)(base + (uint64_t)y * s->bytesPerRow);
+
+		for (x = 0; x < w; x++) {
+			const uint32_t v = row[x];
+
+			if (v == sent) {
+				nSent++;
+				continue;
+			}
+			if (x < bx0) bx0 = x;
+			if (x > bx1) bx1 = x;
+			if (y < by0) by0 = y;
+			if (y > by1) by1 = y;
+			if (v == 0U) {
+				nZero++;
+			} else if (op2_fb_band_ours(v)) {
+				nOurs++;
+			} else {
+				nOther++;
+				for (i = 0U; i < 4U; i++) {
+					if (oc[i] != 0U && ov[i] == v) {
+						oc[i]++;
+						break;
+					}
+					if (oc[i] == 0U) {
+						ov[i] = v;
+						oc[i] = 1U;
+						break;
+					}
+				}
+			}
+		}
+	}
+	if (bx0 == 0xffffffffU) {
+		IOLog("OP2 FB: b590 written NOTHING in %ux%u -- all %u px are "
+		    "still the sentinel\n", w, h, nSent);
+	} else {
+		IOLog("OP2 FB: b590 written x %u..%u y %u..%u (%ux%u) -- ours "
+		    "%u zero %u other %u untouched %u\n", bx0, bx1, by0, by1,
+		    bx1 - bx0 + 1U, by1 - by0 + 1U, nOurs, nZero, nOther, nSent);
+		IOLog("OP2 FB: b590 other first %08x/%u %08x/%u %08x/%u "
+		    "%08x/%u\n", ov[0], oc[0], ov[1], oc[1], ov[2], oc[2],
+		    ov[3], oc[3]);
+	}
+
+	/* The same rectangle, six rows of it, run by run. A band clipped on its
+	 * left edge and one clipped on its right are the same bbox and different
+	 * rows, so the rows are what tells them apart. */
+	for (i = 0U; i < 6U; i++) {
+		const uint32_t r = rows[i];
+		uint32_t fx = 0xffffffffU, lx = 0U, nO = 0U, nZ = 0U, nS = 0U;
+		const uint32_t *row;
+
+		if (r >= h) {
+			continue;
+		}
+		row = (const uint32_t *)(base + (uint64_t)r * s->bytesPerRow);
+		for (x = 0; x < w; x++) {
+			const uint32_t v = row[x];
+
+			if (v == sent) {
+				nS++;
+				continue;
+			}
+			if (fx == 0xffffffffU) fx = x;
+			lx = x;
+			if (v == 0U) nZ++;
+			else if (op2_fb_band_ours(v)) nO++;
+		}
+		if (fx == 0xffffffffU) {
+			IOLog("OP2 FB: b590 row %u all sentinel\n", r);
+		} else {
+			IOLog("OP2 FB: b590 row %u x %u..%u ours %u zero %u "
+			    "sent %u\n", r, fx, lx, nO, nZ, nS);
+		}
+	}
+
+	/* Eight rows of map: 48 columns of the rectangle, each cell classified
+	 * by four samples. A 32-pixel strip is 1.2 cells wide here, which is
+	 * coarse on purpose -- the numbers above are the measurement and this
+	 * is the shape a reader can compare with the panel. */
+	for (i = 0U; i < OP2_FB_BAND_MAPR; i++) {
+		char line[OP2_FB_BAND_MAPC + 1U];
+		const uint32_t y0 = (h * i) / OP2_FB_BAND_MAPR;
+		const uint32_t y1 = (h * (i + 1U)) / OP2_FB_BAND_MAPR;
+
+		for (x = 0U; x < OP2_FB_BAND_MAPC; x++) {
+			const uint32_t x0 = (w * x) / OP2_FB_BAND_MAPC;
+			const uint32_t x1 = (w * (x + 1U)) / OP2_FB_BAND_MAPC;
+			const uint32_t xm = (x0 + x1) / 2U;
+			const uint32_t ym = (y0 + y1) / 2U;
+			const uint32_t sx[4] = { x0, xm, x0, xm };
+			const uint32_t sy[4] = { y0, y0, ym, ym };
+			uint32_t k, nHit = 0U, nO = 0U, nZ = 0U;
+
+			for (k = 0U; k < 4U; k++) {
+				const uint32_t v = *(const uint32_t *)
+				    (base + (uint64_t)sy[k] * s->bytesPerRow +
+				    (uint64_t)sx[k] * 4U);
+
+				if (v == sent) continue;
+				nHit++;
+				if (v == 0U) nZ++;
+				else if (op2_fb_band_ours(v)) nO++;
+			}
+			line[x] = (nHit == 0U) ? '.' :
+			    (nO >= nZ) ? ((nHit == 4U) ? '#' : '+') :
+			    ((nHit == 4U) ? '0' : '-');
+		}
+		line[OP2_FB_BAND_MAPC] = 0;
+		IOLog("OP2 FB: b590 map r%u|%s|\n", i, line);
+	}
 }
 
 /* op2_fb_swap_count and op2_fb_present_no_target moved to the B179 instrument

@@ -70,6 +70,7 @@
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -1063,6 +1064,35 @@ OSDefineMetaClassAndStructors(OP2GPU8916, IOService);
  * is the narrowest way to tell it without exposing the privates.
  */
 static OP2GPU8916 *gOP2GPU8916Instance;
+
+/*
+ * b588 -- THE DRAW LOCK, AND WHY IT IS NOT OPTIONAL.
+ *
+ * b587 called drawSurface() from the framebuffer's vsync workloop while the
+ * plugin's thread was inside it, and the kernel died: `x24` held two copies of
+ * arm 19's fragment colour and `ldr x8, [x24, #0x40]` faulted at x24+0x40,
+ * inside the namecache hash array. Nothing in this file serialised anything --
+ * `op2_gpu_ring_append()` reads CP_RB_WPTR and returns it as the append
+ * position, so two threads that both read it build at the same offset and the
+ * GPU executes a blend of two PM4 streams.
+ *
+ * The lock is held by the two ENTRY POINTS and not by the callers of them:
+ * `op2_kmd_submit()` takes it around the name and the draw (the name must be
+ * inside, or a draw can have `gOP2FsWhere` changed under it), and
+ * `op2_gpu8916_draw_into()` takes it around its one draw. `drawSurface()`
+ * REFUSES if it is entered without it.
+ *
+ * That refusal is the point. b524's rule is that a guard which runs after the
+ * write cannot prevent the write, and a lock taken by the caller has the same
+ * shape -- it protects only the callers that remember. So the guard sits
+ * INSIDE the function that must not be re-entered, where it cannot be
+ * forgotten, and the mutex itself is what the two entry points share.
+ */
+static IOLock *gOP2DrawLock;
+static uint32_t gOP2DrawLocked;         /* inside drawSurface() right now */
+static uint32_t gOP2DrawLockWait;       /* begin() had to block: a collision */
+static uint32_t gOP2DrawUnlockedCalls;  /* drawSurface() entered without it */
+static uint32_t gOP2DrawLockNoAlloc;    /* begin() with no lock: said once */
 
 bool
 OP2GPU8916::getInfo(Info *out)
@@ -3654,6 +3684,169 @@ static void    *gOP2TexBVirt;
 static uint32_t gOP2C3TexBPhys;
 static bool     gOP2TexB;
 /*
+ * b575 -- THE DESCRIPTOR PROBE. Written by drawSurface() and read by
+ * drawPrepare() through the same one-expression rule the scissor and the mip
+ * table already follow: the value that goes into TEX_CONST_0 is the value the
+ * caller set, with no second copy to disagree with it.
+ *
+ * Zero is identity, so every draw outside the overlap branch -- and every draw
+ * before this boot -- keeps the descriptor it has always had.
+ *
+ * It is declared HERE, above drawPrepare(), because that is where it is read.
+ * b563 paid for the other arrangement: a symbol defined below its user is a
+ * build error whose message names the symbol and not the ordering.
+ */
+static uint32_t gOP2C3DescSwiz;
+
+/*
+ * b578 -- WHICH HALF OF AN ARM PAIR THIS ARM IS.
+ *
+ * b577 closed the within-arm question: the mip table is latched for a second
+ * draw exactly as the descriptor is, so the whole texture state is captured
+ * once per ARM. But b565 changed the same table entry across arms and the
+ * colour followed, so the state DOES update at an arm boundary -- and nothing
+ * this driver does differs between the two cases except which arm it is.
+ *
+ * So the pair moves the composite across the boundary instead of fighting it:
+ *
+ *   even arm  pre-fill, then draw 1 (whole box, page B, no blend)
+ *   odd  arm  NO pre-fill, then draw 2 (left half, page A, blend per rung)
+ *
+ * The right half of the odd arm is the even arm's own output, untouched --
+ * which is the control, and also the proof that the surface persists between
+ * arms (if it did not, the right half would not be page B's magenta).
+ *
+ * Declared here, above drawSurface() and above the pre-fill it guards, for the
+ * reason b563 paid for.
+ */
+static bool     gOP2C3PairSecond;
+
+/*
+ * b579 -- F5 TEST 4: WHICH FRAGMENT PROGRAM THE ARM RUNS.
+ *
+ * 0 = kIr3SamTex (samples TPL1 at the UV -> the texel's colour)
+ * 1 = kIr3FsProbe (constants only, no sampler -> 0xffbfffff)
+ *
+ * b578 showed the frame is a PAIR of arms and that the texture state is
+ * re-read at that boundary. F5's fourth test asks the same question about the
+ * PROGRAM rather than about the data, and it is the one question F4b-2a left
+ * open (7.19): the refusal by name and the selection logic are proved, but not
+ * that a program placed by the name runs.
+ *
+ * This is a STATE VARIABLE compared against the arm's want, not a flag, for
+ * the reason b563 paid for: a one-shot flag cannot serve two transitions, and
+ * this boot needs one per frame.
+ */
+static uint32_t gOP2C3Prog;
+static uint32_t gOP2C3ProgN;        /* program writes actually issued      */
+
+/*
+ * b580 -- THE RING, PER ARM.
+ *
+ * WHY THIS BOOT EXISTS. b578 and b579 both have exactly eight anomalous arms
+ * -- 8, 22, 38, 52, 68, 98 with a damaged half, and 82, 112 with a third
+ * colour -- on two different images, with two different variables. The gaps
+ * between them alternate 14, 16, 14, 16, so the underlying period is about
+ * THIRTY DRAWS, which is not a number either boot's change could produce.
+ *
+ * The wrap is already excluded by arithmetic: the capture wraps at draw 97 and
+ * draw 177, so the ring's own period is about 80 draws, not 30. What is not
+ * excluded is WHERE IN THE RING each draw starts. A draw that begins near the
+ * end of the buffer, or one whose append raced a wrap, is a different draw from
+ * one that begins at offset 0 -- and nothing in the record says which of the
+ * eight arms those were.
+ *
+ * So this boot adds no mechanism and changes no colour. It records, per arm,
+ * where the draw's own stream began, how long it was, whether the append
+ * wrapped, what the fences returned, and the WPTR/RPTR pair the append saw. The
+ * verdict then asks whether the eight arms cluster in that space. If they do,
+ * the anomaly is the ring and the next boot is about the ring. If they do not,
+ * the ring is excluded by measurement rather than by arithmetic, and the search
+ * moves to whatever else has a period near 30 draws.
+ *
+ * One line per ARM, not per pair: the two arms of a pair are two submissions,
+ * and the anomaly has appeared in each of them in a different boot (68/98 lost
+ * the ODD arm's draw; 82/112 lost the even arm's constant block). A line that
+ * printed only the pair would read one side and claim two.
+ */
+static uint32_t gOP2C3RingStart;
+static uint32_t gOP2C3RingW;
+static uint32_t gOP2C3RingNeed;
+static uint32_t gOP2C3RingWrap;
+static uint32_t gOP2C3RingLanded;
+static uint32_t gOP2C3RingWp0;
+static uint32_t gOP2C3RingWp1;
+static uint32_t gOP2C3RingRp1;
+static uint32_t gOP2C3RingSeq;
+
+/*
+ * b581 -- WHEN, as well as WHICH.
+ *
+ * b580 excluded the ring by measurement and left one number standing: two
+ * clocks of exactly 60 SUBMISSIONS, offset 28. Nothing in this port counts in
+ * sixties -- `gOP2ArmN` and `gOP2DrawSeq` are plain counters, the plugin has no
+ * periodic logic, and the only periodic machinery was the ring, which is now
+ * out. So the period belongs to something this port does not count, and the
+ * only two candidates are a wall clock and a GPU-internal count. These four
+ * fields are what separates them.
+ *
+ *   gap   wall time from the previous arm's line to this one's. If the eight
+ *         anomalous arms sit at a near-constant gap while their `seq` drifts,
+ *         something fires on a TIMER. If `seq` is constant and `gap` drifts,
+ *         the period is inside the GPU and a slower or faster sweep would not
+ *         move it.
+ *   dur   the longest fence wait inside the arm. An arm whose submission
+ *         stalled should be visible here even when its pixels are right.
+ *   subs  how many submissions the arm made. A draw that never reached the
+ *         ring is not a draw that landed, and `landed 4` cannot tell them
+ *         apart on its own.
+ *   fv    the fence value the last of them used, so `dur` is attributable to
+ *         a specific four-dword handshake rather than to "the arm".
+ *
+ * Zeroed at the arm tick, not at the line, so the window is exactly one arm
+ * (b580's line prints after the arm's draws, which would otherwise let arm 1's
+ * work be counted against arm 2).
+ */
+static uint32_t gOP2C3ArmDurUs;     /* longest fence wait inside this arm   */
+static uint32_t gOP2C3ArmSubs;      /* drawInto() submissions this arm      */
+static uint32_t gOP2C3ArmFence;     /* fence value of the last submission   */
+static uint64_t gOP2C3ArmPrevT;     /* previous arm line's timestamp, 0=none */
+
+/*
+ * b578 -- slot 14's mip[0] as the ODD arm left it.
+ *
+ * The pair is now two arms, so the two sides of the one variable cannot both
+ * be read inside one arm: by the time the even arm's line prints, the page
+ * holds the even arm's own write. This carries the odd arm's value across the
+ * boundary so the verdict can compare the pair instead of the last writer --
+ * the same reason b577 captured `mipb1` before draw 2, one arm wider.
+ */
+static uint32_t gOP2C3MipBPrev;
+
+/*
+ * b578 -- THE BLEND, DECIDED BEFORE THE PRE-FILL. The pre-fill has to know
+ * whether this arm is compositing, because that is what decides whether draw
+ * 2's destination is the other arm's pixels or the sentinel, so the blend
+ * state is computed at the top of drawSurface() rather than in the overlap
+ * branch.
+ *
+ * b579 -- gOP2BlendSaid is GONE with the blend rung it announced. It was the
+ * one-shot that kept the transition printed once; b579's transition is the
+ * program write, which prints every time it happens and counts itself, so the
+ * flag has no writer left and -O2 would have deleted it and its string.
+ */
+
+/*
+ * b576 -- WHICH TRANSPORT THE SAMPLER AND DESCRIPTOR LOADS USE.
+ *
+ * False is the indirect form this driver has used since b472 and the one b575
+ * measured as one-shot; true is fd3's own SS_DIRECT, where the dwords ride in
+ * the ring. Declared here, above op2_c3_tex_state(), for the reason b563 paid
+ * for: a symbol defined below its user is a build error whose message names
+ * the symbol and not the ordering.
+ */
+static bool     gOP2C3TexDirect;
+/*
  * b566 -- THE BLEND FLAG. Not a page and not a program: it changes two dwords
  * in the 0x20c0 packet (MRT0.CONTROL and MRT0.BLEND_CONTROL), which the stream
  * writes on every draw, so it needs no bind and no invalidation. That is the
@@ -3673,8 +3866,75 @@ static bool     gOP2BlendOn;
  */
 static bool     gOP2Overlap;
 #define A306_OVERLAP_SPLIT  32U     /* the second quad's right edge, px     */
-#define A306_OVERLAP_ARM    60U     /* two draws, from the next arm draw    */
-#define A306_BLEND_ARM      90U     /* blend on, from the next arm draw     */
+#define A306_OVERLAP_ARM    0U      /* b578: the pair runs from arm 2      */
+/*
+ * b568 -- THE SEPARATOR. b567's overlap left the left half at draw 1's colour
+ * in all 60 arms, and TWO mechanisms produce that identically:
+ *
+ *   the scissor discarded every fragment of draw 2, or
+ *   mip[0] never moved back to page A, so draw 2 wrote draw 1's colour.
+ *
+ * Both give "left half unchanged" and both give `changed 0`, so no number in
+ * b567's capture separates them. This rung does, by removing ONE of them:
+ * for arms 61..75 the second draw is NOT clipped, so it differs from draw 1
+ * by mip[0] alone.
+ *
+ *   whole box 0x8000ff00   the page switch works; the scissor was the killer
+ *   whole box 0xffff00ff   the page switch does not reach the second draw,
+ *                          and the scissor is innocent
+ *
+ * From arm 76 the clip returns, so the same frame still carries the three
+ * regions b567 asked for.
+ */
+#define A306_SPLIT1_ARM     0U      /* b575: the split is unconditional   */
+/*
+ * b578 -- THE PAIR, AND THE BLEND RUNG ACROSS IT.
+ *
+ * b577 proved the texture state is captured once per ARM: slot 14 pointed at
+ * page A for draw 2, the descriptor was byte-identical, and draw 2 still
+ * sampled page B. b565 moved the same entry ACROSS arms and the colour
+ * followed. So the composite moves across the boundary:
+ *
+ *   odd  arm   pre-fill, then draw 1: whole box from page B   0xffff00ff
+ *   even arm   NO pre-fill, then draw 2: left half from page A
+ *
+ *   pairs  1.. 30 (arms 1..60)   no blend
+ *                  left 0x8000ff00 if the state updates across the boundary
+ *   pairs 31.. 60 (arms 61..120) blend
+ *                  left 0x??7f807f = the MIX, i.e. F5 test 3b
+ *
+ * The unblended rung is what keeps the blend from being confounded with the
+ * page: a mix proves nothing if the two arms never sampled different pages.
+ * The right half is the odd arm's output, never repainted -- the control.
+ */
+#define A306_PAIR_BLEND_ARM 60U     /* blend ON from the next arm draw    */
+/*
+ * b579 -- WHERE THE PROGRAM SWAP STARTS.
+ *
+ * Reuses b578's arm boundary and its pair, because the frame shape is already
+ * the right one: the odd arm paints the whole box and the even arm paints only
+ * its left half, so one frame carries two regions that two different arms
+ * wrote. b578 varied the PAGE across that boundary; this varies the PROGRAM
+ * and pins the page, so a half that changes colour can only have changed
+ * because the program did.
+ *
+ *   pairs  1.. 30 (arms 1..60)   BOTH arms kIr3SamTex, page B
+ *                  left 0xffff00ff right 0xffff00ff -- the control
+ *   pairs 31.. 60 (arms 61..120) even arm kIr3FsProbe, page B still
+ *                  left 0xffbfffff right 0xffff00ff -- F5 test 4
+ *
+ * The control rung is not decoration: without it, a left half of 0xffbfffff
+ * would be equally consistent with "the probe ran" and with "the sampler
+ * never ran on this half at all".
+ */
+#define A306_PROG_SWAP_ARM  60U     /* the probe from the next arm draw   */
+/*
+ * b576 -- WHERE THE TRANSPORT RUNG STARTED. Kept as a documented constant and
+ * not as a rung: b577 pins gOP2C3TexDirect false, because b576 measured the
+ * transport as inert in 28+28 frames. Flip this back to a live comparison
+ * only if something else makes the descriptor refresh.
+ */
+#define A306_TEX_DIRECT_ARM 90U
 /*
  * b566 -- RB BLEND, the field F5's composite test needs and this stream has
  * never written. docs/08 has carried RB_MRT[0].BLEND_CONTROL at 0x20c7 as 0
@@ -3848,6 +4108,24 @@ extern "C" void
 op2_c3_fs_arm_tick(void)
 {
 	gOP2ArmN++;
+	/*
+	 * b581 -- each arm's timing window opens here, at the one place that
+	 * knows a submission is an arm. `dur` is a max and `subs` a count, so
+	 * both have to start at zero or arm N would inherit arm N-1's stall.
+	 */
+	gOP2C3ArmDurUs = 0U;
+	gOP2C3ArmSubs  = 0U;
+	gOP2C3ArmFence = 0U;
+	/*
+	 * b578 -- WHICH HALF OF THE PAIR THIS ARM IS. Arm 1 is the first of
+	 * the first pair (it goes through the single-draw path, which does the
+	 * same thing draw 1 does), so the compositing arm is the EVEN one.
+	 *
+	 * Set here and not in drawSurface() because drawSurface() is also
+	 * called by the plugin's own draws, where gOP2ArmN is not an arm at
+	 * all; the tick is the only place that knows a submission is an arm.
+	 */
+	gOP2C3PairSecond = ((gOP2ArmN & 1U) == 0U);
 	if (gOP2FsAltOn || gOP2VsAlt) {
 		return;
 	}
@@ -3881,7 +4159,7 @@ op2_c3_fs_arm_tick(void)
 		if (gOP2ShaderFsVirt == NULL || gOP2ShaderFsPhys == 0U ||
 		    gOP2C3TexPhys == 0U || gOP2C3TexBPhys == 0U) {
 			if (gOP2FsAltRefused++ == 0U) {
-				IOLog("OP2 GPU8916 F4b-2b: b567 REFUSED at arm "
+				IOLog("OP2 GPU8916 F4b-2b: b574 REFUSED at arm "
 				    "draw %u: FS page %p/0x%08x, tex A 0x%08x "
 				    "tex B 0x%08x -- the sampler is not "
 				    "installed\n",
@@ -3907,13 +4185,13 @@ op2_c3_fs_arm_tick(void)
 		 * reading of two changes instead of one.
 		 */
 		gOP2TexB = true;
-		IOLog("OP2 GPU8916 F4b-2b: b567 FS SAMPLER at arm draw %u: page "
-		    "0x%08x <- kIr3SamTex, mip[0] <- page B 0x%08x. Every rung "
-		    "samples, so arm 6 (CONST@128, texel 12) must stay BLACK in "
-		    "all of them; arms 1..%u must be 0xffff00ff over the whole "
-		    "box\n",
+		IOLog("OP2 GPU8916 F4b-2b: b578 FS SAMPLER at arm draw %u: page "
+		    "0x%08x <- kIr3SamTex, slot 14 mip[0] <- page B 0x%08x. "
+		    "From arm 2 the frame is a PAIR of arms: odd arms draw "
+		    "page B over the whole box, even arms composite page A on "
+		    "the left half\n",
 		    (unsigned)gOP2ArmN, (unsigned)gOP2ShaderFsPhys,
-		    (unsigned)gOP2C3TexBPhys, (unsigned)A306_OVERLAP_ARM);
+		    (unsigned)gOP2C3TexBPhys);
 		return;
 	}
 	if (!gOP2Overlap) {
@@ -3921,31 +4199,35 @@ op2_c3_fs_arm_tick(void)
 			return;
 		}
 		gOP2Overlap = true;
-		IOLog("OP2 GPU8916 F4b-2b: b567 OVERLAP ON at arm draw %u "
-		    "(after %u): two draws per arm -- page B over the whole box, "
-		    "then page A clipped to x<%u. Expect the LEFT HALF "
-		    "0xffff00ff -> 0x8000ff00 and the right half unchanged. A "
-		    "left half still 0xffff00ff means the second draw did not "
-		    "land; a WHOLE box 0x8000ff00 means the screen scissor did "
-		    "not clip\n",
+		IOLog("OP2 GPU8916 F4b-2b: b578 OVERLAP ON at arm draw %u "
+		    "(after %u): odd arms pre-fill and draw page B over the "
+		    "WHOLE box; even arms skip the pre-fill and composite "
+		    "PAGE A on x<%u over those pixels. The page moves in the "
+		    "mip table (slot 14's mip[0]), INDX stays pinned at 14. "
+		    "Right half must stay 0xffff00ff (the odd arm's output, "
+		    "the control); left half is 0x8000ff00 unblended and "
+		    "0x??7f807f blended if the state updates across the arm "
+		    "boundary\n",
 		    (unsigned)gOP2ArmN, (unsigned)A306_OVERLAP_ARM,
 		    (unsigned)A306_OVERLAP_SPLIT);
 		return;
 	}
-	if (!gOP2BlendOn) {
-		if (gOP2ArmN <= A306_BLEND_ARM) {
-			return;
-		}
-		gOP2BlendOn = true;
-		IOLog("OP2 GPU8916 F4b-2b: b567 BLEND ON at arm draw %u (after "
-		    "%u): MRT0.CONTROL 0x%08x, MRT0.BLEND_CONTROL 0x%08x. "
-		    "Expect the LEFT HALF 0x8000ff00 -> 0x??7f807f (B=7f G=80 "
-		    "R=7f, alpha not exact) and the right half unchanged at "
-		    "0xffff00ff\n",
-		    (unsigned)gOP2ArmN, (unsigned)A306_BLEND_ARM,
-		    (unsigned)A306_MRT0_CONTROL_BLEND,
-		    (unsigned)A306_MRT0_BLEND_MIX);
-	}
+	/*
+	 * b577 -- THE TRANSPORT RUNG IS GONE. b576 moved it (SS_INDIRECT ->
+	 * SS_DIRECT at arm 91) and the frame did not move, on either half, in
+	 * 28 frames per rung. A variable that has been measured as inert is
+	 * not a rung any more: it is a second way for the boot to be wrong.
+	 * `gOP2C3TexDirect` therefore stays false for the whole run and the
+	 * SS_DIRECT branch in op2_c3_tex_state() is dead code kept only so
+	 * the measurement stays reproducible by flipping one constant.
+	 */
+	gOP2C3TexDirect = false;
+	/*
+	 * b578 -- THE BLEND IS NO LONGER A TRANSITION HERE. It is a property of
+	 * the compositing arm and is set in drawSurface() from gOP2ArmN, so a
+	 * one-way tick here would either pre-empt it or fight it. The transition
+	 * is still logged, from the place that uses it.
+	 */
 }
 
 /*
@@ -4689,6 +4971,25 @@ static uint32_t gOP2ConstPhys;
 #define A306_TEXCONST3          0U
 
 /*
+ * b575 -- THE DESCRIPTOR PROBE: SWIZ_X = A3XX_TEX_ZERO.
+ *
+ * SWIZ_X is TEX_CONST_0 bits 4-6 (a3xx.xml:1713) and A306_TEXCONST0 leaves it
+ * 0, which is identity. A3XX_TEX_ZERO is value 4, so OR-ing 4<<4 into the
+ * dword sets that one field and nothing else -- SWIZ_Y starts at bit 7 and the
+ * next set field in A306_TEXCONST0 is bit 7.
+ *
+ * WHY THIS FIELD AND NOT ANOTHER. b573 moved TEX_CONST_2.INDX between the two
+ * draws and the second draw still read the first draw's slot; b574 re-armed
+ * the program bind and nothing moved. Both are consistent with "the second
+ * draw's descriptor never arrives" and with "it arrives and INDX is not the
+ * selector". SWIZ is a descriptor field that changes the sampled COLOUR
+ * without touching the mip table, the BASETABLEPTR or the page, so it asks
+ * the first question on its own: does a descriptor written for draw 2 reach
+ * the fetch that draw 2 performs?
+ */
+#define A306_TEX_SWIZ_X_ZERO    (4U << 4)
+
+/*
  * TPL1_TP_FS_TEX_OFFSET (0x2342): SAMPLEROFFSET 16, MEMOBJOFFSET 16,
  * BASETABLEPTR 14 * 16 = 224. The 16 is fd3's FRAG_TEX_OFF, and the 14 is
  * A3XX_MAX_MIP_LEVELS -- the size of one texture's slice of each table, which
@@ -4697,9 +4998,37 @@ static uint32_t gOP2ConstPhys;
  */
 #define A306_TEX_OFF            16U
 #define A306_MAX_MIP_LEVELS     14U
+/*
+ * b573 -- ONE TABLE SLOT PER PAGE, AND THE REFERENCE'S OWN SELECTOR.
+ *
+ * b571 moved the mip load's DESTINATION to 238 and b572 to 240. Both were
+ * refused: the page-B draws returned one junk dword over every pixel
+ * (0xaa1303e0 and 0xdeadbeef), while 224 kept returning page B to a draw that
+ * had loaded page A there. The register moved the read -- the junk value
+ * changed with the base -- and the load never landed anywhere but 224.
+ *
+ * fd3 does not move the base at all. It keeps BASETABLEPTR at
+ * BASETABLE_SZ * FRAG_TEX_OFF and puts EVERY texture's table in ONE packet at
+ * that address (NUM_UNIT = BASETABLE_SZ * num_textures), then selects with
+ * TEX_CONST_2.INDX = BASETABLE_SZ * i. So:
+ *
+ *   slot 0  (dwords 224..237)  page A's table
+ *   slot 14 (dwords 238..251)  page B's table
+ *   the load                  28 units from const+280, on every draw
+ *   the register              BASETABLEPTR 224, on every draw
+ *   the selector              INDX 0 or 14, in the DESCRIPTOR
+ *
+ * The content is now INVARIANT -- both tables ride every load -- so a load
+ * that is accepted once and dropped afterwards is harmless: the store holds
+ * the same 28 dwords either way. The only thing that changes between the two
+ * draws is a field of the descriptor, which is a different block at a
+ * different destination (16).
+ */
+#define A306_TEX_MIP_DST        (A306_MAX_MIP_LEVELS * A306_TEX_OFF)
+#define A306_TEX_MIP_UNITS      (2U * A306_MAX_MIP_LEVELS)
+#define A306_TEX_MIP_INDX(b)    (A306_MAX_MIP_LEVELS * ((b) ? 1U : 0U))
 #define A306_TPL1_FS_TEX_OFFSET \
-    (A306_TEX_OFF | (A306_TEX_OFF << 8) | \
-     ((A306_MAX_MIP_LEVELS * A306_TEX_OFF) << 16))
+    (A306_TEX_OFF | (A306_TEX_OFF << 8) | (A306_TEX_MIP_DST << 16))
 
 /*
  * Where the descriptors sit in the constant page, in BYTES. The FS block is
@@ -4710,6 +5039,26 @@ static uint32_t gOP2ConstPhys;
 #define A306_TEX_PAGE_SAMP      256U
 #define A306_TEX_PAGE_CONST     264U
 #define A306_TEX_PAGE_MIP       280U
+/*
+ * b569 -- THE SECOND MIP TABLE, at a second address.
+ *
+ * b568 measured the table correctly holding page A after the second draw
+ * (`mip0 0x91b78000` in all 60 arms) and the second draw still producing page
+ * B's colour. The CPU did its part; the load did not reach the SP.
+ *
+ * The load is a CP_LOAD_STATE with SS_INDIRECT: the packet names a SOURCE
+ * ADDRESS and a destination in the SP's state store. b568 sent the same
+ * address, the same offset and the same count for both draws of an arm, so
+ * the only thing that differed was the CONTENT behind that address -- and the
+ * content is what did not arrive. That is the same law as b435/b557 one level
+ * up: a rewrite at an address the part has already read is a null. There the
+ * part was the SP reading a program; here it is the CP reading a state block.
+ *
+ * So the table gets TWO addresses and the load picks one by the same flag that
+ * picks the page. Both tables hold the SELECTED page, so the content is never
+ * stale; what changes between the two draws is the packet, which is the point.
+ */
+#define A306_TEX_PAGE_MIP_B     336U    /* 280 + 14 dwords, rounded up */
 
 static void *gOP2VbVirt;
 static uint32_t gOP2C3VbPhys;
@@ -4862,9 +5211,44 @@ op2_c3_vb_diamond(uint32_t *vb)
  * below this point, next to the F4b code that owns it. The static
  * assertion below is what keeps the two in step.
  */
+/*
+ * b589 -- the M3 band, in device pixels, zero when no band is wanted.
+ *
+ * Set by op2_gpu8916_draw_into() for the length of its one draw and cleared
+ * after it, so the sweep's 64x64 quad and every F5 measurement built on it are
+ * untouched. Read by op2_c3_vb_quad() and by drawSurface()'s geometry.
+ */
+static uint32_t gOP2M3BandW, gOP2M3BandH;
+
 static uint32_t
 op2_c3_vb_quad(uint32_t *vb)
 {
+	/*
+	 * b589 -- THE BAND, WHEN THE M3 DRAW ASKS FOR ONE.
+	 *
+	 * b588 closed the memory half of M3 with a 64x64 box and then measured
+	 * why the panel never showed it: the compositor copies the CLIENT
+	 * surface (1242x2208) over the panel buffer on every present, and 4,096
+	 * px of 2,743,296 is 0.15% -- under one panel pixel after the 1242->480
+	 * downsampler. The box was never visible and never could be.
+	 *
+	 * So the M3 draw gets its own geometry and nothing else changes: the
+	 * sweep keeps its 64x64 quad (every F5 regression still means what it
+	 * meant), and a draw with `gOP2FsArm` clear and a band requested gets
+	 * `gOP2M3BandW x gOP2M3BandH` instead. The MEASUREMENT window stays
+	 * 64x64 -- so `outside` becomes 1 on this boot BY CONSTRUCTION, and
+	 * that is the proof the band wrote beyond the box rather than a fault.
+	 */
+	if (gOP2FsArm == 0U && gOP2M3BandW != 0U && gOP2M3BandH != 0U) {
+		const float w = (float)gOP2M3BandW, h = (float)gOP2M3BandH;
+		uint32_t n = 0U;
+
+		n = op2_c3_vb_tri(vb, n, 0.0f, 0.0f, w, 0.0f, 0.0f, h);
+		n = op2_c3_vb_tri(vb, n, w, 0.0f, w, h, 0.0f, h);
+		return n;
+	}
+
+	{
 	const float w = 64.0f, h = 64.0f;
 	uint32_t n = 0U;
 
@@ -4872,6 +5256,7 @@ op2_c3_vb_quad(uint32_t *vb)
 	n = op2_c3_vb_tri(vb, n, 0.0f, 0.0f, w, 0.0f, 0.0f, h);
 	n = op2_c3_vb_tri(vb, n, w, 0.0f, w, h, 0.0f, h);
 	return n;
+	}
 }
 
 /*
@@ -5321,7 +5706,7 @@ op2_c3_tex_fill(uint32_t *tex)
 		 */
 		if (!gOP2TexASaid) {
 			gOP2TexASaid = true;
-			IOLog("OP2 GPU8916 F4b-2b: b567 TEXEL A at dword %u "
+			IOLog("OP2 GPU8916 F4b-2b: b574 TEXEL A at dword %u "
 			    "(x=%u y=%u) = 0x%08x -- the second draw's "
 			    "fragment, green at alpha 0x80\n",
 			    idx, A306_TEX_B_X0 + 1U, A306_TEX_B_Y0 + 1U,
@@ -5477,18 +5862,59 @@ op2_c3_tex_state(uint32_t *ring, uint32_t w, uint32_t constPhys)
 	if (constPhys == 0U) {
 		return w;
 	}
-	/* samplers: 2 dwords a unit, one unit */
-	w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS_TEX,
-	    CP_STATE_TYPE_SHADER, A306_TEX_OFF, 1U,
-	    constPhys + A306_TEX_PAGE_SAMP);
-	/* texture descriptor: 4 dwords a unit, one unit */
-	w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS_TEX,
-	    CP_STATE_TYPE_CONSTANTS, A306_TEX_OFF, 1U,
-	    constPhys + A306_TEX_PAGE_CONST);
-	/* mip address table: 1 dword a unit, fourteen units */
+	/*
+	 * b576 -- THE TRANSPORT, AS A RUNG.
+	 *
+	 * b575 proved that no FIELD of this block reaches a second draw: the
+	 * constant page held TEX_CONST_0 with SWIZ_X = ZERO (desc 0x4cc068c0,
+	 * SWIZ-PAGE, 60/60) and draw 2's fetch still returned the unswizzled
+	 * texel. So the block itself is loaded once and never re-read.
+	 *
+	 * The one thing this port does differently from the reference for this
+	 * block is the transport. fd3_emit.c:171-228 emits the sampler and the
+	 * descriptor with SS_DIRECT -- the data rides in the ring -- and it
+	 * works on this silicon. This driver substitutes SS_INDIRECT for all
+	 * three texture loads, on b420's measurement that SS_DIRECT does not
+	 * deliver in the submission that draws. b420 measured that for the FS
+	 * CONSTANTS block; nobody has measured it for SB_FRAG_TEX.
+	 *
+	 * So when gOP2C3TexDirect is set, the sampler and the descriptor go in
+	 * the direct form and the mip table stays indirect -- the table's
+	 * content is invariant across draws, so moving it too would make a
+	 * null unreadable.
+	 */
+	if (gOP2C3TexDirect && gOP2ConstVirt != NULL) {
+		/* samplers: 2 dwords a unit, one unit */
+		w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS_TEX,
+		    CP_STATE_TYPE_SHADER, A306_TEX_OFF, 1U,
+		    (const uint32_t *)((uintptr_t)gOP2ConstVirt +
+		    A306_TEX_PAGE_SAMP), 2U);
+		/* texture descriptor: 4 dwords a unit, one unit */
+		w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS_TEX,
+		    CP_STATE_TYPE_CONSTANTS, A306_TEX_OFF, 1U,
+		    (const uint32_t *)((uintptr_t)gOP2ConstVirt +
+		    A306_TEX_PAGE_CONST), 4U);
+	} else {
+		/* samplers: 2 dwords a unit, one unit */
+		w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS_TEX,
+		    CP_STATE_TYPE_SHADER, A306_TEX_OFF, 1U,
+		    constPhys + A306_TEX_PAGE_SAMP);
+		/* texture descriptor: 4 dwords a unit, one unit */
+		w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS_TEX,
+		    CP_STATE_TYPE_CONSTANTS, A306_TEX_OFF, 1U,
+		    constPhys + A306_TEX_PAGE_CONST);
+	}
+	/* mip address table: 1 dword a unit, TWENTY-EIGHT units.
+	 *
+	 * b569 varied the SOURCE, b571/b572 the DESTINATION, and all three
+	 * were refused while 224 kept working. b573 stops moving anything the
+	 * part refuses to move: one packet at 224 carries BOTH tables (page A
+	 * in slot 0, page B in slot 14), so the store's content is invariant
+	 * across draws and a load that is accepted only once is harmless.
+	 * The selection is TEX_CONST_2.INDX in the descriptor.
+	 */
 	w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS_MIPADDR,
-	    CP_STATE_TYPE_CONSTANTS,
-	    A306_MAX_MIP_LEVELS * A306_TEX_OFF, A306_MAX_MIP_LEVELS,
+	    CP_STATE_TYPE_CONSTANTS, A306_TEX_MIP_DST, A306_TEX_MIP_UNITS,
 	    constPhys + A306_TEX_PAGE_MIP);
 	{
 		const uint32_t v = A306_TPL1_FS_TEX_OFFSET;
@@ -5531,6 +5957,48 @@ op2_c3_tex_state(uint32_t *ring, uint32_t w, uint32_t constPhys)
  * itself and refuses by name, because a fetch from address 0 would measure a
  * fault that boot did not ask about.
  */
+/*
+ * b582 -- THE ARM NUMBER AS AN IEEE754 FLOAT, WITHOUT FLOATING POINT.
+ *
+ * The instrument is "put the arm number in c0.z and read the red channel
+ * back", and c0.z is a float the fragment program moves to r0.z. But this
+ * kext cannot compute a float: the kernel runs with FP/SIMD disabled and the
+ * port has said so since b559 ("a kext has no floating point here"). So the
+ * bit pattern is built with integer arithmetic instead of `(float)arm / n`.
+ *
+ * THE VALUE. x = m / 512 with m = ceil(arm * 512 / 255). That is dyadic, so
+ * it is exact in a float, and m is chosen so that
+ *
+ *     x * 255  in  [arm, arm + 0.5)
+ *
+ * which means the RB produces arm whether it TRUNCATES or ROUNDS the unorm8
+ * conversion -- a mode this port has never established, and one that would
+ * otherwise make every reading off by one.
+ *
+ * THE BITS. For a positive x = (1 + f) * 2^e with m = 2^j + r:
+ *   exponent field = 127 + j - 9
+ *   mantissa       = r << (23 - j)
+ * All integer, no FP register touched.
+ *
+ * arm is 1..120 here, so j is 0..7 and the shift is 16..23: no overflow.
+ */
+static uint32_t
+op2_b582_arm_const(uint32_t arm)
+{
+	uint32_t m, j = 0U, k;
+
+	if (arm == 0U) {
+		return 0U;                      /* +0.0 -> red 0 */
+	}
+	m = (arm * 512U + 254U) / 255U;     /* ceil(arm * 512 / 255) */
+	k = m;
+	while (k > 1U) {
+		k >>= 1;
+		j++;
+	}
+	return ((127U + j - 9U) << 23) | ((m - (1U << j)) << (23U - j));
+}
+
 bool
 OP2GPU8916::drawPrepare(void)
 {
@@ -5799,6 +6267,90 @@ OP2GPU8916::drawPrepare(void)
 		    kFsConstZero, 16U * 4U);
 	}
 	/*
+	 * b582 -- THE FRAME NAMES ITS OWN ARM.
+	 *
+	 * b581 (§7.112) proved the anomaly is a COUNT of exactly 30 submissions
+	 * and not a clock, so the question is no longer WHEN but WHAT THE DRAW
+	 * READ. This is the cheapest possible read of that: kIr3FsProbe computes
+	 * r0 = (1.0, 1.0, c0.z, c1.x) and r0.z is the RED channel -- b542
+	 * measured the mapping by moving c0.z and reading 0xbf back -- so c0.z
+	 * IS a red byte the surface can be read from.
+	 *
+	 * Storing the arm number there gives three outcomes per half, and they
+	 * are all distinguishable:
+	 *
+	 *   the arm's own number -> the draw read its own constant block
+	 *   a DIFFERENT number   -> stale state, and the distance is the number
+	 *                           in the channel (30 back? one back?)
+	 *   0xa5a5a5a5           -> the draw never happened; that is the
+	 *                           pre-fill, which this boot keeps for exactly
+	 *                           this reason (b578's lesson)
+	 *
+	 * So "the frame is wrong" becomes "the frame is wrong because it read
+	 * arm N's constants", which is a mechanism instead of an absence.
+	 *
+	 * Nothing else moves: the page is pinned to B, the blend is off, and the
+	 * program is the probe on BOTH arms, so the program cannot be the
+	 * variable (b579 measured that one already).
+	 */
+	if (gOP2ConstVirt != NULL) {
+		static uint32_t saidArm;
+		/*
+		 * b584 -- THE TAG GOES WHERE THE LOAD POINTS.
+		 *
+		 * b583 (§7.116) dissolved the anomaly. `off 128` is not a
+		 * driver decision: gOP2FsWhere has exactly one setter
+		 * (op2_c3_fs_where, :3986) and one caller (OP2AGX.cpp:310,
+		 * in.fsWhere), and userspace fills that field from
+		 * kWhere[] -- slot 6 of the sixteen-slot sweep, whose label
+		 * is "CONST@128    predict BLACK". The sweep refuses slot 14
+		 * by name, so a pass is 15 draws, and slot 6 of pass p is
+		 * arm 15p+7: 7, 22, 37, 52, 67, 82, 97, 112 -- the eight.
+		 *
+		 * kFsConstZero is (0.78125, 0.78125, 0, 0) in c0 with zeros
+		 * in c1, so the probe r0 = (1.0, 1.0, c0.z, c1.x) predicts
+		 * R=0, G=ff, B=ff, A=0 on exactly those eight: 0x0000ffff.
+		 * That is what b582 measured and read as a lost load, and
+		 * what the sampler program reads as 0x00000000 -- "predict
+		 * BLACK", predicted in this file's own comment at :6180.
+		 *
+		 * THIS BOOT IS THAT READING'S FALSIFICATION, ONE VARIABLE:
+		 * the tag is written at the offset the load names.
+		 *
+		 *   tag at +0    (b582)  8 arms read the zero block 0x0000ffff
+		 *   tag at +off  (b584)  8 arms should read the tag 0x00<arm>ffff
+		 *
+		 * A is c1.x and kFsConstZero's c1.x is 0, so the alpha byte
+		 * on those eight is 0x00 and not 0xff. That is the only
+		 * difference between the two families and it is predicted
+		 * here, before the boot, not discovered after it.
+		 *
+		 * If the eight stay 0x0000ffff, the block the load reads is
+		 * NOT the block this write reaches, and §7.114's stale load
+		 * is right after all. Both outcomes are a measurement.
+		 *
+		 * The offset is computed HERE rather than read from
+		 * gOP2C3FsConstOff: that global is assigned at :6411, below
+		 * this block, so at this point it still holds the PREVIOUS
+		 * arm's offset. Reading it here would be the b565 defect
+		 * class -- a capture from another arm presented as this one.
+		 */
+		const uint32_t tagOff = (gOP2FsWhere == 6U) ? 128U : 0U;
+		uint32_t *c = (uint32_t *)((uintptr_t)gOP2ConstVirt + tagOff);
+
+		c[2] = op2_b582_arm_const(gOP2ArmN);    /* c0.z -> r0.z -> RED */
+		if (saidArm != gOP2ArmN) {
+			saidArm = gOP2ArmN;
+			IOLog("OP2 GPU8916 F4b-2b: b584 C arm %u off %u "
+			    "c0z 0x%08x expect 0x%02x%02xffff -- the RED "
+			    "byte is the arm\n",
+			    (unsigned)gOP2ArmN, (unsigned)tagOff,
+			    (unsigned)c[2],
+			    (unsigned)((tagOff == 0U) ? 0xffU : 0x00U),
+			    (unsigned)(gOP2ArmN & 0xffU));
+		}
+	}
+	/*
 	 * b561 -- F5 TEST 2a: THE TEXTURE PAGE AND ITS THREE TABLES.
 	 *
 	 * Everything below existed as code since b472 and had NO CALLER: the
@@ -5863,13 +6415,44 @@ OP2GPU8916::drawPrepare(void)
 		    A306_TEX_PAGE_CONST);
 		uint32_t *m = (uint32_t *)((uintptr_t)gOP2ConstVirt +
 		    A306_TEX_PAGE_MIP);
+		uint32_t *mb = (uint32_t *)((uintptr_t)gOP2ConstVirt +
+		    A306_TEX_PAGE_MIP_B);
 		uint32_t i;
 
 		t[0] = A306_TEXSAMP0;
 		t[1] = A306_TEXSAMP1;
-		d[0] = A306_TEXCONST0;
+		/*
+		 * b575 -- the SWIZ probe rides here, in the same dword as the
+		 * format and the channel order. Zero outside the overlap
+		 * branch, so the descriptor is the one every earlier boot
+		 * measured; SWIZ_X = ZERO only for a draw that asked for it.
+		 */
+		d[0] = A306_TEXCONST0 | gOP2C3DescSwiz;
 		d[1] = A306_TEXCONST1;
-		d[2] = A306_TEXCONST2;
+		/*
+		 * b573 -- the selector: INDX names the table slot inside the
+		 * 28-dword block the mip load writes, 0 for page A and 14 for
+		 * page B. The reference does exactly this (fd3: INDX =
+		 * BASETABLE_SZ * i) and it is the only field of the texture
+		 * state that still differs between the two draws.
+		 *
+		 * b575 -- and it is NOT a variable this boot: both draws of
+		 * the overlap arm read page B, so INDX is 14 in both and the
+		 * mip table cannot explain anything the frame shows.
+		 */
+		/*
+		 * b577 -- THE SELECTOR IS NO LONGER A VARIABLE. It is pinned at
+		 * slot 14 on every draw, which is the value the first load of
+		 * the boot already latched (b576: the descriptor is a register
+		 * file and nothing this port issues re-latches it, in either
+		 * transport). Pinning it makes the descriptor BYTE-IDENTICAL on
+		 * both draws of an overlap arm, so the frame has exactly one
+		 * variable left: the mip table's own content.
+		 *
+		 * This is the b576 lesson turned into a design rule: do not move
+		 * a field that is latched, and do not need it to move.
+		 */
+		d[2] = A306_TEXCONST2 | A306_TEX_MIP_INDX(1U);
 		d[3] = A306_TEXCONST3;
 		/*
 		 * b565 -- mip[0] follows the SELECTION, the same way the FS
@@ -5877,11 +6460,42 @@ OP2GPU8916::drawPrepare(void)
 		 * drawPrepare, so a tick that only set the flag would be
 		 * overwritten here; the table is written from one expression
 		 * so the two cannot disagree.
+		 *
+		 * b569 -- and BOTH tables get that same value. The selection is
+		 * carried by which table the load reads (op2_c3_tex_state), so
+		 * a table that held a different page would be a second way for
+		 * the two to disagree. One expression, two copies.
 		 */
-		m[0] = (gOP2TexB && gOP2C3TexBPhys != 0U) ?
-		    gOP2C3TexBPhys : gOP2C3TexPhys;
+		/*
+		 * b573 -- the two tables no longer follow the flag: slot 0 is
+		 * page A and slot 14 is page B, always, so the 28-dword block
+		 * the load carries is the same on every draw. The selection
+		 * moved to the descriptor's INDX, above.
+		 */
+		/*
+		 * b577 -- SLOT 14's mip[0] FOLLOWS THE FLAG, which is the b565
+		 * mechanism restored on the half of the block the descriptor
+		 * pins (INDX 14 -> table B -> mb[]).
+		 *
+		 * WHY THIS AND NOT THE DESCRIPTOR. b565 moved mip[0] from page A
+		 * to page B at draw 91 of the same boot -- no program change, no
+		 * bind re-arm -- and the colour followed white -> magenta. So the
+		 * table is read THROUGH the base pointer and its content is live.
+		 * b573's INDX, b575's SWIZ_X and b576's transport all failed, and
+		 * b576 proved the transport is not the reason. The asymmetry is
+		 * the field: a memory structure is live, a latched register is
+		 * not. So the page rides in the memory structure.
+		 *
+		 * `gOP2TexB` true  -> slot 14's mip[0] is page B (magenta);
+		 * `gOP2TexB` false -> slot 14's mip[0] is page A (green, a 0x80).
+		 * Table A (slot 0) stays page A and is not read by this boot.
+		 */
+		m[0] = gOP2C3TexPhys;
+		mb[0] = ((gOP2TexB || gOP2C3TexBPhys == 0U) ?
+		    gOP2C3TexBPhys : gOP2C3TexPhys);
 		for (i = 1U; i < A306_MAX_MIP_LEVELS; i++) {
 			m[i] = 0U;
+			mb[i] = 0U;
 		}
 		if (gOP2TexSaid++ == 0U) {
 			IOLog("OP2 GPU8916 F4b-2b: b561 TEX page 0x%08x, %ux%u "
@@ -5896,7 +6510,94 @@ OP2GPU8916::drawPrepare(void)
 			    A306_TEX_PAGE_CONST, A306_TEX_PAGE_MIP);
 		}
 	}
-	op2_flush_dcache((vm_offset_t)gOP2ConstVirt, PAGE_SIZE);
+	/*
+	 * b585 -- THE FLUSH, REMOVED, ON A NAMED RANGE OF ARMS.
+	 *
+	 * The per-arm latch (§7.106) says a second draw's texture state is
+	 * never re-read, while a state change ACROSS an arm boundary is. Both
+	 * are submission boundaries -- drawInto() kicks and fences per call --
+	 * so the boundary is not what differs. This line was the candidate:
+	 * it is the only thing that flushes the constant page, and that page
+	 * holds every input the latch is about.
+	 *
+	 * b585 REFUTED IT (§7.118), and it refuted the premise first: this
+	 * function runs TWICE per arm, not once. b581 measured `subs == 2` and
+	 * b585's own line count confirms it -- 238 lines for 120 arms, two per
+	 * arm -- so there is no arm in which the flush is skipped between the
+	 * two draws. The hypothesis "a second draw has no flush in front of
+	 * it" was therefore false before the boot ran.
+	 *
+	 * And with the flush genuinely removed on arms 30..59, **28 of those
+	 * 30 arms still read what the CPU wrote**. The state reaches the GPU
+	 * without this flush, so the flush is not the delivery mechanism and
+	 * the latch is something else. What the boot did find is that the page
+	 * is not reliably coherent without it: 2 of the 30 read STALE, each by
+	 * exactly the age of the line it read (the +128 block is written only
+	 * on the sweep's slot-6 arms, so its stale copy was 15 arms old; the
+	 * +0 block is written every arm, so its stale copy was 1 arm old).
+	 *
+	 * So the flush STAYS -- it is a real safety net, 2 wrong reads out of
+	 * 30 without it -- but it is not the answer to §7.106. The instrument
+	 * is kept because it costs one line and it is how that was measured.
+	 *
+	 *   unflushed arms do NOT name themselves -> the flush IS the
+	 *       delivery, and the latch is explained: within an arm nothing
+	 *       pushes the rewrite, so the second draw reads the first's
+	 *       state. The fix is a flush (or a non-cached write) per draw.
+	 *   unflushed arms DO name themselves   -> this part snoops its own
+	 *       memory and the flush is belt-and-braces. The latch is then
+	 *       in the SP/RB capture of the descriptor and the next boot
+	 *       looks there.
+	 *
+	 * The second answer is the one the boot gave (28/30), so the latch's
+	 * remaining candidate is b436's per-address fetch cache -- the same
+	 * shape, "same address, new contents, old bytes" -- which is also
+	 * consistent with every null in b570..b577.
+	 */
+	/*
+	 * b586 -- THE FLUSH IS BACK ON EVERY ARM, AND THE SKIP IS THE CONTROL.
+	 *
+	 * b585 removed this flush on arms 30..59 and measured the result:
+	 * 28 of those 30 arms still read what the CPU wrote, so the flush is
+	 * not what delivers the state -- but 2 of them read STALE, each by
+	 * exactly the age of the line (arm 37 at +128 read arm 22, fifteen
+	 * back, because the +128 block is written only on the sweep's slot-6
+	 * arms; arm 39 at +0 read arm 38, one back, because the +0 block is
+	 * written every arm).
+	 *
+	 * That skip is a DELIBERATE DEFECT and it does not stay in the driver.
+	 * It is reverted here, and the revert is also b585's reversal test:
+	 *
+	 *   with the flush restored, 37 and 39 name themselves -> b585's
+	 *       attribution is confirmed in the other direction, and the two
+	 *       stale reads were caused by removing the flush.
+	 *   37 and 39 are STILL stale -> the staleness was not the flush,
+	 *       b585's reading is wrong, and the cause is elsewhere. Also a
+	 *       result, and the reason this is worth a boot.
+	 *
+	 * The line is kept so the capture still says, per arm, that the flush
+	 * ran and what the CPU wrote -- a boot whose flush state is not printed
+	 * cannot be compared with b585's at all.
+	 */
+	{
+		const bool doFlush = true;   /* b586: every arm, as before b585 */
+
+		if (doFlush) {
+			op2_flush_dcache((vm_offset_t)gOP2ConstVirt, PAGE_SIZE);
+		}
+		if (gOP2FsArm) {
+			const uint32_t tOff = (gOP2FsWhere == 6U) ? 128U : 0U;
+			const uint32_t wrote = (gOP2ConstVirt != NULL) ?
+			    ((const uint32_t *)
+			    ((uintptr_t)gOP2ConstVirt + tOff))[2] : 0U;
+
+			IOLog("OP2 GPU8916 F4b-2b: b586 F arm %u flush %u "
+			    "off %u c0z 0x%08x -- CPU wrote this, the draw "
+			    "must read it\n",
+			    (unsigned)gOP2ArmN, doFlush ? 1U : 0U,
+			    (unsigned)tOff, (unsigned)wrote);
+		}
+	}
 	/*
 	 * b518 -- which block the NEXT submission's fragment load names.
 	 * Set here, per call, because drawPrepare() runs immediately before
@@ -5977,9 +6678,22 @@ OP2GPU8916::drawPrepare(void)
 	 * writer, not a rewrite.
 	 */
 	if (gOP2DrawQuad != 0U) {
-		IOLog("OP2 GPU8916 C3S: b511 vb page 0x%08x, %u vertices, "
-		    "QUAD at (0,0) 64x64 covering the target\n",
-		    gOP2C3VbPhys, gOP2C3Verts);
+		/*
+		 * b589 -- the line says which geometry the PAGE holds, so a
+		 * band boot cannot be read as a box boot. A log that claims
+		 * 64x64 while the page holds a band is the b511 defect again.
+		 */
+		if (gOP2FsArm == 0U && gOP2M3BandW != 0U && gOP2M3BandH != 0U) {
+			IOLog("OP2 GPU8916 C3S: b511 vb page 0x%08x, %u vertices, "
+			    "b589 BAND at (0,0) %ux%u -- the measurement window "
+			    "stays 64x64, so `outside` is expected to be 1\n",
+			    gOP2C3VbPhys, gOP2C3Verts,
+			    (unsigned)gOP2M3BandW, (unsigned)gOP2M3BandH);
+		} else {
+			IOLog("OP2 GPU8916 C3S: b511 vb page 0x%08x, %u vertices, "
+			    "QUAD at (0,0) 64x64 covering the target\n",
+			    gOP2C3VbPhys, gOP2C3Verts);
+		}
 	} else {
 	IOLog("OP2 GPU8916 C3S: b476 vb page 0x%08x, %u vertices, %u of %u "
 	    "slots solid, bar %ux%u at (%u,%u)\n",
@@ -7276,6 +7990,15 @@ static op2_c3_geom gOP2DrawGeom;
  */
 static uint32_t gOP2C3ScissorW = 0U;
 static uint32_t gOP2C3ScissorH = 0U;
+/*
+ * b570 -- the scissor's X ORIGIN, which until now was the literal 0 in the TL
+ * register. A clip is a rectangle, and this driver has only ever written the
+ * left-anchored ones, so "the left half" was expressible and "the right half"
+ * was not. b570 needs the right half: if draw 1 keeps ONLY x >= 32, the left
+ * half of the box is left holding the pre-fill, and draw 2's success is then
+ * readable as a THIRD colour rather than as "the same colour as draw 1".
+ */
+static uint32_t gOP2C3ScissorX = 0U;
 
 /*
  * RB_MODE_CONTROL (0x20c0): GMEM_BYPASS, RENDER_MODE = RB_RENDERING_PASS(0),
@@ -9630,8 +10353,10 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		    gOP2C3ScissorW : gOP2C3Geom->w;
 		const uint32_t sh = (gOP2C3ScissorH != 0U) ?
 		    gOP2C3ScissorH : gOP2C3Geom->h;
-		const uint32_t br = (sw - 1U) | ((sh - 1U) << 16);
-		const uint32_t v[2] = { 0U, br };
+		const uint32_t tl = gOP2C3ScissorX;
+		const uint32_t br = (gOP2C3ScissorX + sw - 1U) |
+		    ((sh - 1U) << 16);
+		const uint32_t v[2] = { tl, br };
 
 		w = op2_c3_type0(ring, w, A3XX_GRAS_SC_SCREEN_SCISSOR_TL, v, 2);
 	}
@@ -10882,9 +11607,79 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 */
 		w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_VS,
 		    CP_STATE_TYPE_CONSTANTS, 0, 8, gOP2ConstPhys + 64U);
-		w = op2_c3_load_state_indirect(ring, w, CP_STATE_BLOCK_FS,
-		    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8,
-		    gOP2ConstPhys + gOP2C3FsConstOff);
+		/*
+		 * b583 -- THE LOAD, NAMED, AND ISSUED TWICE.
+		 *
+		 * b582 (§7.114) measured the state the draw reads as ZERO at
+		 * exactly every thirtieth submission: the probe ran (G and B
+		 * are immediates) and both constants it reads came back 0.
+		 * Zero is not stale -- stale would name the previous arm, and
+		 * no arm has R = 0. So either the load did not take effect, or
+		 * the state was cleared after it.
+		 *
+		 * TWO THINGS, and only one of them changes the mechanism:
+		 *
+		 * 1. THE ADDRESS, printed per arm (the b562 rule). `base` is
+		 *    what the packet's third dword declares, `phys` the page
+		 *    the CPU wrote, `off` the block's offset in it. If `base`
+		 *    were 0 on exactly the bad arms, the GPU would be reading
+		 *    address 0 and the zeros would be explained by the address
+		 *    rather than by the load. This costs nothing and excludes
+		 *    a whole family.
+		 *
+		 * 2. THE SECOND LOAD. The same packet, same block, same
+		 *    destination, same base, emitted twice in a row. A load is
+		 *    idempotent, so nothing about the intended state changes;
+		 *    what changes is how many times the CP is asked to do it.
+		 *
+		 * THE THREE ANSWERS, and they are all different:
+		 *
+		 *   the eight arms stop being zero -> a single load is
+		 *     occasionally LOST, and doubling masks it. The next boot
+		 *     is about why every thirtieth packet is dropped.
+		 *   the period MOVES (30 -> ~24, since the load's state grows
+		 *     by a quarter) but the arms are still zero -> the CP's
+		 *     indirect-state store is a fixed-size arena that wraps,
+		 *     and the period is its size divided by the state volume.
+		 *   the period stays exactly 30 and the arms are still zero ->
+		 *     a submission count, not a volume, and the state is being
+		 *     cleared AFTER the load. The next boot then looks at what
+		 *     the draw itself writes.
+		 */
+		{
+			/*
+			 * b584 -- ONE LOAD AGAIN, AND THE LINE KEEPS ITS JOB.
+			 *
+			 * b583 (§7.116) emitted this packet twice and measured
+			 * the duplicate inert: the stream grew by exactly the
+			 * 3 dwords the second packet costs, all 120 arms kept
+			 * their colour, and the period did not move. So the
+			 * duplicate is a revert to a measured baseline, not a
+			 * variable, and b584 is b582 plus one line.
+			 *
+			 * The line stays because it is what made the eight
+			 * arms nameable: `off` here is the offset the LOAD
+			 * declares, and b583 measured base == phys + off on
+			 * 120/120 with phys != 0 on 120/120. That is the
+			 * address family excluded by measurement, and it is
+			 * the premise b584 rests on.
+			 */
+			const uint32_t base = gOP2ConstPhys + gOP2C3FsConstOff;
+			static uint32_t saidArm;
+
+			if (saidArm != gOP2ArmN) {
+				saidArm = gOP2ArmN;
+				IOLog("OP2 GPU8916 F4b-2b: b584 L arm %u "
+				    "base 0x%08x phys 0x%08x off %u num 8 "
+				    "loads 1\n",
+				    (unsigned)gOP2ArmN, (unsigned)base,
+				    (unsigned)gOP2ConstPhys,
+				    (unsigned)gOP2C3FsConstOff);
+			}
+			w = op2_c3_load_state_indirect(ring, w,
+			    CP_STATE_BLOCK_FS, CP_STATE_TYPE_CONSTANTS,
+			    A306_FS_CONST_DSTOFF, 8, base);
+		}
 	} else {
 		w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS,
 		    CP_STATE_TYPE_CONSTANTS, 0, 8, kVsConst, 16);
@@ -12121,6 +12916,7 @@ op2_c3_panel_fill(volatile uint32_t *gpu, uint32_t *st32, uint32_t *ring,
 	gOP2C3Geom = &kGeomPanel;
 	gOP2C3ScissorW = scW;
 	gOP2C3ScissorH = scH;
+	gOP2C3ScissorX = 0U;
 	w = op2_c3_sysmem_stream(ring + start, statusPhys, 0U, gOP2C3Verts,
 	    A306_PANEL_PHYS, fenceDw, fenceVal);
 	gOP2C3ScissorW = 0U;
@@ -18293,6 +19089,19 @@ OP2GPU8916::start(IOService *provider)
 	gOP2GPU8916Instance = this;
 
 	/*
+	 * b588 -- the draw lock exists before anything can draw. It is allocated
+	 * here and nowhere else so the pointer itself is never raced: `start()`
+	 * runs before any method call and before the framebuffer's first vsync,
+	 * and both draw paths refuse to run without an instance.
+	 */
+	if (gOP2DrawLock == NULL) {
+		gOP2DrawLock = IOLockAlloc();
+		IOLog("OP2 GPU8916 F4b-2b: b588 DRAW LOCK %s -- one draw at a "
+		    "time, plugin and framebuffer together\n",
+		    (gOP2DrawLock != NULL) ? "allocated" : "FAILED TO ALLOCATE");
+	}
+
+	/*
 	 * op2_gpu is a bitmask: 1 = run the probe, +2 = RBBM tuning/CP_PROTECT,
 	 * +4 = VBIF. Parsed here so both programBlock() and hwInit() read one
 	 * value, and so a test costs an argument change rather than a rebuild.
@@ -19683,6 +20492,20 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 	landed = op2_c3_sysmem_run(gpu, st32, ring, start + w,
 	    A306_DRAW_FENCE_DW, fenceVal);
 	/*
+	 * b580 -- the ring position of THIS submission, recorded for the arm
+	 * line. Read after the run so `landed` is the fence count and the WPTR
+	 * is the one the submission left behind, not the one it found.
+	 */
+	gOP2C3RingStart  = start;
+	gOP2C3RingW      = w;
+	gOP2C3RingNeed   = need;
+	gOP2C3RingWrap   = wrapped;
+	gOP2C3RingLanded = landed;
+	gOP2C3RingWp0    = wp0;
+	gOP2C3RingRp1    = rp0;
+	gOP2C3RingWp1    = op2_rd(gpu, AXXX_CP_RB_WPTR);
+	gOP2C3RingSeq    = gOP2DrawSeq;
+	/*
 	 * sysmem_run's poll is 300 samples of 1 ms -- a CONSTANT, and b424
 	 * already paid for reading that constant as a verdict. The wait below
 	 * knows the size of the work it waits for (box*box/8 ms) and re-reads
@@ -19708,6 +20531,30 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 		}
 	}
 	t1 = mach_absolute_time();
+
+	/*
+	 * b581 -- THIS SUBMISSION'S OWN WALL TIME, recorded for the arm's
+	 * timing line.
+	 *
+	 * The max is kept rather than the last value because an arm makes more
+	 * than one submission (the pair arm draws twice, and each draw may
+	 * pre-fill first); a stall in either is what the boot is looking for,
+	 * and the last one would hide it whenever the stall was the earlier.
+	 *
+	 * Measured from t0, which is set immediately before
+	 * op2_c3_sysmem_run(), so `dur` is the fence wait and the retry loop
+	 * and nothing else -- not the stream build, which would swamp it and
+	 * would vary with `w`.
+	 */
+	{
+		const uint32_t dus = op2_c3_ticks_to_us(t1 - t0);
+
+		if (dus > gOP2C3ArmDurUs) {
+			gOP2C3ArmDurUs = dus;
+		}
+		gOP2C3ArmFence = fenceVal;
+		gOP2C3ArmSubs++;
+	}
 
 	/*
 	 * A short count is a claim about four dwords, so print the dwords. And
@@ -19965,6 +20812,30 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 		return false;
 	}
 	memset(out, 0, sizeof(*out));
+	/*
+	 * b588 -- REFUSE AN UNLOCKED DRAW.
+	 *
+	 * This function is not reentrant and never was: it owns the ring, the
+	 * constant page, the FS program page, the vertex page, the scissor, the
+	 * blend state, the draw stride and the geometry -- every one of them a
+	 * file-scope global. b587 ran it from two threads and the kernel took a
+	 * data abort in the namecache; §7.120 has the address arithmetic.
+	 *
+	 * So the check is here rather than in the callers. A caller that
+	 * forgets cannot produce a race: it produces a refusal with its own
+	 * line, and the draw is not submitted. The two legitimate entry points
+	 * take gOP2DrawLock first.
+	 */
+	if (gOP2DrawLocked == 0U) {
+		if (gOP2DrawUnlockedCalls++ == 0U) {
+			IOLog("OP2 GPU8916 F4b-2b: b588 drawSurface(%u) entered "
+			    "WITHOUT the draw lock -- REFUSING. Two draws in "
+			    "this driver share the ring, the constant page and "
+			    "the geometry; b587's panic came from exactly that\n",
+			    (unsigned)id);
+		}
+		return false;
+	}
 	if (gOP2GPU8916Instance == NULL || gOP2GPU8916Instance->fGPU == NULL) {
 		IOLog("OP2 GPU8916 F4b: no GPU instance - cannot draw\n");
 		return false;
@@ -20160,6 +21031,17 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 	 */
 	gOP2DrawGeom.w = A306_DRAW_BOX_MAX;
 	gOP2DrawGeom.h = A306_DRAW_BOX_MAX;
+	/*
+	 * b589 -- the geometry the RASTERISER is told about must be the
+	 * geometry the vertex page holds. A band page with a 64x64 viewport
+	 * would clip the band back to the box and the boot would read as "the
+	 * band drew nothing", which is the b510 defect (layout and target
+	 * disagreeing) in the other direction.
+	 */
+	if (gOP2FsArm == 0U && gOP2M3BandW != 0U && gOP2M3BandH != 0U) {
+		gOP2DrawGeom.w = gOP2M3BandW;
+		gOP2DrawGeom.h = gOP2M3BandH;
+	}
 	gOP2DrawGeom.pitch = s->bytesPerRow;
 	gOP2C3Geom = &gOP2DrawGeom;
 
@@ -20234,32 +21116,149 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 		return false;
 	}
 
-	if (gOP2FsArm) {
-		uint32_t rr, cc;
+	/*
+	 * b578 -- THREE PRE-FILL CASES, ONE PER ARM OF THE PAIR, AND THE
+	 * REASON THERE ARE THREE RATHER THAN TWO.
+	 *
+	 *   odd  arm                 the whole box      draw 1 starts from a
+	 *                                                constructed destination
+	 *   even arm, blend OFF      the LEFT HALF only draw 2 starts from the
+	 *                                                sentinel
+	 *   even arm, blend ON       nothing            draw 2 starts from the
+	 *                                                odd arm's pixels
+	 *
+	 * The middle case exists because of an ambiguity that has no colour
+	 * answer. If the even arm skipped the sentinel everywhere, then "the
+	 * texture state is stale, so draw 2 repeated draw 1's colour" and "draw
+	 * 2 never landed" would BOTH leave the odd arm's colour on the left
+	 * half, and no reading of the frame could separate them. With the left
+	 * half reset to 0xa5a5a5a5 the three states are three colours:
+	 *
+	 *   left 0xa5a5a5a5   draw 2 produced no fragments
+	 *   left 0xffff00ff   draw 2 landed and sampled page B -- the state did
+	 *                     NOT update across the arm boundary
+	 *   left 0x8000ff00   draw 2 landed and sampled page A -- it DID
+	 *
+	 * The blend rung cannot have that sentinel, because its destination must
+	 * be the other quad's output; that is why the blend is the second rung
+	 * and why its verdict is gated on the first one's answer.
+	 */
+	if (gOP2FsArm && gOP2Overlap) {
+		/*
+		 * b579 -- F5 TEST 4: TWO NAMES, ONE FRAME.
+		 *
+		 * The blend is OFF for the whole boot, and that is a change
+		 * of question rather than a regression: b578 asked whether the
+		 * composite is a mix, and a mix of two colours is a
+		 * computation. This asks whether the NAME selects the program,
+		 * and the answer has to be an identity -- one half is one
+		 * program's colour and the other half is the other's. A blend
+		 * would turn both into a third value and the reading would
+		 * stop being checkable.
+		 *
+		 * The page is PINNED to B on both arms (see the draw branches
+		 * below), so the texture cannot be the variable: same page,
+		 * same slot, same descriptor, same geometry, and the only
+		 * thing that differs between the two arms is 40 bytes of
+		 * program on the FS's own page.
+		 *
+		 * The write is the b558 protocol, applied per arm: put the
+		 * program where the stage already looks, flush it, declare
+		 * CACHE + CACHEINVALID from the bind of its own, draw. b558
+		 * measured that this changes which program the VERTEX stage
+		 * executes; b579 asks the fragment stage the same question,
+		 * which has never been answered -- b558's own readback
+		 * (SP_FS_CTRL_REG0 BUFFER) says the FS never moved all boot.
+		 *
+		 * A STATE VARIABLE, not a flag: b563's rule. The want is
+		 * compared against what is in the page, so a program already
+		 * there is not rewritten and a change always re-arms.
+		 *
+		 * b582 -- ALWAYS THE PROBE, on both arms. The program was
+		 * b579's variable and b579 answered it; here it must be a
+		 * CONSTANT or a stale reading could be the program instead of
+		 * the constant block. Both arms run the probe, so the one
+		 * write below happens once at the first arm and never again,
+		 * and the boot's only moving part is c0.z.
+		 */
+		const bool wantProbe = true;
+		const uint32_t wantProg = wantProbe ? 1U : 0U;
 
-		if (gOP2StrideSaid++ == 0U) {
+		gOP2BlendOn = false;
+		if (wantProg != gOP2C3Prog && gOP2ShaderFsVirt != NULL) {
+			const uint32_t *prog = (wantProg == 0U) ?
+			    kIr3SamTex : kIr3FsProbe;
+
+			memcpy(gOP2ShaderFsVirt, prog,
+			    A306_INSTRLEN * 8U);
+			op2_flush_dcache((vm_offset_t)gOP2ShaderFsVirt,
+			    PAGE_SIZE);
+			gOP2C3Prog = wantProg;
+			gOP2C3ProgN++;
 			/*
-			 * Integers only: a kext has no floating point here, and
-			 * %.2f would either fail to link or fault in the printf.
-			 * The row count is printed as hundredths.
+			 * The re-arm. Consumed where the bind is emitted, at
+			 * the top of drawInto(), which is after this write
+			 * and before this arm's draw declares its page.
 			 */
-			IOLog("OP2 GPU8916 F4b-2b: b559 WINDOW %ux%u at stride "
-			    "%u = %u dwords from the base; b515 read %u "
-			    "LINEARLY = %u.%02u rows here\n",
-			    box, box, gOP2DrawStride, op2_draw_need(box),
-			    region,
-			    (dpr != 0U) ? (region / dpr) : 0U,
-			    (dpr != 0U) ? (((region % dpr) * 100U) / dpr) : 0U);
+			gOP2FsFlipPending = true;
+			IOLog("OP2 GPU8916 F4b-2b: b579 PROG at arm draw %u: "
+			    "FS page 0x%08x <- %s, %u write(s) so far. "
+			    "Odd arms sample page B (0xffff00ff); this arm "
+			    "must give %s, and the frame must carry BOTH\n",
+			    (unsigned)gOP2ArmN,
+			    (unsigned)gOP2ShaderFsPhys,
+			    (wantProg == 0U) ? "kIr3SamTex" : "kIr3FsProbe",
+			    (unsigned)gOP2C3ProgN,
+			    (wantProg == 0U) ? "0xffff00ff" : "0xffbfffff");
 		}
-		for (rr = 0; rr < box; rr++) {
-			uint32_t *row = kb + (uint64_t)rr * gOP2DrawStride;
+	}
+	{
+		/*
+		 * How much of the box the sentinel covers this arm: the whole
+		 * box on the odd arm, the left half on an unblended even arm,
+		 * nothing on a blended one.
+		 */
+		const uint32_t fillW = !gOP2FsArm ? 0U :
+		    (!gOP2C3PairSecond ? box :
+		    (gOP2BlendOn ? 0U : A306_OVERLAP_SPLIT));
 
-			for (cc = 0; cc < box; cc++) {
-				row[cc] = 0xa5a5a5a5U;
+		if (fillW > 0U) {
+			uint32_t rr, cc;
+
+			if (gOP2StrideSaid++ == 0U) {
+				/*
+				 * Integers only: a kext has no floating point
+				 * here, and %.2f would either fail to link or
+				 * fault in the printf. The row count is printed
+				 * as hundredths.
+				 */
+				IOLog("OP2 GPU8916 F4b-2b: b559 WINDOW %ux%u at "
+				    "stride %u = %u dwords from the base; b515 "
+				    "read %u LINEARLY = %u.%02u rows here\n",
+				    box, box, gOP2DrawStride,
+				    op2_draw_need(box), region,
+				    (dpr != 0U) ? (region / dpr) : 0U,
+				    (dpr != 0U) ?
+				    (((region % dpr) * 100U) / dpr) : 0U);
 			}
+			/*
+			 * b578 -- `fillW`, not `box`: the sentinel covers the
+			 * whole box on the odd arm and only the left half on an
+			 * unblended even arm. The flush stays the full footprint
+			 * because the stride is the surface's, and a partial row
+			 * flush is not a thing this dcache operation does.
+			 */
+			for (rr = 0; rr < box; rr++) {
+				uint32_t *row =
+				    kb + (uint64_t)rr * gOP2DrawStride;
+
+				for (cc = 0; cc < fillW; cc++) {
+					row[cc] = 0xa5a5a5a5U;
+				}
+			}
+			op2_flush_dcache((vm_offset_t)kb,
+			    (vm_size_t)op2_draw_need(box) * 4U);
 		}
-		op2_flush_dcache((vm_offset_t)kb,
-		    (vm_size_t)op2_draw_need(box) * 4U);
 	}
 
 	/*
@@ -20309,46 +21308,169 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 	 */
 	if (gOP2Overlap) {
 		/*
-		 * Draw 1: the whole box, page B. The scissor is the box's own
-		 * width -- gOP2C3ScissorW 0 means "the target's width", which is
-		 * what every draw before this boot has used.
+		 * b578 -- THE PAIR: ONE DRAW PER ARM, TWO ARMS PER FRAME.
+		 *
+		 * b577 closed the within-arm question. Slot 14 pointed at page
+		 * A for draw 2, the descriptor was byte-identical to draw 1's
+		 * (INDX pinned 14, identity swizzle), and draw 2 still sampled
+		 * page B. The table is latched for a second draw exactly as the
+		 * descriptor is -- the whole texture state is captured once per
+		 * ARM. But b565 moved the same entry ACROSS arms and the colour
+		 * followed, so the state does update at an arm boundary.
+		 *
+		 * So the composite moves across the boundary instead of trying
+		 * to break the latch:
+		 *
+		 *   odd  arm   pre-fill, then draw 1: whole box from page B
+		 *   even arm   NO pre-fill, then draw 2: left half from page A
+		 *
+		 * The even arm's right half is the odd arm's own output, never
+		 * repainted. That is the control, and it is also the proof that
+		 * the surface persists between arms -- if it did not, the right
+		 * half would not be page B's magenta.
 		 */
-		gOP2C3ScissorW = 0U;
-		gOP2TexB = true;
-		if (!gOP2GPU8916Instance->drawPrepare()) {
+		const bool second = gOP2C3PairSecond;
+		uint32_t mipb1 = 0U;
+
+		if (!second) {
+			/*
+			 * Draw 1: the whole box from page B, no blend. The
+			 * pre-fill has already run (it is skipped only on the
+			 * second arm), so this paints over 0xa5a5a5a5 and the
+			 * frame starts from a constructed destination.
+			 */
+			gOP2BlendOn = false;
+			gOP2C3ScissorX = 0U;
 			gOP2C3ScissorW = 0U;
-			gOP2DrawStride = A306_DRAW_BOX_MAX;
-			gOP2C3Geom = &kGeom64;
-			gOP2DrawQuad = 0U;
-			s->release();
-			return false;
-		}
-		if (!drawInto(tgt, kb, total, box, "overlap A", &m)) {
-			gOP2C3ScissorW = 0U;
-			gOP2DrawStride = A306_DRAW_BOX_MAX;
-			gOP2C3Geom = &kGeom64;
-			gOP2DrawQuad = 0U;
-			s->release();
-			return false;
+			gOP2TexB = true;
+			gOP2C3DescSwiz = 0U;
+			if (!gOP2GPU8916Instance->drawPrepare() ||
+			    !drawInto(tgt, kb, total, box, "pair A", &m)) {
+				gOP2C3ScissorW = 0U;
+				gOP2DrawStride = A306_DRAW_BOX_MAX;
+				gOP2C3Geom = &kGeom64;
+				gOP2DrawQuad = 0U;
+				s->release();
+				return false;
+			}
+			mipb1 = (gOP2ConstVirt != NULL) ?
+			    *(const uint32_t *)((uintptr_t)gOP2ConstVirt +
+			    A306_TEX_PAGE_MIP_B) : 0U;
+			/*
+			 * b578 -- carried to the even arm, which prints it.
+			 */
+			gOP2C3MipBPrev = mipb1;
+		} else {
+			/*
+			 * Draw 2: the left half. b579 -- PAGE B, the same
+			 * page the odd arm sampled. In b578 this arm moved
+			 * the page to A and that was the variable; here the
+			 * page must NOT move, or a colour change could be
+			 * the texture instead of the program.
+			 */
+			gOP2C3ScissorX = 0U;
+			gOP2C3ScissorW = A306_OVERLAP_SPLIT;
+			gOP2TexB = true;
+			gOP2C3DescSwiz = 0U;
+			if (!gOP2GPU8916Instance->drawPrepare() ||
+			    !drawInto(tgt, kb, total, box, "pair B", &m)) {
+				gOP2C3ScissorW = 0U;
+				gOP2DrawStride = A306_DRAW_BOX_MAX;
+				gOP2C3Geom = &kGeom64;
+				gOP2DrawQuad = 0U;
+				s->release();
+				return false;
+			}
+			mipb1 = (gOP2ConstVirt != NULL) ?
+			    *(const uint32_t *)((uintptr_t)gOP2ConstVirt +
+			    A306_TEX_PAGE_MIP_B) : 0U;
 		}
 		/*
-		 * Draw 2: the left half only, page A (green at alpha 0x80).
-		 * drawPrepare() runs again because mip[0] is written there --
-		 * a flag alone would be overwritten by the table load, which is
-		 * the same trap b565 hit in the other direction.
+		 * b591 -- AND THE SCISSOR IS CLEARED, WHICH IS THE WHOLE OF b590's
+		 * FINDING.
+		 *
+		 * `gOP2C3ScissorW` is set to A306_OVERLAP_SPLIT (32) for the
+		 * second draw above and was cleared ONLY on the failure path. On
+		 * the success path it outlived its draw, so the next draw that
+		 * did not set it inherited it -- and the M3 band is exactly such
+		 * a draw: it runs after the sweep, on `gOP2FsArm == 0`, and never
+		 * touches these three globals.
+		 *
+		 * b590 measured the consequence on two targets in one
+		 * submission: the band wrote x 0..31 of a 1242-px quad (8192 px
+		 * of cyan, 309,760 untouched), and the CONTROL draw into the
+		 * driver's own 64x64 page was clipped to the same 32 px
+		 * (`changed 2048/4096` on both). A clip that is identical on a
+		 * 1242-wide surface and a 64-wide one cannot be a property of
+		 * either: it is the state, and GRAS_SC_SCREEN_SCISSOR (0x2074) is
+		 * the only per-draw state here that bounds x.
+		 *
+		 * Cleared HERE and not in the band's entry because the leak is
+		 * this line's fault: a draw must not leave state that the next
+		 * draw did not ask for. Every caller sets all three before its own
+		 * draw (pair A :21343, pair B :21371, and the band path leaves
+		 * them at 0), so this is inert for the sweep -- which is what the
+		 * b591 boot re-measures rather than assumes.
 		 */
-		gOP2C3ScissorW = A306_OVERLAP_SPLIT;
-		gOP2TexB = false;
-		if (!gOP2GPU8916Instance->drawPrepare() ||
-		    !drawInto(tgt, kb, total, box, "overlap B", &m)) {
-			gOP2C3ScissorW = 0U;
-			gOP2DrawStride = A306_DRAW_BOX_MAX;
-			gOP2C3Geom = &kGeom64;
-			gOP2DrawQuad = 0U;
-			s->release();
-			return false;
-		}
 		gOP2C3ScissorW = 0U;
+		/*
+		 * b580 -- THE ARM'S OWN RING POSITION, printed for EVERY arm.
+		 *
+		 * This is the whole of b580's change: no mechanism, no colour,
+		 * no geometry. `start` is where the draw's stream began in the
+		 * 16,384-dword ring, `w` how long it was, `wrap` whether the
+		 * append padded past the end, `landed` the fences, and `wp`/
+		 * `rp` the pointers the append saw. `arm` and `seq` are both
+		 * printed because the arm number is the sweep's and the draw
+		 * sequence is the machine's -- the anomaly has a period of
+		 * about 30 DRAWS, which is a different clock from 30 arms.
+		 *
+		 * Kept on its own line on purpose: the REGIONS line already
+		 * carries eight fields and IOLog cuts at about 250 characters,
+		 * so a field added there would be a field the verdict silently
+		 * reads as absent.
+		 */
+		IOLog("OP2 GPU8916 F4b-2b: b580 ARM arm %u pair %u seq %u "
+		    "start %u w %u need %u wrap %u landed %u "
+		    "wp %u->%u rp %u\n",
+		    (unsigned)gOP2ArmN,
+		    (unsigned)(second ? 1U : 0U),
+		    (unsigned)gOP2C3RingSeq,
+		    (unsigned)gOP2C3RingStart,
+		    (unsigned)gOP2C3RingW,
+		    (unsigned)gOP2C3RingNeed,
+		    (unsigned)gOP2C3RingWrap,
+		    (unsigned)gOP2C3RingLanded,
+		    (unsigned)gOP2C3RingWp0,
+		    (unsigned)gOP2C3RingWp1,
+		    (unsigned)gOP2C3RingRp1);
+		/*
+		 * b581 -- WHEN, on its own line for the reason above: b580's
+		 * line is already about 200 characters and IOLog cuts near
+		 * 250, so four more fields would have fallen off the end and
+		 * the verdict would have read them as absent.
+		 *
+		 * `gap` is 0 on the first arm that prints, because there is no
+		 * previous line to measure from. That is not a measurement of
+		 * zero and the verdict must exempt it rather than average it in
+		 * -- the same distinction §7.106 paid for with arm 2's mipb0.
+		 */
+		{
+			const uint64_t nowT = mach_absolute_time();
+			const uint32_t gap  = (gOP2C3ArmPrevT != 0ULL) ?
+			    op2_c3_ticks_to_us(nowT - gOP2C3ArmPrevT) : 0U;
+
+			gOP2C3ArmPrevT = nowT;
+			IOLog("OP2 GPU8916 F4b-2b: b581 T arm %u pair %u "
+			    "seq %u gap %u us dur %u us fv 0x%08x subs %u\n",
+			    (unsigned)gOP2ArmN,
+			    (unsigned)(second ? 1U : 0U),
+			    (unsigned)gOP2C3RingSeq,
+			    (unsigned)gap,
+			    (unsigned)gOP2C3ArmDurUs,
+			    (unsigned)gOP2C3ArmFence,
+			    (unsigned)gOP2C3ArmSubs);
+		}
 		/*
 		 * b567 -- THE THREE REGIONS OF ONE FRAME, NAMED.
 		 *
@@ -20365,8 +21487,13 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 		 *
 		 * Read AFTER draw 2, so the left half is draw 1's output blended
 		 * with draw 2's, which is the thing being measured.
+		 *
+		 * b578 -- AND ONLY ON THE SECOND ARM OF THE PAIR. The odd arm
+		 * paints the whole box and is not a frame of the composite; a
+		 * line from it would put 0xffff00ff on both halves into the
+		 * verdict as if the page had failed.
 		 */
-		{
+		if (second) {
 			/*
 			 * Indices from `box`, not from the macro: the gather is
 			 * box dwords a row, so a caller that drew a smaller box
@@ -20381,14 +21508,59 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 			const uint32_t cB = (last < A306_OVERLAP_SPLIT) ?
 			    last : A306_OVERLAP_SPLIT;
 
-			IOLog("OP2 GPU8916 F4b-2b: b567 REGIONS box %u r0 "
-			    "c0=0x%08x c%u=0x%08x c%u=0x%08x c%u=0x%08x "
-			    "r%u c0=0x%08x | blend %u overlap %u\n",
+			/*
+			 * b575 -- `desc` is the descriptor dword READ BACK out
+			 * of the constant page after draw 2's drawPrepare, and
+			 * the flag beside it is that page compared against what
+			 * this drawPrepare was asked to write. Printing only the
+			 * value would be a measurement of the writer, which this
+			 * project's own rule forbids: a page that does not hold
+			 * the probe value cannot test the probe.
+			 *
+			 * The expected dword is NOT printed -- it is a constant,
+			 * and a constant repeated on sixty lines is not a
+			 * description of any of them. The verdict recomputes it
+			 * field by field from a3xx.xml and checks both the number
+			 * and the flag.
+			 *
+			 * The line is kept SHORT on purpose: IOLog cuts at about
+			 * 250 characters, and a field that falls off the end is a
+			 * field the verdict silently reads as absent. `c63` and
+			 * `r63 c0` are gone for that reason -- c32 is the right
+			 * half's near edge and c31 the left half's far edge, and
+			 * that pair is the scissor boundary the test needs.
+			 */
+			/*
+			 * b578 -- `pair 1` marks the compositing arm, `blend` is
+			 * the rung, and `mipb` is slot 14's entry as THIS arm
+			 * wrote it: page A here, page B on the odd arm. The pair
+			 * is printed because the mechanism is now two arms, and
+			 * a line that named only one of them would leave the
+			 * other side of the variable unmeasured.
+			 */
+			/*
+			 * b579 -- `prog` is the variable now, so it is the
+			 * field that has to be on the line: a verdict cannot
+			 * say "the name selected" if the capture never says
+			 * which name the arm ran. The page fields are dropped
+			 * rather than shortened -- the page is PINNED to B on
+			 * both arms in this boot, so mipb/mipb0 would be two
+			 * more numbers that cannot differ, and IOLog cuts at
+			 * about 250 characters.
+			 */
+			const uint32_t desc = (gOP2ConstVirt != NULL) ?
+			    *(const uint32_t *)((uintptr_t)gOP2ConstVirt +
+			    A306_TEX_PAGE_CONST) : 0U;
+			const uint32_t want = A306_TEXCONST0;
+
+			IOLog("OP2 GPU8916 F4b-2b: b579 REGIONS arm %u pair 1 "
+			    "prog %s box %u c0=0x%08x c%u=0x%08x c%u=0x%08x "
+			    "desc 0x%08x %s\n",
+			    (unsigned)gOP2ArmN,
+			    (gOP2C3Prog == 0U) ? "SAMPLE" : "PROBE",
 			    box, r0[0], cA, r0[cA], cB, r0[cB],
-			    last, r0[last], last,
-			    r0[(uint64_t)last * box],
-			    (unsigned)(gOP2BlendOn ? 1U : 0U),
-			    (unsigned)(gOP2Overlap ? 1U : 0U));
+			    (unsigned)desc,
+			    (desc == want) ? "IDENTITY" : "DESC-MOVED");
 		}
 		gOP2TexB = false;
 	} else if (!drawInto(tgt, kb, total, box, "surface", &m)) {
@@ -20438,6 +21610,171 @@ OP2GPU8916::stop(IOService *provider)
 {
 	/* Clocks and the domain stay as we found them: userland may be using it. */
 	IOService::stop(provider);
+}
+
+/*
+ * b588 -- THE TWO HALVES OF THE DRAW LOCK.
+ *
+ * begin() is deliberately the only way to set gOP2DrawLocked, and it is the
+ * only place the contention counter moves. `IOLockTryLock` first so that a
+ * collision is COUNTED rather than merely survived: b587's whole finding is
+ * that two threads were inside drawSurface() and nothing said so, and a lock
+ * that silently serialises would leave the boot just as uninformative about
+ * whether the two paths ever meet. `waited N` on the M3 line is the collision,
+ * seen.
+ */
+extern "C" bool
+op2_gpu8916_draw_begin(void)
+{
+	if (gOP2DrawLock == NULL) {
+		if (gOP2DrawLockNoAlloc++ == 0U) {
+			IOLog("OP2 GPU8916 F4b-2b: b588 draw lock is NULL -- "
+			    "the draw proceeds UNLOCKED and any reading from "
+			    "this boot is a reading of two threads\n");
+		}
+		gOP2DrawLocked = 1U;
+		return false;
+	}
+	if (!IOLockTryLock(gOP2DrawLock)) {
+		gOP2DrawLockWait++;
+		if (gOP2DrawLockWait == 1U) {
+			IOLog("OP2 GPU8916 F4b-2b: b588 DRAW LOCK CONTENDED -- "
+			    "another thread was inside drawSurface(); this "
+			    "draw waited for it. b587's panic was this without "
+			    "the wait\n");
+		}
+		IOLockLock(gOP2DrawLock);
+	}
+	gOP2DrawLocked = 1U;
+	return true;
+}
+
+extern "C" void
+op2_gpu8916_draw_end(void)
+{
+	gOP2DrawLocked = 0U;
+	if (gOP2DrawLock != NULL) {
+		IOLockUnlock(gOP2DrawLock);
+	}
+}
+
+extern "C" uint32_t
+op2_gpu8916_draw_waited(void)
+{
+	return gOP2DrawLockWait;
+}
+
+/*
+ * b587 -- M3, STEP ONE: A DRAW INTO A NAMED SURFACE, FROM OUTSIDE THE PLUGIN.
+ *
+ * Every F5 result so far was measured inside the arm sweep, and the sweep
+ * draws into a helper surface that the plugin picks -- "the first surface
+ * that can hold the box". So the driver has been proved correct on a surface
+ * nobody is looking at, while the panel reads nz ~212 of 43,056.
+ *
+ * The scanout is a surface in this driver's own table: OP2Framebuffer creates
+ * it over LK's framebuffer with op2_surface_create_physical() and logs its id
+ * ("default surface %u"). On this device that id is 1. Nothing in the F5 work
+ * needed to know that, and nothing in it could use it.
+ *
+ * So this is the missing half of M3: the same drawSurface() the sweep calls,
+ * pointed at the surface the display pipe is actually reading. It is
+ * deliberately the same entry point and the same box -- the only variable is
+ * WHICH SURFACE, which is the one thing the sweep could never vary.
+ *
+ * The reference agrees that a blit is a draw and not a special path: fd3's
+ * GMEM blit (ref/fd3/fd3_gmem.c:539-559) is a program, a vertex buffer and
+ * texture coordinates, i.e. exactly what kIr3SamTex already is here.
+ *
+ * Called from the framebuffer's vsync handler on a boot argument, once, so a
+ * failure is one line in a log and not a stalled display.
+ *
+ * b588 -- AND IT TAKES THE LOCK. b587 did not, ran concurrently with the
+ * plugin's sweep, and the kernel died in the namecache with two of arm 19's
+ * pixels where a `struct namecache *` belongs (§7.120). `waited` on the line
+ * below is how many draws blocked on this one: 0 means the sweep was idle,
+ * and anything else is the collision that used to be a panic.
+ */
+extern "C" int
+op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
+{
+	OP2GPU8916::DrawResult d;
+	uint32_t waited;
+	bool locked;
+
+	if (gOP2GPU8916Instance == NULL) {
+		IOLog("OP2 GPU8916 F4b-2b: b587 M3 surface %u -- the GPU service is "
+		    "not up, so there is nothing to draw with\n", (unsigned)id);
+		return -1;
+	}
+	locked = op2_gpu8916_draw_begin();
+	waited = op2_gpu8916_draw_waited();
+	/*
+	 * b591 -- THE STATE THIS DRAW INHERITS, PRINTED BEFORE IT USES IT.
+	 *
+	 * b590 measured that the band was clipped to 32 px on two targets of
+	 * different widths, which can only be shared state; the only shared
+	 * state here that bounds x is the screen scissor, written from these
+	 * three globals. b590's fix clears `gOP2C3ScissorW` where the overlap
+	 * test leaks it, so on this boot all three must read 0 -- and 0 is not
+	 * "no scissor", it is "no OVERRIDE": drawInto() falls back to the
+	 * target's own width and height, which is the 1242 x 256 this draw
+	 * asks for.
+	 *
+	 * Printed rather than assumed for the reason b549 records: a value
+	 * that is unchanged is one less thing to explain, and a value that is
+	 * not 0 here is the leak surviving its fix, named on its own line.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b591 BAND SCISSOR x %u w %u h %u -- 0 means "
+	    "no override, so the scissor is the target's own\n",
+	    (unsigned)gOP2C3ScissorX, (unsigned)gOP2C3ScissorW,
+	    (unsigned)gOP2C3ScissorH);
+	/*
+	 * b589 -- the band lives for exactly one draw. Cleared on both paths so
+	 * a refusal cannot leave the sweep drawing bands: `gOP2FsArm` guards the
+	 * reader, and a global that outlives its draw is the b560 shape of
+	 * defect -- a flag with no writer still set.
+	 */
+	gOP2M3BandW = w;
+	gOP2M3BandH = h;
+	if (!OP2GPU8916::drawSurface(id, box, &d)) {
+		gOP2M3BandW = 0U;
+		gOP2M3BandH = 0U;
+		op2_gpu8916_draw_end();
+		IOLog("OP2 GPU8916 F4b-2b: b587 M3 surface %u box %u REFUSED by "
+		    "drawSurface -- the reason is the line above this one\n",
+		    (unsigned)id, (unsigned)box);
+		return -2;
+	}
+	gOP2M3BandW = 0U;
+	gOP2M3BandH = 0U;
+	op2_gpu8916_draw_end();
+	/*
+	 * Every field is printed, and `changed` is the one that matters: a draw
+	 * that reports first == the right colour but changed == 0 did not write,
+	 * which is the b514 lesson. `outside` says whether the box is where the
+	 * geometry says, and minRow/maxRow place it on the panel so the panel
+	 * readout can be compared against the same 64 rows.
+	 *
+	 * b589 -- `band %ux%u` is what the vertex page held. With a band the
+	 * measurement window is still 64x64, so `outside 1` is the expected
+	 * reading and `changed` stays comparable with every earlier boot.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b587 M3 surface %u box %u phys 0x%llx "
+	    "landed %u changed %u/%u first 0x%08x rows %u..%u cols %u..%u "
+	    "outside %u us %u lock %u waited %u band %ux%u\n",
+	    (unsigned)id, (unsigned)box, (unsigned long long)d.phys,
+	    (unsigned)d.landed, (unsigned)d.changed, (unsigned)d.total,
+	    (unsigned)d.first, (unsigned)d.minRow, (unsigned)d.maxRow,
+	    (unsigned)d.minCol, (unsigned)d.maxCol, (unsigned)d.outside,
+	    (unsigned)d.us, locked ? 1U : 0U, waited, (unsigned)w, (unsigned)h);
+	return (int)d.changed;
+}
+
+extern "C" int
+op2_gpu8916_draw_into(uint32_t id, uint32_t box)
+{
+	return op2_gpu8916_draw_band(id, box, 0U, 0U);
 }
 
 #endif /* ARM64_BOARD_CONFIG_MSM8916 */

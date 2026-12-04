@@ -75,6 +75,17 @@ extern "C" void op2_c3_fs_arm_tick(void);
  * is the only shape of that request the kernel can accept.
  */
 extern "C" int op2_c3_fs_declare(const char *name);
+/*
+ * b588 -- THE DRAW LOCK, taken by the ENTRY POINT rather than by drawSurface.
+ *
+ * The name has to be inside the lock with the draw: b587 logged the sweep's
+ * `b584 C arm 20` between the framebuffer's own control draw and its surface
+ * draw, i.e. one thread's `gOP2FsWhere` was rewritten while another thread was
+ * inside drawSurface() using it. Taking the lock here covers the name and the
+ * draw as one unit; drawSurface() refuses to run without it.
+ */
+extern "C" bool op2_gpu8916_draw_begin(void);
+extern "C" void op2_gpu8916_draw_end(void);
 
 OSDefineMetaClassAndStructors(OP2AGXUserClient, IOUserClient);
 
@@ -207,6 +218,8 @@ op2_kmd_submit(IOExternalMethodArguments *args)
 	bool ok = false;
 	/* b515 -- a refusal is a successful call with a refusal status. */
 	bool refused = false;
+	/* b588 -- set when this call holds the draw lock; released at done:. */
+	bool locked = false;
 
 	if (args->structureInput == NULL ||
 	    args->structureInputSize < sizeof(in)) {
@@ -242,6 +255,7 @@ op2_kmd_submit(IOExternalMethodArguments *args)
 	if (in.kind == OP2_KMD_SUB_DECLARE) {
 		int d;
 
+		locked = op2_gpu8916_draw_begin();
 		in.fsName[sizeof(in.fsName) - 1] = '\0';
 		d = op2_c3_fs_declare(in.fsName);
 		out.ok     = (d >= 0) ? 1u : 0u;
@@ -271,6 +285,11 @@ op2_kmd_submit(IOExternalMethodArguments *args)
 	if (in.kind == OP2_KMD_SUB_DRAW || in.kind == OP2_KMD_SUB_SHADED) {
 		OP2GPU8916::DrawResult d;
 		int fsIdx = 0;
+
+		/*
+		 * b588 -- the name and the draw are one critical section.
+		 */
+		locked = op2_gpu8916_draw_begin();
 
 		/*
 		 * b514 -- F4b-2a. The fragment name selects the program. A name
@@ -413,6 +432,7 @@ op2_kmd_submit(IOExternalMethodArguments *args)
 	}
 
 	memset(&r, 0, sizeof(r));
+	locked = op2_gpu8916_draw_begin();
 	ok = OP2GPU8916::fillSurface(in.surface_id, in.offset, in.words,
 	    in.pattern, &r);
 	out.ok     = ok ? 1u : 0u;
@@ -434,6 +454,9 @@ op2_kmd_submit(IOExternalMethodArguments *args)
 done:
 	/* The arm is per-submission: the next draw must not inherit it. */
 	op2_c3_fs_arm(false);
+	if (locked) {
+		op2_gpu8916_draw_end();
+	}
 	if (args->structureOutput != NULL &&
 	    args->structureOutputSize >= sizeof(out)) {
 		memcpy(args->structureOutput, &out, sizeof(out));
