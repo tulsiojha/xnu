@@ -5220,6 +5220,25 @@ op2_c3_vb_diamond(uint32_t *vb)
  */
 static uint32_t gOP2M3BandW, gOP2M3BandH;
 
+/*
+ * b593 -- THE FIVE VALUES, CAUGHT WHERE THEY ARE EMITTED.
+ *
+ * §7.126's table has one side computed from source and the other side absent:
+ * the band declares a 1242-px quad in five places and writes 32 columns, and
+ * nothing in this file has ever printed what was actually put in the ring for
+ * the band's OWN submission. Recomputing those values in a debug block would
+ * be a second opinion about the same source lines -- so each is stored here at
+ * the site that emits it, and one block prints them together with the vertex
+ * page's first dwords.
+ *
+ * The page dump is the half that matters most: the b589 log line prints
+ * `gOP2M3BandW/H`, the ARGUMENTS, while claiming to say "which geometry the
+ * page holds". Those are the same number only if the page was built from them,
+ * and that is exactly the thing under test.
+ */
+static uint32_t gOP2DbgOn, gOP2DbgN;
+static uint32_t gOP2DbgFbdim, gOP2DbgScr, gOP2DbgWin, gOP2DbgRbrc, gOP2DbgBuf;
+
 static uint32_t
 op2_c3_vb_quad(uint32_t *vb)
 {
@@ -10328,6 +10347,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t v = gOP2C3Geom->w |
 		    (gOP2C3Geom->h << 14);
 
+		gOP2DbgFbdim = v;   /* b593 */
 		w = op2_c3_type0(ring, w, A3XX_RB_FRAME_BUFFER_DIMENSION, &v, 1);
 	}
 
@@ -10358,6 +10378,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		    ((sh - 1U) << 16);
 		const uint32_t v[2] = { tl, br };
 
+		gOP2DbgScr = br;    /* b593 */
 		w = op2_c3_type0(ring, w, A3XX_GRAS_SC_SCREEN_SCISSOR_TL, v, 2);
 	}
 	/*
@@ -10398,6 +10419,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t *v = (numIdx == A306_D4_RECT_FD3) ? vOne : vFull;
 		const uint32_t woff = 0U;
 
+		gOP2DbgWin = v[1];  /* b593 */
 		w = op2_c3_type0(ring, w, 0x2079U, v, 2);
 		w = op2_c3_type0(ring, w, 0x210eU, &woff, 1);
 	}
@@ -10482,6 +10504,8 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t bufInfo = 8U |
 		    (((gOP2C3Geom->pitch >> 5) & 0x7fffU) << 17);
 		const uint32_t mrtBase = A306_BUF_BASE(tgtPhys);
+		gOP2DbgRbrc = rbrc;   /* b593 */
+		gOP2DbgBuf = bufInfo;
 		const uint32_t v[8] = {
 			A306_RB_MODE_BYPASS,          /* 0x20c0 MODE_CONTROL */
 			rbrc,                         /* 0x20c1 RENDER_CNTL   */
@@ -10855,6 +10879,54 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		     numIdx == A306_D4_CLEAR) ? A306_TGT_W :
 		    A306_D4_VS_FETCH ? (numIdx - 1U) : 0U;
 		const uint32_t idx[4] = { 0U, idxMax, 0U, 0U };
+		/*
+		 * b593 -- WHAT THIS SUBMISSION ACTUALLY DECLARES, AND WHAT THE PAGE
+		 * ACTUALLY HOLDS.
+		 *
+		 * Every value below was stored where it was written into the ring
+		 * (see the gOP2Dbg* statics), not recomputed here, so a line that
+		 * says 1242 is a statement about the stream. The page dump is the
+		 * other half: `gOP2C3VbPhys` is the address the fetch names, and
+		 * the first twelve dwords there are the three vertices of each
+		 * triangle as float32x2. If the page holds 1242,0 the geometry
+		 * left this function correct and the clip is downstream; if it
+		 * holds 32,0 the page was built from something else and the log
+		 * line above it was quoting the arguments, not the page.
+		 *
+		 * Two draws print per M3 band: the control (64x64) first, then the
+		 * band. Same boot, same code, one field different -- which is the
+		 * only way this table has both sides filled in.
+		 */
+		if (gOP2DbgOn != 0U && gOP2DbgN < 6U) {
+			const uint32_t *pg = (const uint32_t *)gOP2VbVirt;
+
+			gOP2DbgN++;
+			IOLog("OP2 GPU8916 F4b-2b: b593 DECL #%u geom %ux%u pitch %u "
+			    "numIdx %u idxMax %u verts %u\n",
+			    (unsigned)gOP2DbgN,
+			    (unsigned)gOP2C3Geom->w, (unsigned)gOP2C3Geom->h,
+			    (unsigned)gOP2C3Geom->pitch, (unsigned)numIdx,
+			    (unsigned)idxMax, (unsigned)gOP2C3Verts);
+			IOLog("OP2 GPU8916 F4b-2b: b593 EMIT #%u fbdim 0x%08x scr "
+			    "0x%08x win 0x%08x rbrc 0x%08x buf 0x%08x\n",
+			    (unsigned)gOP2DbgN, (unsigned)gOP2DbgFbdim,
+			    (unsigned)gOP2DbgScr, (unsigned)gOP2DbgWin,
+			    (unsigned)gOP2DbgRbrc, (unsigned)gOP2DbgBuf);
+			if (pg != NULL) {
+				IOLog("OP2 GPU8916 F4b-2b: b593 PAGE #%u phys 0x%08x "
+				    "d0-5 %08x %08x %08x %08x %08x %08x\n",
+				    (unsigned)gOP2DbgN, (unsigned)gOP2C3VbPhys,
+				    pg[0], pg[1], pg[2], pg[3], pg[4], pg[5]);
+				IOLog("OP2 GPU8916 F4b-2b: b593 PAGE #%u d6-11 %08x "
+				    "%08x %08x %08x %08x %08x\n",
+				    (unsigned)gOP2DbgN,
+				    pg[6], pg[7], pg[8], pg[9], pg[10], pg[11]);
+			} else {
+				IOLog("OP2 GPU8916 F4b-2b: b593 PAGE #%u -- no vertex "
+				    "page mapped, so nothing can be said about it\n",
+				    (unsigned)gOP2DbgN);
+			}
+		}
 		/*
 		 * b428 -- the fetch group. With A306_D4_VS_FETCH the address is
 		 * the vertex page and the decode is a real float32x2 read; with
@@ -21737,7 +21809,13 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
 	 */
 	gOP2M3BandW = w;
 	gOP2M3BandH = h;
+	/* b593: the instrument covers this submission only -- the control draw
+	 * inside drawSurface() prints too, which is the point (same boot, same
+	 * code, one field different). */
+	gOP2DbgOn = 1U;
+	gOP2DbgN = 0U;
 	if (!OP2GPU8916::drawSurface(id, box, &d)) {
+		gOP2DbgOn = 0U;
 		gOP2M3BandW = 0U;
 		gOP2M3BandH = 0U;
 		op2_gpu8916_draw_end();
@@ -21748,6 +21826,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
 	}
 	gOP2M3BandW = 0U;
 	gOP2M3BandH = 0U;
+	gOP2DbgOn = 0U;
 	op2_gpu8916_draw_end();
 	/*
 	 * Every field is printed, and `changed` is the one that matters: a draw
