@@ -2552,6 +2552,21 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
 #define A3XX_SP_VS_CTRL_REG0        (0x22c4U)
 #define A3XX_SP_VS_CTRL_REG1        (0x22c5U)
 #define A3XX_SP_VS_PARAM_REG        (0x22c6U)
+/*
+ * b603 -- the three linkage registers the varying needs. Addresses from
+ * a3xx.xml / fd3_program.c:262-320 (§7.139); they were derived there and are
+ * only named here.
+ *
+ *   SP_VS_OUT[i]      0x22c7  A_REGID 0:7, A_COMPMASK 8:11 -- what the
+ *                             VERTEX stage exports as varying i.
+ *   SP_VS_VPC_DST[i]  0x22d0  OUTLOC 0:7 -- where in the VPC's varying
+ *                             storage it lands. 8 because r0 is 0..3 and
+ *                             the clip position is 4..7.
+ *   SP_FS_FLAT_SHAD_MODE_0  0x22e8  one bit per varying; 0 = smooth.
+ */
+#define A3XX_SP_VS_OUT_REG(i)       (0x22c7U + (i))
+#define A3XX_SP_VS_VPC_DST_REG(i)   (0x22d0U + (i))
+#define A3XX_SP_FS_FLAT_SHAD_MODE_0 (0x22e8U)
 #define A3XX_SP_VS_OBJ_OFFSET_REG   (0x22d4U)
 #define A3XX_SP_VS_LENGTH_REG       (0x22dfU)
 #define A3XX_SP_FS_CTRL_REG0        (0x22e0U)
@@ -4089,6 +4104,73 @@ static const uint32_t kIr3SamTex[10] = {
 };
 
 /*
+ * b603 -- THE VARYING, READ AND SCALED, THEN SAMPLED. M6.1.
+ *
+ * Five instructions, ten dwords: EXACTLY kIr3SamTex's length, so every
+ * length and offset register in the submission is untouched and the program
+ * is the only variable. That property is what has made every program swap
+ * attributable since b514, and it is why this design was chosen over the
+ * one §7.140 derived (a 7-instruction vertex program plus a second
+ * attribute), which would have moved A306_INSTRLEN and both length
+ * registers as well as the program.
+ *
+ * WHAT WAS WRONG WITH kIr3SamTex. Its two leading movs read `c0.x`/`c0.y`,
+ * which are CONSTANTS -- the same value for every fragment in the draw. So
+ * every fragment sampled the same texel and no image could composite, no
+ * matter what the texture address held (§7.138). The gap was never the
+ * descriptor; it was that this driver had no interpolated value anywhere.
+ *
+ * WHY THE VERTEX PROGRAM DOES NOT CHANGE (§7.141). `kIr3FetchVertex` loads
+ * the position into r1 and never writes it again, and the bind declares
+ * `SP_VS_OUT[0].A_REGID = regid(1,0) = 4` -- r1. So r1 at the end of the
+ * vertex program IS the exported varying, already there, with no
+ * instruction spent on it. `TOTAL_IN` stays 2 and no second attribute is
+ * needed.
+ *
+ * THE SCALE LIVES HERE, NOT IN THE VERTEX STAGE. The varying arrives in
+ * PIXELS, because this driver's geometry follows vertex data. The two
+ * mul.f turn that into 0..1 UV using c0.x = 1/w and c0.y = 1/h, which is
+ * cheaper than growing the vertex program and keeps the length invariant.
+ *
+ * THE ENCODINGS, DERIVED FROM ref/mesa-22.3.6 AND NOT RECALLED:
+ *
+ *   ldlv.f32 r1.xy, l[8], 2   cat6: bit0 = 0, OFF 1:13 = 8, bits 22:23 = 11,
+ *                             SIZE 24:31 = 2, DST 32:39 = 4, OPC 54:58 =
+ *                             11111, TYPE 49:51 = 1 (f32), cat6 61:63 = 110
+ *                             -> dword0 = 2<<24 | 3<<22 | 8<<1 = 0x02C00010
+ *                                dword1 = 6<<61 | 0x1F<<54 | 1<<49 | 4<<32
+ *                                        = 0xC7C20004
+ *   mul.f32 r1.x, r1.x, c0.x  cat2: SRC1 0:15, SRC2 16:31, DST 32:39,
+ *                             opcode 53:58 = 000011, cat2 61:63 = 010.
+ *                             GPR src = (regid<<2)|swiz, so r1.x = 4 and
+ *                             r1.y = 5. A CONSTANT src sets bit 12 of its
+ *                             16-bit field (#multisrc-const pattern 11:13 =
+ *                             x10) and carries #reg-const: SWIZ 0:1,
+ *                             CONST 2:10. c0.x = num 0 -> swiz 0, const 0
+ *                             -> field 0x1000; c0.y = num 1 -> swiz 1 ->
+ *                             field 0x1001.
+ *                             -> dword0 = 4 | 0x1000<<16 = 0x10000004
+ *                                dword1 = 2<<61 | 3<<53 | 4<<32 = 0x40C00004
+ *                             -> r1.y: 0x10010005 / 0x40C00005
+ *
+ * The `sam` and `end` pairs are kIr3SamTex's own dwords, byte for byte --
+ * the sampler state and the fetch are unchanged, only the coordinate is.
+ *
+ * WHAT IT PREDICTS. The texture page is b561's 16x16, white for x < 8 and
+ * black for x >= 8. A correct UV therefore splits the band at its midpoint:
+ * `other 158976` (white, x < 621) + `zero 158976` (black) on layer B. One
+ * colour everywhere means the varying was flat or never delivered; a split
+ * at 1/16 of the width means the scale is missing and UV is unscaled.
+ */
+static const uint32_t kIr3FsVarTex[10] = {
+	0x02C00010U, 0xC7C20004U,   /* ldlv.f32 r1.xy, l[8], 2               */
+	0x10000004U, 0x40C00004U,   /* mul.f32 r1.x, r1.x, c0.x              */
+	0x10010005U, 0x40C00005U,   /* mul.f32 r1.y, r1.y, c0.y              */
+	0x00000009U, 0xa0c01f00U,   /* sam.f32 r0.xyzw, r1.xy, s#0, t#0      */
+	0x00000000U, 0x03000000U,   /* end                                   */
+};
+
+/*
  * b555 -- COUNT THE ARM DRAWS AND DECIDE WHEN TO MOVE THE ADDRESS.
  *
  * Called by the KMD once per SUB_SHADED, immediately after op2_c3_fs_arm(true)
@@ -5220,6 +5302,112 @@ op2_c3_vb_diamond(uint32_t *vb)
  */
 static uint32_t gOP2M3BandW, gOP2M3BandH;
 
+/*
+ * b599 -- THE FRAGMENT TAG FOR ONE DRAW, AND THE REASON IT IS A GLOBAL.
+ *
+ * b598 named the band's colour: `c0.z` is the ONLY thing that reaches a colour
+ * channel (`c0.z -> r0.z -> RED`), and what is in it at draw time is
+ * `op2_b582_arm_const(gOP2ArmN)` -- the last arm's number. So the band renders
+ * arm 120's tag and no texture page can move it.
+ *
+ * The obvious way to write a different `c0.z` for one draw is to write it
+ * before calling drawSurface(). That does not work, and the reason is worth
+ * recording because it is the shape of three earlier mistakes: drawPrepare()
+ * writes `c0.z` itself, on EVERY draw, from `gOP2ArmN` (:6341). A write placed
+ * in front of drawSurface() is overwritten a few hundred lines later by the
+ * code that owns the field -- the b560 shape ("a global that outlives its
+ * draw") inverted: not a value that survives too long, but one that never
+ * survives at all.
+ *
+ * So the override is a global with one writer (op2_gpu8916_draw_band, inside
+ * the draw lock) and one reader (drawPrepare), nonzero for exactly one draw
+ * and cleared on both of that function's exit paths. `gOP2M3BandW/H` above is
+ * the same pattern for the geometry, and it is the same reason: the band is
+ * one draw, and everything it changes must be un-changed when it returns.
+ *
+ * 0 means "no override" and the arm machinery keeps the field, which is why
+ * the band's own draw (tag 0) is bit-identical to b596's.
+ */
+static uint32_t gOP2BandTag;
+
+/*
+ * b601 -- THE ALPHA CHANNEL FOR ONE DRAW, AND WHY IT IS A DIFFERENT FILE.
+ *
+ * kIr3FsProbe computes r0 = (1.0, 1.0, c0.z, c1.x) -- four instructions, two
+ * immediates and two constants -- and the measured mapping is r0.z -> R and
+ * r0.w -> A. So the colour and the alpha do NOT come from the same place:
+ * `c0.z` is the red byte (b542, b598) and `c1.x` is the alpha byte, one dword
+ * file over. The constant block is sixteen dwords, c0 = [0..3] and c1 = [4..7],
+ * so `c1.x` is index 4.
+ *
+ * That is the whole lever. b599's override writes c[2] (c0.z); this one writes
+ * c[4] (c1.x), and it is a separate global for the same reason: drawPrepare()
+ * re-copies the block from kFsConst on every call and then writes c0.z from
+ * gOP2ArmN, so anything written from outside is overwritten by the code that
+ * owns the block. An override has to be a value drawPrepare() reads.
+ *
+ * ZERO MEANS NO OVERRIDE, and that is load-bearing: kFsConst's own c1.x is 1.0,
+ * so layer A of the same boot keeps its alpha and stays the control.
+ */
+static uint32_t gOP2BandAlpha;
+
+/*
+ * b602 -- A DELIBERATE SCISSOR FOR ONE DRAW. M4's fourth element.
+ *
+ * This is the same global that cost five boots: b590's band was clipped to 32
+ * px because `gOP2C3ScissorW` leaked out of the F5 pair block, and b593 found
+ * it by printing the band's own submission (`scr 0x00ff001f` beside `w 1242`).
+ * b594 stopped the leak by gating that block on `gOP2FsArm`. The register is
+ * `GRAS_SC_SCREEN_SCISSOR_TL/BR` (0x2074/0x2075) and it is read on EVERY draw
+ * from `gOP2C3ScissorW ? gOP2C3ScissorW : gOP2C3Geom->w` (:10449), with the
+ * bottom-right corner computed as `(X + sw - 1) | ((sh - 1) << 16)`.
+ *
+ * So a clip is not a new mechanism: it is the old one, set on purpose. What
+ * makes it a MEASUREMENT rather than a repeat of the bug is the sentinel.
+ * b598 re-fills the sentinel over layer B's rectangle before B draws, so the
+ * columns a scissor excludes are not "the colour B might have produced" --
+ * they are 0xffab12cd, which the probe counts in `untouched`. A clipped draw
+ * therefore has three numbers instead of two:
+ *
+ *   ours      layer A, untouched by any scissor   -> w * (h - half)
+ *   other     layer B, inside the scissor         -> clipW * half
+ *   untouched layer B, outside the scissor        -> (w - clipW) * half
+ *
+ * and they must sum to the extent b596 measured. A scissor that does not take
+ * puts everything in `other` and `untouched` stays 0, which is b600's result
+ * exactly -- so the two outcomes are one number apart and neither is a guess.
+ *
+ * Zero means no clip, which is why layer A of the same frame is the control.
+ */
+static uint32_t gOP2BandClipW;
+
+/*
+ * b603 -- THE VARYING, FOR ONE DRAW. M6.1's single variable.
+ *
+ * Same pattern as the three globals above, and for the same reason: this
+ * changes what the fragment stage READS, so it has to be a value the code
+ * that owns the field reads, not a poke. It is read in exactly two places,
+ * both in drawPrepare():
+ *
+ *   :7236  selects kIr3FsVarTex into the FS page instead of the named
+ *          program, so the fragment stage reads the varying instead of the
+ *          constant.
+ *   :6532  writes c0.x = 1/w and c0.y = 1/h, which are the SCALE the new
+ *          program multiplies the varying by. They are written here rather
+ *          than from outside because drawPrepare() re-copies the whole
+ *          constant block from kFsConst on every call -- the b560 shape,
+ *          inverted.
+ *
+ * AND THE FIVE STATE DORDS go into the stream only when this is nonzero
+ * (`:11100`), so every other draw -- the whole 120-arm sweep, the canned
+ * box, layer A of the same frame -- emits the byte stream it emitted in
+ * b602. That is what makes layer A the control in the same boot.
+ *
+ * Zero means "no override" and the arm machinery keeps everything, which is
+ * why the band's ordinary draw is still bit-identical to b596's.
+ */
+static uint32_t gOP2BandVar;
+
 static uint32_t
 op2_c3_vb_quad(uint32_t *vb)
 {
@@ -6337,17 +6525,106 @@ OP2GPU8916::drawPrepare(void)
 		 */
 		const uint32_t tagOff = (gOP2FsWhere == 6U) ? 128U : 0U;
 		uint32_t *c = (uint32_t *)((uintptr_t)gOP2ConstVirt + tagOff);
+		/*
+		 * b599 -- WHOSE TAG GOES IN THE FIELD.
+		 *
+		 * `gOP2BandTag` is nonzero for exactly one draw (its
+		 * definition says why the override cannot be written from
+		 * outside this function), and this is its only reader. The
+		 * print below names the source as well as the value, because
+		 * a line that says "arm 120" while writing arm 255's
+		 * constant is the stale-label defect this file has paid for
+		 * before: the number that matters is `c0z`, and the words
+		 * around it must not contradict it.
+		 */
+		const uint32_t tagN = (gOP2BandTag != 0U) ? gOP2BandTag :
+		    gOP2ArmN;
 
-		c[2] = op2_b582_arm_const(gOP2ArmN);    /* c0.z -> r0.z -> RED */
-		if (saidArm != gOP2ArmN) {
-			saidArm = gOP2ArmN;
+		c[2] = op2_b582_arm_const(tagN);    /* c0.z -> r0.z -> RED */
+		if (saidArm != tagN) {
+			saidArm = tagN;
 			IOLog("OP2 GPU8916 F4b-2b: b584 C arm %u off %u "
 			    "c0z 0x%08x expect 0x%02x%02xffff -- the RED "
-			    "byte is the arm\n",
+			    "byte is the arm (tag %u from %s)\n",
 			    (unsigned)gOP2ArmN, (unsigned)tagOff,
 			    (unsigned)c[2],
 			    (unsigned)((tagOff == 0U) ? 0xffU : 0x00U),
-			    (unsigned)(gOP2ArmN & 0xffU));
+			    (unsigned)(tagN & 0xffU),
+			    (gOP2BandTag != 0U) ? "the b599 override" :
+			    "the sweep");
+		}
+		/*
+		 * b601 -- THE ALPHA BYTE, WHICH COMES FROM c1 AND NOT c0.
+		 *
+		 * The program is r0 = (1.0, 1.0, c0.z, c1.x), and the mapping
+		 * measured in b542 is r0.z -> R, r0.w -> A. So the colour and
+		 * the alpha are two different files: the tag above writes
+		 * c[2] = c0.z, and this writes c[4] = c1.x. A boot that moved
+		 * only c0.z could never move the alpha byte, and the b599
+		 * result shows it did not -- every band pixel is 0x??xxxxff.
+		 *
+		 * `gOP2BandAlpha == 0` means no override, so layer A keeps
+		 * kFsConst's own 1.0 and is the control in the same frame.
+		 *
+		 * The print names the value that was WRITTEN and whether the
+		 * blend is on, because those are the two things the result
+		 * depends on and they are set in two different places
+		 * (`gOP2BandAlpha` here, `gOP2BlendOn` in the draw). A line
+		 * that printed the request rather than the write would be the
+		 * b593 defect -- a label contradicting the draw.
+		 */
+		if (gOP2BandAlpha != 0U) {
+			static uint32_t saidAlpha;
+
+			c[4] = gOP2BandAlpha;    /* c1.x -> r0.w -> ALPHA */
+			if (saidAlpha != gOP2BandAlpha) {
+				saidAlpha = gOP2BandAlpha;
+				IOLog("OP2 GPU8916 F4b-2b: b601 ALPHA c1x "
+				    "0x%08x -> r0.w -> A, blend %u\n",
+				    (unsigned)c[4],
+				    (unsigned)(gOP2BlendOn ? 1U : 0U));
+			}
+		}
+		/*
+		 * b603 -- THE SCALE FOR THE VARYING: c0.x = 1/w, c0.y = 1/h.
+		 *
+		 * kIr3FsVarTex multiplies the interpolated position by these two
+		 * to turn pixels into 0..1 UV. They are written HERE, in the
+		 * block that owns the constant file, because drawPrepare()
+		 * re-copies the whole block from kFsConst on every call and then
+		 * writes c0.z from the arm -- a value written from outside would
+		 * never survive. That is the b560 shape inverted: not a value
+		 * that outlives its draw, but one that never survives at all.
+		 *
+		 * The geometry comes from `gOP2M3BandW/H`, which the band sets
+		 * around this call. The guard tests them as well as the flag, so
+		 * a request with no geometry cannot divide by zero and cannot
+		 * write a scale the draw will not use.
+		 *
+		 * Nothing else in this driver reads c0.x/c0.y: kIr3FsProbe reads
+		 * c0.z and c1.x, kIr3CopyConst reads c0.z/c0.w, and kIr3SamTex
+		 * -- the one other reader -- is not selected while
+		 * `gOP2BandVar` is set. So the two fields are free for the one
+		 * draw that needs them.
+		 */
+		if (gOP2BandVar != 0U && gOP2M3BandW != 0U && gOP2M3BandH != 0U) {
+			static uint32_t saidScale;
+			const uint32_t sx =
+			    op2_c3_fbits(1.0f / (float)gOP2M3BandW);
+			const uint32_t sy =
+			    op2_c3_fbits(1.0f / (float)gOP2M3BandH);
+
+			c[0] = sx;               /* c0.x -> r1.x scale -> U */
+			c[1] = sy;               /* c0.y -> r1.y scale -> V */
+			if (saidScale != sx) {
+				saidScale = sx;
+				IOLog("OP2 GPU8916 F4b-2b: b603 SCALE c0x "
+				    "0x%08x c0y 0x%08x -- 1/%u and 1/%u, "
+				    "the varying arrives in pixels\n",
+				    (unsigned)sx, (unsigned)sy,
+				    (unsigned)gOP2M3BandW,
+				    (unsigned)gOP2M3BandH);
+			}
 		}
 	}
 	/*
@@ -7049,8 +7326,23 @@ OP2GPU8916::stateProbe(void)
 	 * name -- it says the page write is not being seen, which is a
 	 * different and equally useful finding.
 	 */
+	/*
+	 * b603 -- ONE DRAW GETS THE VARYING PROGRAM INSTEAD OF THE NAMED ONE.
+	 *
+	 * This is the live write: the bind declares fShaderFsPhys with
+	 * SHADEROBJOFFSET 0, so the FS executes fShaderFsVirt + 0, and this
+	 * memcpy is what puts bytes there. `gOP2BandVar` is nonzero for
+	 * exactly one draw (its definition says why), so every other draw
+	 * takes the branch it took in b602 -- including layer A of the same
+	 * frame, which is the control.
+	 *
+	 * kIr3FsVarTex is the same length as every table program, so
+	 * A306_INSTRLEN and both length registers are untouched and the
+	 * program is the only variable.
+	 */
 	memcpy((void *)((uintptr_t)fShaderFsVirt + A306_PROG_SHIFT_B547),
-	    kOp2FsProgs[gOP2FsProg].prog, A306_INSTRLEN * 8U);
+	    (gOP2BandVar != 0U) ? kIr3FsVarTex : kOp2FsProgs[gOP2FsProg].prog,
+	    A306_INSTRLEN * 8U);
 	op2_flush_dcache((vm_offset_t)fShaderFsVirt, PAGE_SIZE);
 	{
 		/*
@@ -9607,6 +9899,22 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_D4_PRIMVTX_FD3         (0x240U)
 
 /*
+ * b603 -- STRIDE_IN_VPC 1, i.e. "this vertex shader hands the VPC one vec4 of
+ * varying". Same field, one step up from fd3's 0.
+ *
+ * The derivation above is `STRIDE_IN_VPC(align(fp->total_in,4)/4)`, and
+ * `total_in` counts INPUTS. What the VPC must be told here is the number of
+ * vec4 slots the vertex stage EXPORTS, and this draw exports exactly one --
+ * r1, named by SP_VS_OUT[0].A_REGID (§7.141). So 0x240 | 1 = 0x241.
+ *
+ * This is a separate define rather than an edit to A306_D4_PRIMVTX_FD3 because
+ * every draw in this driver except the b603 band must keep 0x240: the value is
+ * part of b332's evidence and changing it in place would silently re-open a
+ * question that took three boots to close.
+ */
+#define A306_D4_PRIMVTX_FD3_VARYING (0x241U)
+
+/*
  * The initiator's PRIM_TYPE, as 2d has always sent it: 9.
  *
  * fd3's own draw path sends DI_PT_POINTLIST from its primtypes[] table, and
@@ -10901,9 +11209,73 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * See A306_D4_PRIMVTX_FD3.
 		 */
 		{
-			const uint32_t pv = A306_D4_PRIMVTX_FD3;
+			const uint32_t pv = (gOP2BandVar != 0U) ?
+			    A306_D4_PRIMVTX_FD3_VARYING : A306_D4_PRIMVTX_FD3;
 
 			w = op2_c3_type0(ring, w, 0x21ecU, &pv, 1);
+		}
+		/*
+		 * b603 -- THE LINKAGE THAT MAKES THE VARYING EXIST. M6.1.
+		 *
+		 * Gated on `gOP2BandVar`, so every other draw -- the whole
+		 * 120-arm sweep, the canned box, layer A of this same frame --
+		 * emits exactly the bytes it emitted in b602. That is what
+		 * makes layer A a control in the same boot rather than a
+		 * separate run.
+		 *
+		 * Four registers, and each is the one the reference names:
+		 *
+		 *   SP_VS_OUT[0]     0x608 = A_COMPMASK 0x6 | A_REGID 4<<8
+		 *                    The vertex stage exports r1 (regid(1,0) =
+		 *                    4) as varying 0, with x and y present.
+		 *                    `kIr3FetchVertex` already loaded the
+		 *                    position into r1 and never overwrites it,
+		 *                    so no instruction is spent on this -- the
+		 *                    export is a declaration about a register
+		 *                    that is already correct (§7.141).
+		 *
+		 *   SP_VS_PARAM_REG  0x00100000 = TOTALVSOUTVAR 1 at 20:24.
+		 *                    One varying out. TOTAL_IN is untouched
+		 *                    because no attribute was added.
+		 *
+		 *   SP_VS_VPC_DST[0] 8. r0 is 0..3, the clip position is 4..7,
+		 *                    so the first varying slot is 8. The
+		 *                    fragment stage's `ldlv ... l[8]` reads
+		 *                    exactly this location -- the two numbers
+		 *                    are one number stated twice, which is why
+		 *                    they are adjacent in the file.
+		 *
+		 *   FLAT_SHAD_MODE_0 0 = smooth. Bit i set would make varying i
+		 *                    flat, which is the opposite of what a
+		 *                    texture coordinate needs: a flat varying
+		 *                    would sample ONE texel per triangle and
+		 *                    reproduce the constant it replaces.
+		 *
+		 * SP_FS_IN_REG does not exist on this ISA -- the fragment stage
+		 * gets its varyings from the VPC via OUTLOC and the `ldlv`
+		 * above, with no per-varying FS register to set (§7.139). The
+		 * four below are the whole of the state.
+		 */
+		if (gOP2BandVar != 0U) {
+			const uint32_t vsOut = 0x00000608U;  /* r1.xy, regid 4 */
+			const uint32_t vsParam = 0x00100000U; /* TOTALVSOUTVAR 1 */
+			const uint32_t vpcDst = 8U;           /* after r0 0..3 and clip 4..7 */
+			const uint32_t flat = 0U;             /* smooth, per varying */
+
+			w = op2_c3_type0(ring, w, A3XX_SP_VS_OUT_REG(0),
+			    &vsOut, 1);
+			w = op2_c3_type0(ring, w, A3XX_SP_VS_PARAM_REG,
+			    &vsParam, 1);
+			w = op2_c3_type0(ring, w, A3XX_SP_VS_VPC_DST_REG(0),
+			    &vpcDst, 1);
+			w = op2_c3_type0(ring, w,
+			    A3XX_SP_FS_FLAT_SHAD_MODE_0, &flat, 1);
+			IOLog("OP2 GPU8916 F4b-2b: b603 LINK VS_OUT0 0x%08x "
+			    "PARAM 0x%08x VPC_DST0 %u FLAT %u PRIMVTX 0x%x "
+			    "-- r1 is the varying, ldlv reads l[8]\n",
+			    (unsigned)vsOut, (unsigned)vsParam,
+			    (unsigned)vpcDst, (unsigned)flat,
+			    (unsigned)A306_D4_PRIMVTX_FD3_VARYING);
 		}
 	}
 
@@ -11709,10 +12081,22 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * in a submission whose fragment program never samples would be a
 	 * change with no measurement behind it.
 	 *
+	 * b603 -- AND ON gOP2BandVar, WHICH IS NOT OPTIONAL.
+	 *
+	 * kIr3FsVarTex ends in `sam`, so the band's submission must carry the
+	 * sampler state, the descriptor and the mip table or the fetch reads an
+	 * unbound texture. `gOP2FsTex` is the SWEEP's flag: it is set by the
+	 * arm machinery and false for the band, so without this second term the
+	 * b603 draw would execute `sam` with nothing bound and the result would
+	 * be a fault or a garbage texel -- and either would look like "the
+	 * varying did not arrive", which is the wrong conclusion from the right
+	 * observation. The band is the one draw that samples without being an
+	 * arm, so it is the one draw that needs the state without the flag.
+	 *
 	 * Fifteen dwords against a 1024-dword reservation (the stream is 138),
 	 * so the room arithmetic is unchanged.
 	 */
-	if (gOP2FsTex && gOP2ConstPhys != 0U) {
+	if ((gOP2FsTex || gOP2BandVar != 0U) && gOP2ConstPhys != 0U) {
 		w = op2_c3_tex_state(ring, w, gOP2ConstPhys);
 	}
 
@@ -21749,7 +22133,8 @@ op2_gpu8916_draw_waited(void)
  * and anything else is the collision that used to be a panic.
  */
 extern "C" int
-op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
+op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
+    uint32_t tag, uint32_t alpha, uint32_t clipW, uint32_t var)
 {
 	OP2GPU8916::DrawResult d;
 	uint32_t waited;
@@ -21762,6 +22147,116 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
 	}
 	locked = op2_gpu8916_draw_begin();
 	waited = op2_gpu8916_draw_waited();
+	/*
+	 * b599 -- THE TAG THIS DRAW WILL RENDER, AND IT IS SET HERE.
+	 *
+	 * Set AFTER the lock, because the sweep writes the same field from
+	 * drawPrepare() under that same lock: a value set before begin()
+	 * could be replaced by an arm that got in first, and the band would
+	 * then render that arm's tag -- which is b598's reading, arrived at
+	 * by accident. Under the lock there is no window.
+	 *
+	 * `tag 0` means "no override", so the band's ordinary draw is
+	 * bit-identical to b596's and the two-layer result has a control in
+	 * the same boot: layer A is the sweep's tag, layer B is 255.
+	 */
+	gOP2BandTag = tag;
+	/*
+	 * b601 -- ALPHA IMPLIES THE BLEND, AND THAT IS A DELIBERATE PAIRING.
+	 *
+	 * `gOP2BlendOn` is what puts A306_MRT0_CONTROL_BLEND and
+	 * A306_MRT0_BLEND_MIX into the 0x20c0 packet (:10539). With it false
+	 * the RB writes the fragment's colour and never reads the
+	 * destination -- so a draw with alpha 0.5 and no blend would write
+	 * 0x80ffffff and the alpha byte would be a number nothing consumed.
+	 * An alpha with no blend is not a weaker test, it is a different
+	 * question ("does the alpha byte reach the surface") from the one
+	 * this round asks ("does the RB use it"), so the two travel together
+	 * and the print below says which of them was on.
+	 *
+	 * Both are set AFTER the lock and cleared on BOTH exit paths, for
+	 * the reason the tag is: the sweep builds the same packet, and a
+	 * blend left on would change every draw that follows -- the b560
+	 * shape, a flag with no writer still set.
+	 */
+	gOP2BandAlpha = alpha;
+	if (alpha != 0U) {
+		gOP2BlendOn = true;
+	}
+	/*
+	 * b602 -- THE SCISSOR, SET HERE FOR THE SAME REASON AS THE TAG.
+	 *
+	 * It is read when the stream is BUILT, inside drawSurface(), so setting
+	 * it before the call is enough -- but it must be set under the lock,
+	 * because the sweep's pair block writes the same global (`:21505`,
+	 * gated on `gOP2FsArm` since b594) and a value set outside the lock
+	 * could be replaced by a draw that got in first. That is b598's reading
+	 * arrived at by accident, one global over.
+	 */
+	gOP2BandClipW = clipW;
+	if (clipW != 0U) {
+		gOP2C3ScissorW = clipW;
+	}
+	/*
+	 * b603 -- THE VARYING, SET UNDER THE LOCK FOR THE SAME REASON.
+	 *
+	 * It is read twice, both times while the stream is being built inside
+	 * drawSurface(): once to select kIr3FsVarTex into the FS page, once to
+	 * emit the four linkage registers. Setting it before the call is
+	 * enough, but it must be under the lock because the sweep builds the
+	 * same stream and a value set outside it could be replaced by a draw
+	 * that got in first -- b598's reading arrived at by accident, one
+	 * global over.
+	 */
+	gOP2BandVar = var;
+	if (var != 0U) {
+		IOLog("OP2 GPU8916 F4b-2b: b603 VAR %ux%u -- the FS reads the "
+		    "varying (ldlv l[8]) and scales it by 1/%ux1/%u, then "
+		    "samples; the page is white left of %u and black right\n",
+		    (unsigned)w, (unsigned)h, (unsigned)w, (unsigned)h,
+		    (unsigned)(w / 2U));
+	}
+	if (tag != 0U || alpha != 0U) {
+		IOLog("OP2 GPU8916 F4b-2b: b601 DRAW %ux%u tag %u alpha 0x%08x "
+		    "blend %u -- alpha is c1.x -> r0.w -> A, the colour is "
+		    "c0.z -> r0.z -> R\n", (unsigned)w, (unsigned)h,
+		    (unsigned)tag, (unsigned)alpha,
+		    (unsigned)(gOP2BlendOn ? 1U : 0U));
+	}
+	if (clipW != 0U) {
+		/*
+		 * The clip is printed with the register pair it will produce,
+		 * computed the same way the emitter computes it, so the line
+		 * and the submission cannot disagree -- b593's `sw 32` beside
+		 * `w 1242` is the defect this shape prevents.
+		 */
+		IOLog("OP2 GPU8916 F4b-2b: b602 CLIP %ux%u scissor %u "
+		    "tl 0x%08x br 0x%08x -- the columns outside it must stay "
+		    "the sentinel\n", (unsigned)w, (unsigned)h,
+		    (unsigned)clipW,
+		    (unsigned)gOP2C3ScissorX,
+		    (unsigned)((gOP2C3ScissorX + clipW - 1U) |
+		    ((h - 1U) << 16)));
+	}
+	/*
+	 * b599 -- AND THE LINE NAMES WHAT WILL BE WRITTEN, NOT WHAT WAS ASKED
+	 * FOR. `tag 0` is not "constant zero": it is "no override", so the
+	 * field gets `op2_b582_arm_const(gOP2ArmN)` and printing arm_const(0)
+	 * would be a label contradicting the draw -- the b593 defect class
+	 * (`sw 32` beside `w 1242`) one round later. The arm number is read
+	 * here under the lock, so it is the one drawPrepare will use.
+	 */
+	if (tag != 0U) {
+		IOLog("OP2 GPU8916 F4b-2b: b599 TAG %ux%u tag %u -> c0z 0x%08x "
+		    "-- the FS writes c0.z into RED, so this is the colour, "
+		    "asked for in advance\n", (unsigned)w, (unsigned)h,
+		    (unsigned)tag, (unsigned)op2_b582_arm_const(tag));
+	} else {
+		IOLog("OP2 GPU8916 F4b-2b: b599 TAG %ux%u tag 0 -> no override, "
+		    "the sweep's tag: arm %u -> c0z 0x%08x\n", (unsigned)w,
+		    (unsigned)h, (unsigned)gOP2ArmN,
+		    (unsigned)op2_b582_arm_const(gOP2ArmN));
+	}
 	/*
 	 * b595 -- b591's inherited-scissor print is retired, and the reason is
 	 * that the thing it watched for is now prevented rather than observed.
@@ -21788,6 +22283,12 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
 	if (!OP2GPU8916::drawSurface(id, box, &d)) {
 		gOP2M3BandW = 0U;
 		gOP2M3BandH = 0U;
+		gOP2BandTag = 0U;      /* b599: cleared on the refusal path too */
+		gOP2BandAlpha = 0U;    /* b601: and the alpha with it */
+		gOP2BandClipW = 0U;    /* b602: and the scissor */
+		gOP2C3ScissorW = 0U;
+		gOP2BandVar = 0U;      /* b603: and the varying */
+		gOP2BlendOn = false;
 		op2_gpu8916_draw_end();
 		IOLog("OP2 GPU8916 F4b-2b: b587 M3 surface %u box %u REFUSED by "
 		    "drawSurface -- the reason is the line above this one\n",
@@ -21796,6 +22297,12 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
 	}
 	gOP2M3BandW = 0U;
 	gOP2M3BandH = 0U;
+	gOP2BandTag = 0U;          /* b599: the override is one draw long */
+	gOP2BandAlpha = 0U;        /* b601: and so is the alpha */
+	gOP2BandClipW = 0U;        /* b602: and the scissor */
+	gOP2C3ScissorW = 0U;
+	gOP2BandVar = 0U;          /* b603: and the varying */
+	gOP2BlendOn = false;       /* b601: the blend goes with it */
 	op2_gpu8916_draw_end();
 	/*
 	 * Every field is printed, and `changed` is the one that matters: a draw
@@ -21820,80 +22327,48 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
 }
 
 /*
- * b597 -- THE SAME BAND ON THE OTHER TEXTURE PAGE. M4's second element.
+ * b599 -- TWO LAYERS THAT CAN BE TOLD APART, AND THE LEVER b598 NAMED.
  *
- * b596 proved a layer's EXTENT is the geometry's. What M4 needs next is two
- * layers in one frame that can be told apart, and the band's vertex page has
- * no y offset and draws one colour -- so two layers have to differ in what
- * they SAMPLE, not where they sit.
+ * b596 proved a layer's EXTENT is the geometry's (512 rows doubled the band
+ * exactly). What M4 needs next is two layers in one frame that differ in
+ * something a probe can see, and the band's vertex page has neither a y offset
+ * nor a second colour -- so the two have to differ in what the fragment stage
+ * produces.
  *
- * The cheapest lever for that is `gOP2TexB`, the page selector the sweep has
- * used 122 times a boot: it is read when the descriptor's mip[0] is built
- * (:6494), which happens inside every drawSurface(), so setting it here
- * changes the page for THIS draw and nothing else. The alternative -- the
- * fragment program -- is `gOP2C3Prog`, which is computed inside the arm
- * machinery (:21185) and would need that machinery's re-arm dance replicated
- * outside it. A page is a bool; a program is a rewrite plus a bind re-arm.
+ * b597 tried the texture page and got a negative: the same cyan on page A and
+ * page B, `other 0` on both, 8/8 reps. b598 then read the four constants the
+ * draw actually loads and settled it -- `prog 1` is kIr3FsProbe, which is
+ * constants-only and has no sampler, and `c0.z` is `0.470703125 = 120.5/256`,
+ * the texel centre of texel 120, which is the sweep's LAST arm. The probe
+ * writes `c0.z` into RED, so the band's 0xff78ffff is `0x78` = 120 = that
+ * arm's tag. The band has never had a colour of its own; it renders the tag
+ * the sweep left behind, and no page can move a constant.
  *
- * The save/restore is not defensive habit. `gOP2TexB` is a global that the
- * sweep owns, and a band draw that left it flipped would change the NEXT
- * arm's texture -- the b560 shape of defect exactly: a global that outlives
- * its draw. The band runs from the vsync workloop while the sweep is between
- * arms, so this restore is what keeps the two from writing each other's state.
+ * So the lever is the constant, and the mechanism is `gOP2BandTag` (defined
+ * with the geometry globals at :5221). `op2_gpu8916_draw_band` takes the tag
+ * as its fifth argument, sets it under the draw lock for exactly one draw, and
+ * clears it on both exit paths. Tag 0 means "no override": the band's ordinary
+ * draw is bit-identical to b596's, which is why layer A in this boot is also
+ * the control.
  *
- * Printed, because the counts alone cannot say which page produced them: the
- * probe buckets `ours` (the band's usual cyan) separately from `other`, so a
- * second layer shows up as a SPLIT -- and the colour `other` names is the
- * observation, not a prediction. What is predicted is the split.
+ * The tag the second layer asks for is 255, chosen because `op2_b582_arm_const`
+ * computes it out to 1.0 exactly -- m = ceil(255*512/255) = 512, j = 9, so
+ * (127+9-9)<<23 = 0x3f800000 and the mantissa is zero -- and 1.0 saturates RED
+ * to 0xff. White is the one value the probe's `ours` classifier cannot absorb
+ * (it wants R in 0x60..0x90), so a second layer lands in `other` BY NAME
+ * rather than by inference. The prediction is therefore arithmetic, not a
+ * guess: `ours` halves to 317952 and `other` is 317952 of 0xffffffff.
+ *
+ * No wrapper is left here. b597's `op2_gpu8916_draw_band_page` existed only to
+ * flip `gOP2TexB`, and b597/b598 proved that flip changes nothing; keeping it
+ * would leave a lever in the tree that the port has already measured as inert.
+ * The framebuffer now calls `op2_gpu8916_draw_band` directly, once per layer,
+ * with the tag it wants.
  */
-extern "C" int
-op2_gpu8916_draw_band_page(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
-    uint32_t pageB)
-{
-	bool saved = gOP2TexB;
-	int r;
-
-	IOLog("OP2 GPU8916 F4b-2b: b597 LAYER page %u %ux%u -- the same band, "
-	    "the other texture page; page 0 samples A (the cyan the last four "
-	    "boots measured), page 1 samples B\n",
-	    (unsigned)pageB, (unsigned)w, (unsigned)h);
-	/*
-	 * b598 -- WHAT THIS DRAW READS, IN FOUR NUMBERS.
-	 *
-	 * b597 proved page B does not change the band's colour, and left two
-	 * readings standing: the page is not honoured here, or the fragment
-	 * program does not sample at all. Three exclusions were the whole
-	 * argument -- kIr3FsProbe is documented as constants-only and gives
-	 * 0xffbfffff, page A is green with alpha 0x80, page B is magenta, and
-	 * the band is 0xff78ffff, which is none of them.
-	 *
-	 * Three exclusions is one short of a mechanism. These four numbers are
-	 * the mechanism: the program that ran, the page the descriptor named,
-	 * and the first two constant pairs at the address the packet declares.
-	 * If c0 carries 0x78 anywhere, the band is a constant and no page can
-	 * move it; if the program is the sampler, the page is the question
-	 * again and the answer is in the descriptor.
-	 */
-	{
-		const uint32_t *c = (gOP2ConstVirt != NULL) ?
-		    (const uint32_t *)gOP2ConstVirt : NULL;
-
-		IOLog("OP2 GPU8916 F4b-2b: b598 READS prog %u texB %u const "
-		    "0x%08x 0x%08x 0x%08x 0x%08x -- what this draw actually "
-		    "reads, so the colour is a measurement\n",
-		    (unsigned)gOP2C3Prog, gOP2TexB ? 1U : 0U,
-		    c ? c[0] : 0U, c ? c[1] : 0U, c ? c[2] : 0U, c ? c[3] : 0U);
-	}
-	gOP2TexB = (pageB != 0U);
-	r = op2_gpu8916_draw_band(id, box, w, h);
-	gOP2TexB = saved;
-	return r;
-}
-
 extern "C" int
 op2_gpu8916_draw_into(uint32_t id, uint32_t box)
 {
-	return op2_gpu8916_draw_band(id, box, 0U, 0U);
+	return op2_gpu8916_draw_band(id, box, 0U, 0U, 0U, 0U, 0U, 0U);
 }
 
 #endif /* ARM64_BOARD_CONFIG_MSM8916 */

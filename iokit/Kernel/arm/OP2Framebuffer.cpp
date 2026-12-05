@@ -157,12 +157,17 @@ extern "C" int op2_gpu8916_draw_into(uint32_t id, uint32_t box);
  * b589 -- the same entry, with a geometry. `w` and `h` are device pixels of the
  * band the vertex page is built for; the measurement window stays the 64x64
  * box, so `outside` is expected to read 1 on a band boot.
+ *
+ * b599 -- and a TAG, which is the colour. b598 measured where the band's colour
+ * comes from: the fragment program writes `c0.z` into RED, and `c0.z` holds
+ * `op2_b582_arm_const(gOP2ArmN)` -- the last arm's number. So `tag 0` is "no
+ * override" (the sweep's own tag, i.e. exactly what every boot from b589 to
+ * b596 measured) and a nonzero tag makes this ONE draw render that number
+ * instead, cleared before the function returns. That is the whole of M4's
+ * "two layers that can be told apart": the same geometry, two constants.
  */
 extern "C" int op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w,
-    uint32_t h);
-/* b597: the same band on the other texture page -- M4's second layer. */
-extern "C" int op2_gpu8916_draw_band_page(uint32_t id, uint32_t box, uint32_t w,
-    uint32_t h, uint32_t pageB);
+    uint32_t h, uint32_t tag, uint32_t alpha, uint32_t clipW, uint32_t var);
 static uint32_t op2_fb_gputest_at;      /* vsync tick to draw at; 0 = off */
 static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
 /* b589: rows of the band, and the last band draw's own numbers. */
@@ -189,14 +194,117 @@ static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
  */
 #define OP2_FB_BAND_ROWS 512U
 /*
- * b597 -- M4's second element: a SECOND LAYER, on the other texture page.
+ * b597 -- M4's second element: a SECOND LAYER. Rows of it, 0 to disable.
  *
- * Rows of the second layer, 0 to disable it. Half the band, so the probe's
- * whole-band rectangle splits 1:1 between the two layers and the split is
- * readable from the buckets that already exist (`ours` = the cyan page A
- * produces, `other` = whatever page B produces). No new instrument.
+ * Half the band, so the probe's whole-band rectangle splits 1:1 between the
+ * two layers and the split is readable from the buckets that already exist. No
+ * new instrument.
+ *
+ * b599 -- AND IT IS TOLD APART BY ITS TAG, NOT BY ITS PAGE. b597 drew this
+ * layer on the other texture page and got the same cyan (`other 0`, 8/8); b598
+ * explained why -- the band's program is constants-only, so the page cannot
+ * reach the colour. The tag can, because `c0.z` IS the red channel.
+ *
+ * 255 is not an arbitrary number: `op2_b582_arm_const(255)` computes out to
+ * exactly 0x3f800000 (m = ceil(255*512/255) = 512 = 2^9, so the mantissa is
+ * zero and the exponent is 127+9-9), i.e. 1.0, i.e. RED 0xff. White is the one
+ * colour the probe's `ours` test cannot absorb -- it requires R in 0x60..0x90 --
+ * so layer B lands in `other` BY NAME, `other first ffffffff/317952`, rather
+ * than by an argument about which colour it might have been.
  */
 #define OP2_FB_LAYER_B_ROWS 256U
+/*
+ * b603 -- 0, not 255. The varying program never reads c0.z, so a tag here
+ * would be a lever connected to nothing while its log line claimed it moved
+ * the colour. The b599 override is still in the code and still tested by its
+ * own boot; it is simply not this boot's variable. See OP2_FB_LAYER_B_VAR.
+ */
+#define OP2_FB_LAYER_B_TAG  0U
+/*
+ * b601 -- THE ALPHA OF THE SECOND LAYER, IN THE UNITS THE SHADER READS.
+ *
+ * 0x3f000000 is 0.5 as a float, and the fragment program moves `c1.x` into
+ * r0.w, which the format's mapping sends to the ALPHA byte. So layer B is
+ * drawn at half alpha and the RB must mix it with whatever is already in the
+ * destination -- which, because b598 re-fills the sentinel between the layers,
+ * is 0xffab12cd and not layer A's cyan. That is what makes the prediction
+ * arithmetic: R = (0xff + 0xab)/2, G = (0xff + 0x12)/2, B = (0xff + 0xcd)/2,
+ * A = (0x80 + 0xff)/2. A value strictly between the fragment's colour and the
+ * destination's is one no single-writer path can produce, which is the whole
+ * of the test (and the reason b566 chose SRC_ALPHA/ONE_MINUS_SRC_ALPHA).
+ *
+ * Layer A keeps alpha 0 = no override, so kFsConst's own 1.0 stands and the
+ * lower half of the same frame is the control.
+ */
+/*
+ * b603 -- 0, not 0.5. A blend would mix the sampled texel with the sentinel
+ * and turn a two-valued test (white / black) into a continuum the buckets
+ * cannot classify. The texel's own alpha is opaque, so there is nothing to
+ * blend in any case. See OP2_FB_LAYER_B_VAR.
+ */
+#define OP2_FB_LAYER_B_ALPHA 0U
+/*
+ * b602 -- M4's fourth element: A CLIP, AND IT IS HALF THE WIDTH.
+ *
+ * 621 of 1242 columns. The register is GRAS_SC_SCREEN_SCISSOR (0x2074) and it
+ * clips x, which is the axis the 32-px defect lived on -- so this boot uses
+ * the mechanism that cost five boots, on purpose, and the sentinel counts what
+ * it excludes: `untouched` must be (1242 - 621) x 256 = 158,976, a number that
+ * has been 0 on every boot since b594.
+ *
+ * Half is chosen so the split is readable twice over: the probe's `other` and
+ * `untouched` buckets partition layer B's rectangle 1:1, and the eight-row map
+ * shows 24 cells of `X` followed by 24 of `.` in the same rows.
+ */
+/*
+ * b603 -- 0, and this one is the trap. b602 clipped layer B at 621 of 1242
+ * columns; 621 is ALSO the midpoint a correct varying split lands on. Leaving
+ * the scissor on would make a correct split and a scissor at that column
+ * produce the same `other 158976 / zero 158976`, and the only witness left
+ * would be `untouched` -- which would then be reading the scissor rather than
+ * the varying. The clip is removed so this boot can see the full width.
+ * See OP2_FB_LAYER_B_VAR.
+ */
+#define OP2_FB_LAYER_B_CLIP  0U
+/*
+ * b603 -- M6.1: THE LAYER THAT RENDERS A VARYING. THE ONLY NEW VARIABLE.
+ *
+ * The prediction is a SPLIT AT THE MIDPOINT of the band: the texture page is
+ * b561's 16x16, white for x < 8 and black for x >= 8, so a UV that runs 0..1
+ * across 1242 px puts white in columns 0..620 and black in 621..1241. Layer B
+ * covers 256 rows, so the buckets must read
+ *
+ *   other 0xffffffff  621 x 256 = 158,976   (white, u < 0.5)
+ *   zero              621 x 256 = 158,976   (black, u >= 0.5)
+ *   ours            1242 x 256 = 317,952    (layer A, untouched)
+ *                  ----------------------
+ *                              635,904      = b596's extent
+ *
+ * WHY THE THREE M4 LEVERS GO TO THEIR NEUTRAL VALUES ON THIS BOOT.
+ *
+ * None of them is being tested and each would confound the reading:
+ *
+ *   clip  0   b602 clipped layer B at 621 of 1242 columns. 621 is ALSO the
+ *             midpoint this boot predicts, so leaving the scissor on would
+ *             make a correct varying split and a scissor at the same column
+ *             produce IDENTICAL counts -- `other 158976 / zero 158976`. The
+ *             one number that separates them, `untouched`, would then be
+ *             the only witness, and it would be reading the scissor. So the
+ *             clip is removed: this boot must be able to see the full width.
+ *
+ *   alpha 0   a blend would mix the sampled colour with the sentinel and
+ *             turn a two-valued test into a continuum. The FS writes r0.w
+ *             from the texel's alpha, which is opaque, so there is nothing
+ *             to blend anyway.
+ *
+ *   tag   0   kIr3FsVarTex never reads c0.z, so a tag would be a lever
+ *             connected to nothing while the log line claimed it moved the
+ *             colour -- the b593 defect (a label contradicting the draw).
+ *
+ * So layer A keeps the byte stream it had in b602 and is the control in the
+ * same boot, and layer B differs from it in exactly one thing: `var`.
+ */
+#define OP2_FB_LAYER_B_VAR   1U
 /*
  * b592: THE DRAW IS REPEATED, BECAUSE THE CAPTURE IS THE FRAGILE PART.
  *
@@ -262,6 +370,11 @@ extern uint64_t op2_timer_tick_count;
 #define OP2_FB_BAND_SENT 0xffab12cdU
 #define OP2_FB_BAND_MAPC 48U
 #define OP2_FB_BAND_MAPR  8U
+/* b599: how many rows of the rectangle are printed run by run. Spread evenly
+ * over `h` rather than listed, so the sample keeps covering its subject when
+ * the band's height changes (b596's fixed list of six stopped at row 255 on a
+ * 512-row band). */
+#define OP2_FB_BAND_ROWS_N 8U
 static uint32_t op2_fb_band_w, op2_fb_band_h, op2_fb_band_id;
 static uint32_t op2_fb_band_nz0, op2_fb_band_nz1, op2_fb_band_tot;
 
@@ -2237,22 +2350,28 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		op2_fb_band_w = bw;
 		op2_fb_band_h = bh;
 		op2_fb_band_id = op2_fb_last_shown_id;
-		wrote = op2_gpu8916_draw_band(op2_fb_last_shown_id, 64, bw, bh);
+		wrote = op2_gpu8916_draw_band(op2_fb_last_shown_id, 64, bw, bh,
+		    0U, 0U, 0U, 0U);
 		/*
-		 * b597 -- THE SECOND LAYER, ON THE OTHER TEXTURE PAGE.
-		 *
-		 * Same target, same x, same width, HALF the height, different page.
-		 * It is drawn second, so it lands on top of the first layer's upper
-		 * half, and the two are told apart by what they sampled rather than
-		 * where they sit -- which is the only way this geometry can express
-		 * two layers (the vertex page has no y offset).
+		 * b597 -- THE SECOND LAYER. Same target, same x, same width, HALF
+		 * the height. It is drawn second, so it lands on top of the first
+		 * layer's upper half, and the two are told apart by what they
+		 * RENDER rather than where they sit -- which is the only way this
+		 * geometry can express two layers (the vertex page has no y
+		 * offset).
 		 *
 		 * `OP2_FB_LAYER_B_ROWS` is half of the band on purpose: the probe's
 		 * rectangle is the whole `bh`, so a half-covered top gives a split
-		 * that is exactly 1:1 and can be read off two buckets. A layer B that
-		 * silently failed to draw would leave `other 0` and the full 635,904
-		 * of cyan -- which is the failure this split distinguishes, and the
-		 * reason the height is a constant rather than a variable.
+		 * that is exactly 1:1 and can be read off two buckets.
+		 *
+		 * b599 -- THE TAG IS THE VARIABLE. b597 asked for a different page
+		 * here and b598 showed the page cannot reach the colour; the tag can,
+		 * because `c0.z` is the red channel. Layer A above passes tag 0 (the
+		 * sweep's own tag, unchanged from b596) and is therefore its own
+		 * control in the same boot: if the probe still reads 635,904 of
+		 * `ours`, the override never took, and if it reads 317,952 of
+		 * `ours` plus 317,952 of `other ffffffff`, the second layer is
+		 * white and the split is the measurement.
 		 */
 		if (OP2_FB_LAYER_B_ROWS != 0U) {
 			uint32_t bhB = (OP2_FB_LAYER_B_ROWS < bh) ?
@@ -2275,18 +2394,20 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			 * Re-filling B's rectangle with the sentinel makes the
 			 * two worlds distinguishable with the buckets that
 			 * already exist:
-			 *   wrote cyan      -> `ours` covers the rectangle,
+			 *   wrote its tag   -> `other` covers the rectangle,
 			 *                      `untouched 0`
 			 *   wrote nothing   -> `untouched` covers it,
-			 *                      `ours` stops at row 255
+			 *                      `other` stops at row 255
 			 * Nothing about either draw changes; only the order of
 			 * the fill, and the probe's numbers then say which.
 			 */
 			if (tgt != NULL) {
 				op2_fb_band_fill(tgt, sw, bhB, OP2_FB_BAND_SENT);
 			}
-			(void)op2_gpu8916_draw_band_page(op2_fb_last_shown_id, 64,
-			    bw, bhB, 1U);
+			(void)op2_gpu8916_draw_band(op2_fb_last_shown_id, 64,
+			    bw, bhB, OP2_FB_LAYER_B_TAG,
+			    OP2_FB_LAYER_B_ALPHA, OP2_FB_LAYER_B_CLIP,
+			    OP2_FB_LAYER_B_VAR);
 		}
 		if (tgt != NULL) {
 			nzAfter = op2_fb_sample_nz(tgt, 0x7fffffffu);
@@ -2694,7 +2815,6 @@ op2_fb_band_fill(OP2Surface *s, uint32_t w, uint32_t h, uint32_t v)
 static void
 op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h, uint32_t sent)
 {
-	static const uint32_t rows[] = { 0U, 1U, 63U, 64U, 128U, 255U };
 	uintptr_t base;
 	uint32_t y, x, i;
 	uint32_t nSent = 0U, nZero = 0U, nOurs = 0U, nOther = 0U;
@@ -2758,12 +2878,37 @@ op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h, uint32_t sent)
 		    ov[3], oc[3]);
 	}
 
-	/* The same rectangle, six rows of it, run by run. A band clipped on its
+	/* The same rectangle, eight rows of it, run by run. A band clipped on its
 	 * left edge and one clipped on its right are the same bbox and different
-	 * rows, so the rows are what tells them apart. */
-	for (i = 0U; i < 6U; i++) {
-		const uint32_t r = rows[i];
+	 * rows, so the rows are what tells them apart.
+	 *
+	 * b599 -- AND THE ROWS ARE A FUNCTION OF `h`, NOT A CONSTANT LIST.
+	 *
+	 * b590 chose {0, 1, 63, 64, 128, 255} for a 256-row band and it was
+	 * right for four boots. b596 doubled the band to 512 rows and none of
+	 * the six was above 255 any more: the sample stopped covering its own
+	 * subject, and on a boot with two layers it would have reported one
+	 * layer six times and said nothing at all about the other. That is
+	 * §7.116's shape one level down -- a fixed population read as if it
+	 * still described a growing one.
+	 *
+	 * Eight rows evenly spread, so for 512 they are 0/64/128/192 (layer B)
+	 * and 256/320/384/448 (layer A): four rows of each, which is the
+	 * split this boot is measuring. The totals above do not depend on this
+	 * list, so `ours`/`other`/`untouched` stay comparable with b590..b596
+	 * row for row; only these per-row lines changed meaning.
+	 *
+	 * b600 -- THE ROW LINE HAD THE SAME BLINDNESS AS THE MAP, and it is
+	 * the worse of the two because it reads as a measurement. On b599's
+	 * two-layer boot row 0 printed `ours 0 zero 0 sent 0` for a row that
+	 * was 1242 px of white: three buckets, four populations, and the
+	 * fourth had no field, so a row with NOTHING in it and a row that is
+	 * entirely `other` printed the same three zeroes. `other` is now
+	 * counted and printed, between `zero` and `sent`. */
+	for (i = 0U; i < OP2_FB_BAND_ROWS_N; i++) {
+		const uint32_t r = (h * i) / OP2_FB_BAND_ROWS_N;
 		uint32_t fx = 0xffffffffU, lx = 0U, nO = 0U, nZ = 0U, nS = 0U;
+		uint32_t nX = 0U;
 		const uint32_t *row;
 
 		if (r >= h) {
@@ -2781,19 +2926,35 @@ op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h, uint32_t sent)
 			lx = x;
 			if (v == 0U) nZ++;
 			else if (op2_fb_band_ours(v)) nO++;
+			else nX++;
 		}
 		if (fx == 0xffffffffU) {
 			IOLog("OP2 FB: b590 row %u all sentinel\n", r);
 		} else {
 			IOLog("OP2 FB: b590 row %u x %u..%u ours %u zero %u "
-			    "sent %u\n", r, fx, lx, nO, nZ, nS);
+			    "other %u sent %u\n", r, fx, lx, nO, nZ, nX, nS);
 		}
 	}
 
 	/* Eight rows of map: 48 columns of the rectangle, each cell classified
 	 * by four samples. A 32-pixel strip is 1.2 cells wide here, which is
 	 * coarse on purpose -- the numbers above are the measurement and this
-	 * is the shape a reader can compare with the panel. */
+	 * is the shape a reader can compare with the panel.
+	 *
+	 * b600 -- FOUR BUCKETS, BECAUSE THE PROBE ABOVE HAS FOUR.
+	 *
+	 * b599 drew a band that was half white and this map printed '#' for
+	 * every cell. A sample that was neither the sentinel, nor zero, nor
+	 * `ours` counted as a hit and as nothing else, so `nO >= nZ` was
+	 * `0 >= 0` and the cell fell through to '#' -- a solid cyan map of a
+	 * band that was half 0xffffffff. The map is the artefact a reader
+	 * compares against the panel, so the blindness sat exactly where it
+	 * could not be noticed. 'X' is `other` (and 'x' a partial cell, the
+	 * way '+' and '-' are partial). The legend is printed once per probe
+	 * so the capture says which glyph means what, rather than leaving it
+	 * in a comment in this file. */
+	IOLog("OP2 FB: b600 map legend . sentinel # ours X other 0 zero "
+	    "-- four buckets, like the probe\n");
 	for (i = 0U; i < OP2_FB_BAND_MAPR; i++) {
 		char line[OP2_FB_BAND_MAPC + 1U];
 		const uint32_t y0 = (h * i) / OP2_FB_BAND_MAPR;
@@ -2806,7 +2967,7 @@ op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h, uint32_t sent)
 			const uint32_t ym = (y0 + y1) / 2U;
 			const uint32_t sx[4] = { x0, xm, x0, xm };
 			const uint32_t sy[4] = { y0, y0, ym, ym };
-			uint32_t k, nHit = 0U, nO = 0U, nZ = 0U;
+			uint32_t k, nHit = 0U, nO = 0U, nZ = 0U, nX = 0U;
 
 			for (k = 0U; k < 4U; k++) {
 				const uint32_t v = *(const uint32_t *)
@@ -2817,10 +2978,12 @@ op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h, uint32_t sent)
 				nHit++;
 				if (v == 0U) nZ++;
 				else if (op2_fb_band_ours(v)) nO++;
+				else nX++;
 			}
 			line[x] = (nHit == 0U) ? '.' :
-			    (nO >= nZ) ? ((nHit == 4U) ? '#' : '+') :
-			    ((nHit == 4U) ? '0' : '-');
+			    (nO >= nZ && nO >= nX) ? ((nHit == 4U) ? '#' : '+') :
+			    (nZ >= nX) ? ((nHit == 4U) ? '0' : '-') :
+			    ((nHit == 4U) ? 'X' : 'x');
 		}
 		line[OP2_FB_BAND_MAPC] = 0;
 		IOLog("OP2 FB: b590 map r%u|%s|\n", i, line);
