@@ -6187,6 +6187,54 @@ op2_b582_arm_const(uint32_t arm)
 	return ((127U + j - 9U) << 23) | ((m - (1U << j)) << (23U - j));
 }
 
+/*
+ * b607 -- THE SCALE, IN ITS OWN FRAME.
+ *
+ * WHY THIS FUNCTION EXISTS, WHICH IS NOT THE REASON IT LOOKS LIKE.
+ *
+ * b606 carried the c0.x/c0.y block inline in drawPrepare() and PANICKED with
+ * b603's exact registers (x0 0xfffffff007005490, x2 0xfffffff00760cc1c) --
+ * the third occurrence. But b606's log shows the block NEVER RAN: its gate is
+ * `gOP2BandVar != 0U`, that flag is assigned only in draw_band (:22241), and
+ * the band is drawn after the whole arm sweep (b605's sweep ends at log line
+ * 5022; the first `b603 VAR` is at 5203). During the arms the gate was false.
+ *
+ * And the death is EARLIER in the function than the block: `b584 C arm` is
+ * printed at :6546, the block sat at :6624, and b606 never printed it. So the
+ * code that faulted has the same SOURCE in b605, which boots. Only the
+ * compiled function differs -- a frame-size or register-allocation effect,
+ * not a logic error in the block. Nothing in the block's body could have been
+ * fixed by rewriting the body; the body never executed.
+ *
+ * So the block is moved out of drawPrepare() entirely. drawPrepare() now
+ * contributes a compare and a call; the float divides, the function-local
+ * static and the vararg IOLog all live in this frame, which exists only while
+ * a band draw is being prepared.
+ *
+ * `noinline` is the point, not a hint: if the compiler folded this back into
+ * drawPrepare() the build would be b606 again with a different source layout,
+ * and the boot would answer a question nobody asked.
+ */
+static void op2_c3_band_scale(uint32_t *c) __attribute__((noinline));
+
+static void
+op2_c3_band_scale(uint32_t *c)
+{
+	static uint32_t saidScale;
+	const uint32_t sx = op2_c3_fbits(1.0f / (float)gOP2M3BandW);
+	const uint32_t sy = op2_c3_fbits(1.0f / (float)gOP2M3BandH);
+
+	c[0] = sx;                       /* c0.x -> r1.x scale -> U */
+	c[1] = sy;                       /* c0.y -> r1.y scale -> V */
+	if (saidScale != sx) {
+		saidScale = sx;
+		IOLog("OP2 GPU8916 F4b-2b: b603 SCALE c0x 0x%08x c0y 0x%08x "
+		    "-- 1/%u and 1/%u, the varying arrives in pixels\n",
+		    (unsigned)sx, (unsigned)sy,
+		    (unsigned)gOP2M3BandW, (unsigned)gOP2M3BandH);
+	}
+}
+
 bool
 OP2GPU8916::drawPrepare(void)
 {
@@ -6607,24 +6655,39 @@ OP2GPU8916::drawPrepare(void)
 		 * `gOP2BandVar` is set. So the two fields are free for the one
 		 * draw that needs them.
 		 */
+		/*
+		 * b606 BISECT -- THE SCALE BLOCK IS BACK. The gate term is not.
+		 *
+		 * b605 (pv select + state words) booted, and b603 (those plus
+		 * this block plus the gate term) panicked. So exactly two
+		 * candidates remain, and this build carries one of them.
+		 *
+		 *   b606 panics -> the SCALE BLOCK is causal. It writes c[0]/
+		 *                  c[1] and owns a function-local static, both
+		 *                  of which change what the compiler emits for
+		 *                  the whole of drawPrepare().
+		 *   b606 boots  -> the GATE TERM is causal, and it is a
+		 *                  one-line condition in a different function.
+		 */
+		/*
+		 * b607 -- THE BLOCK IS GONE FROM THIS FUNCTION. See the note on
+		 * op2_c3_band_scale() above :6190 for why. One compare and one
+		 * call is all this function contributes now; the float divides,
+		 * the static and the vararg IOLog are in that function's frame.
+		 *
+		 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+		 *   b607 BOOTS  -> presence in drawPrepare() was the whole
+		 *                  problem. The varying path is COMPLETE for the
+		 *                  first time and verdict (K) becomes runnable
+		 *                  against its original numbers.
+		 *   b607 PANICS with the same x0/x2 -> even a CALL to new code
+		 *                  from this function is fatal, so the fault is
+		 *                  not the block's arithmetic and not its frame:
+		 *                  it is the function or the flag, and the next
+		 *                  question is different in kind.
+		 */
 		if (gOP2BandVar != 0U && gOP2M3BandW != 0U && gOP2M3BandH != 0U) {
-			static uint32_t saidScale;
-			const uint32_t sx =
-			    op2_c3_fbits(1.0f / (float)gOP2M3BandW);
-			const uint32_t sy =
-			    op2_c3_fbits(1.0f / (float)gOP2M3BandH);
-
-			c[0] = sx;               /* c0.x -> r1.x scale -> U */
-			c[1] = sy;               /* c0.y -> r1.y scale -> V */
-			if (saidScale != sx) {
-				saidScale = sx;
-				IOLog("OP2 GPU8916 F4b-2b: b603 SCALE c0x "
-				    "0x%08x c0y 0x%08x -- 1/%u and 1/%u, "
-				    "the varying arrives in pixels\n",
-				    (unsigned)sx, (unsigned)sy,
-				    (unsigned)gOP2M3BandW,
-				    (unsigned)gOP2M3BandH);
-			}
+			op2_c3_band_scale(c);
 		}
 	}
 	/*
@@ -11256,6 +11319,20 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * above, with no per-varying FS register to set (§7.139). The
 		 * four below are the whole of the state.
 		 */
+		/*
+		 * b605 BISECT -- THE FOUR STATE WORDS ARE BACK, THE SCALE IS NOT.
+		 *
+		 * b604 booted with these removed and with the two new symbols
+		 * kept, so the symbols and the layout are exonerated and the
+		 * added CODE (or its codegen) is causal. This build restores
+		 * half of it: the `pv` select above and the four words below.
+		 * Still absent: the c0.x/c0.y scale and the gate's second term.
+		 *
+		 *   b605 boots  -> the scale block is causal (it writes c[0]/c[1]
+		 *                  and owns a function-local static).
+		 *   b605 panics -> the state words are causal (they take the
+		 *                  addresses of four constants).
+		 */
 		if (gOP2BandVar != 0U) {
 			const uint32_t vsOut = 0x00000608U;  /* r1.xy, regid 4 */
 			const uint32_t vsParam = 0x00100000U; /* TOTALVSOUTVAR 1 */
@@ -12096,7 +12173,9 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * Fifteen dwords against a 1024-dword reservation (the stream is 138),
 	 * so the room arithmetic is unchanged.
 	 */
-	if ((gOP2FsTex || gOP2BandVar != 0U) && gOP2ConstPhys != 0U) {
+	if (gOP2FsTex && gOP2ConstPhys != 0U) {   /* b604: b603's second
+						   * term (gOP2BandVar) is
+						   * disabled for the bisect */
 		w = op2_c3_tex_state(ring, w, gOP2ConstPhys);
 	}
 
