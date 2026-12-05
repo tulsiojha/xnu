@@ -2258,6 +2258,33 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			uint32_t bhB = (OP2_FB_LAYER_B_ROWS < bh) ?
 			    OP2_FB_LAYER_B_ROWS : bh;
 
+			/*
+			 * b598 -- THE SENTINEL GOES BETWEEN THE LAYERS, NOT ONLY
+			 * BEFORE THE FIRST ONE.
+			 *
+			 * b597 could not read its own result: layer B reported
+			 * `changed 0/4096`, and that is produced both by a page
+			 * that renders the same cyan layer A had already put
+			 * there and by a draw that wrote nothing at all. The
+			 * fill was before layer A, so by the time B ran its
+			 * rectangle was already the colour B might produce --
+			 * an instrument built to notice a colour that is NOT
+			 * there cannot notice a draw that reproduces the colour
+			 * that IS.
+			 *
+			 * Re-filling B's rectangle with the sentinel makes the
+			 * two worlds distinguishable with the buckets that
+			 * already exist:
+			 *   wrote cyan      -> `ours` covers the rectangle,
+			 *                      `untouched 0`
+			 *   wrote nothing   -> `untouched` covers it,
+			 *                      `ours` stops at row 255
+			 * Nothing about either draw changes; only the order of
+			 * the fill, and the probe's numbers then say which.
+			 */
+			if (tgt != NULL) {
+				op2_fb_band_fill(tgt, sw, bhB, OP2_FB_BAND_SENT);
+			}
 			(void)op2_gpu8916_draw_band_page(op2_fb_last_shown_id, 64,
 			    bw, bhB, 1U);
 		}

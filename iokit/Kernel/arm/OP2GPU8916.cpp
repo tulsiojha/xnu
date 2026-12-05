@@ -21857,6 +21857,33 @@ op2_gpu8916_draw_band_page(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	    "the other texture page; page 0 samples A (the cyan the last four "
 	    "boots measured), page 1 samples B\n",
 	    (unsigned)pageB, (unsigned)w, (unsigned)h);
+	/*
+	 * b598 -- WHAT THIS DRAW READS, IN FOUR NUMBERS.
+	 *
+	 * b597 proved page B does not change the band's colour, and left two
+	 * readings standing: the page is not honoured here, or the fragment
+	 * program does not sample at all. Three exclusions were the whole
+	 * argument -- kIr3FsProbe is documented as constants-only and gives
+	 * 0xffbfffff, page A is green with alpha 0x80, page B is magenta, and
+	 * the band is 0xff78ffff, which is none of them.
+	 *
+	 * Three exclusions is one short of a mechanism. These four numbers are
+	 * the mechanism: the program that ran, the page the descriptor named,
+	 * and the first two constant pairs at the address the packet declares.
+	 * If c0 carries 0x78 anywhere, the band is a constant and no page can
+	 * move it; if the program is the sampler, the page is the question
+	 * again and the answer is in the descriptor.
+	 */
+	{
+		const uint32_t *c = (gOP2ConstVirt != NULL) ?
+		    (const uint32_t *)gOP2ConstVirt : NULL;
+
+		IOLog("OP2 GPU8916 F4b-2b: b598 READS prog %u texB %u const "
+		    "0x%08x 0x%08x 0x%08x 0x%08x -- what this draw actually "
+		    "reads, so the colour is a measurement\n",
+		    (unsigned)gOP2C3Prog, gOP2TexB ? 1U : 0U,
+		    c ? c[0] : 0U, c ? c[1] : 0U, c ? c[2] : 0U, c ? c[3] : 0U);
+	}
 	gOP2TexB = (pageB != 0U);
 	r = op2_gpu8916_draw_band(id, box, w, h);
 	gOP2TexB = saved;
