@@ -21378,7 +21378,43 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 	 * has in rung 1, so a boot where the second draw never lands reads as
 	 * "left half unchanged from rung 1" and not as a pass.
 	 */
-	if (gOP2Overlap) {
+	/*
+	 * b594 -- AND THE PAIR IS AN ARM'S DRAW, SO IT IS GATED ON THE ARM.
+	 *
+	 * This was `if (gOP2Overlap)` and that one condition is the whole of
+	 * b590..b593's 32 px. `gOP2Overlap` is STICKY: it turns on at the first
+	 * arm past A306_OVERLAP_ARM (:4197) and is never cleared, because the
+	 * F5 test owns every draw for the rest of the boot. But the M3 band is
+	 * not an arm -- it draws from the framebuffer's vsync workloop on
+	 * `gOP2FsArm == 0` -- so it entered this block and was drawn as the
+	 * test's SECOND quad, with `gOP2C3ScissorW = A306_OVERLAP_SPLIT` (32)
+	 * set two lines below. The band has never had a draw of its own.
+	 *
+	 * b593 measured it rather than inferred it. For the band's submission,
+	 * with the vertex page holding 1242.0 (0x449b4000), fbdim 0x004004da
+	 * and the window scissor 0x00ff04d9 both correct, the screen scissor
+	 * came out 0x00ff001f -- x2 = 31, not 1241 -- and
+	 * `br = (ScissorX + sw - 1) | ((sh - 1) << 16)` says `sw` was 32.
+	 * sw is `gOP2C3ScissorW ? gOP2C3ScissorW : gOP2C3Geom->w`, and
+	 * gOP2C3Geom->w was 1242 in the same submission, so the override was
+	 * set -- by this block, for this draw.
+	 *
+	 * That also explains, exactly, what b591 and b592 could not: b591's
+	 * clear at the end of the pair is correct hygiene and is KEPT, but it
+	 * cannot help the band because the band re-sets the global one line
+	 * after entering. b592 saw the clear move the CONTROL (2048 -> 4096,
+	 * since the control runs before this block) and not the band, and
+	 * concluded the scissor was excluded. The truth is narrower and was
+	 * one line away: the band was never clipped by inherited state, it was
+	 * clipped by its own draw, because its own draw was the wrong draw.
+	 *
+	 * The gate matches the one the F5 name test above already uses
+	 * (`gOP2FsArm && gOP2Overlap`, :21218): both are arm experiments, and
+	 * an arm is the only thing either can mean. With it, the band falls to
+	 * the plain `surface` branch below with gOP2DrawGeom 1242x256 and the
+	 * override at 0, so the screen scissor is 1241 like the window one.
+	 */
+	if (gOP2Overlap && gOP2FsArm) {
 		/*
 		 * b578 -- THE PAIR: ONE DRAW PER ARM, TWO ARMS PER FRAME.
 		 *
@@ -21635,12 +21671,31 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 			    (desc == want) ? "IDENTITY" : "DESC-MOVED");
 		}
 		gOP2TexB = false;
-	} else if (!drawInto(tgt, kb, total, box, "surface", &m)) {
-		gOP2DrawStride = A306_DRAW_BOX_MAX;
-		gOP2C3Geom = &kGeom64;
-		gOP2DrawQuad = 0U;
-		s->release();
-		return false;
+	} else {
+		/*
+		 * b594 -- THIS IS THE BAND'S OWN DRAW, AND IT SAYS SO.
+		 *
+		 * Before this boot the band never reached here: the pair block
+		 * above caught it on a sticky `gOP2Overlap` and drew it as the
+		 * F5 test's second quad. The line is the boot's own statement
+		 * of which branch ran -- a 1242-wide band with a correct
+		 * scissor and a 32-wide one with `BAND PLAIN` absent are two
+		 * different failures, and only the log can tell them apart.
+		 */
+		if (gOP2M3BandW != 0U) {
+			IOLog("OP2 GPU8916 F4b-2b: b594 BAND PLAIN geom %ux%u "
+			    "pitch %u -- the band is not an arm, so the pair "
+			    "block did not take it\n",
+			    (unsigned)gOP2C3Geom->w, (unsigned)gOP2C3Geom->h,
+			    (unsigned)gOP2C3Geom->pitch);
+		}
+		if (!drawInto(tgt, kb, total, box, "surface", &m)) {
+			gOP2DrawStride = A306_DRAW_BOX_MAX;
+			gOP2C3Geom = &kGeom64;
+			gOP2DrawQuad = 0U;
+			s->release();
+			return false;
+		}
 	}
 	gOP2DrawStride = A306_DRAW_BOX_MAX;
 	gOP2C3Geom = &kGeom64;
