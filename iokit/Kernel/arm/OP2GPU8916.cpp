@@ -11384,7 +11384,56 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * one field at a time is the only way the answer is readable.
 		 */
 		if (gOP2BandVar != 0U) {
-			const uint32_t vsOut = 0x00000604U;  /* r1.xy, regid 4 */
+			/*
+			 * b611 -- A_REGID 0: export r0, THE REGISTER THE VERTEX
+			 * PROGRAM ACTUALLY WRITES.
+			 *
+			 * b609 (A_REGID 4, r1) and b610 (STRIDE_IN_VPC 2) both
+			 * wedged byte-for-byte as b605 did. Neither field is
+			 * the wedge, and the invariance across both is the
+			 * evidence: whatever wedges is wrong for every register
+			 * and every stride.
+			 *
+			 * The one property r1 and r2 share is that NO
+			 * INSTRUCTION WRITES THEM. `kIr3FetchVertex` is
+			 *     mov r0.x, r1.x ; mov r0.y, r1.y ;
+			 *     mov r0.z, c0.z ; mov r0.w, c0.w
+			 * -- r1 is the fetched attribute, and r0 is the only
+			 * register an instruction produces. So if the VPC will
+			 * only assemble a varying from a register the shader
+			 * WROTE, r1 and r2 both stall it and r0 does not.
+			 *
+			 * THIS IS THE POSITIVE TEST, AND IT IS WHY IT IS r0 AND
+			 * NOT "REMOVE THE DECLARATION". Deleting SP_VS_OUT[0]
+			 * would test the same idea negatively and leave
+			 * TOTALVSOUTVAR 1 describing a varying that is not
+			 * declared -- two faults at once. Exporting r0 keeps the
+			 * declaration internally consistent and changes exactly
+			 * one field: 0x604 -> 0x600, A_REGID 4 -> 0, same
+			 * A_COMPMASK 3, same A_HALF 0.
+			 *
+			 * The varying this produces is the CLIP POSITION, not a
+			 * UV. That is deliberate: it is a wrong value in a
+			 * correct shape, and the question here is whether the
+			 * pipe moves at all. A boot that retires proves the
+			 * mechanism and says nothing about the value.
+			 *
+			 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+			 *   b611 BOOTS and the band's draws retire -> the VPC
+			 *     requires a register an INSTRUCTION wrote, r1/r2
+			 *     were never candidates, and the fix is a sixth
+			 *     vertex instruction exporting a register it writes.
+			 *     The length invariant must then be re-derived, not
+			 *     assumed broken: every program is 5 instructions and
+			 *     A306_INSTRLEN feeds SP_VS_LENGTH_REG.
+			 *   b611 WEDGES identically -> even an instruction-written
+			 *     register stalls the VPC, so the export is not the
+			 *     wedge at all and the four words are innocent too.
+			 *     What is left is that these four registers cannot be
+			 *     written per-draw at all -- they are base state, and
+			 *     the write itself is what the VPC chokes on.
+			 */
+			const uint32_t vsOut = 0x00000600U;  /* r0.xy, regid 0 */
 			const uint32_t vsParam = 0x00100000U; /* TOTALVSOUTVAR 1 */
 			const uint32_t vpcDst = 8U;           /* after r0 0..3 and clip 4..7 */
 			const uint32_t flat = 0U;             /* smooth, per varying */
