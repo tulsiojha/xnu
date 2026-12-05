@@ -6187,54 +6187,6 @@ op2_b582_arm_const(uint32_t arm)
 	return ((127U + j - 9U) << 23) | ((m - (1U << j)) << (23U - j));
 }
 
-/*
- * b607 -- THE SCALE, IN ITS OWN FRAME.
- *
- * WHY THIS FUNCTION EXISTS, WHICH IS NOT THE REASON IT LOOKS LIKE.
- *
- * b606 carried the c0.x/c0.y block inline in drawPrepare() and PANICKED with
- * b603's exact registers (x0 0xfffffff007005490, x2 0xfffffff00760cc1c) --
- * the third occurrence. But b606's log shows the block NEVER RAN: its gate is
- * `gOP2BandVar != 0U`, that flag is assigned only in draw_band (:22241), and
- * the band is drawn after the whole arm sweep (b605's sweep ends at log line
- * 5022; the first `b603 VAR` is at 5203). During the arms the gate was false.
- *
- * And the death is EARLIER in the function than the block: `b584 C arm` is
- * printed at :6546, the block sat at :6624, and b606 never printed it. So the
- * code that faulted has the same SOURCE in b605, which boots. Only the
- * compiled function differs -- a frame-size or register-allocation effect,
- * not a logic error in the block. Nothing in the block's body could have been
- * fixed by rewriting the body; the body never executed.
- *
- * So the block is moved out of drawPrepare() entirely. drawPrepare() now
- * contributes a compare and a call; the float divides, the function-local
- * static and the vararg IOLog all live in this frame, which exists only while
- * a band draw is being prepared.
- *
- * `noinline` is the point, not a hint: if the compiler folded this back into
- * drawPrepare() the build would be b606 again with a different source layout,
- * and the boot would answer a question nobody asked.
- */
-static void op2_c3_band_scale(uint32_t *c) __attribute__((noinline));
-
-static void
-op2_c3_band_scale(uint32_t *c)
-{
-	static uint32_t saidScale;
-	const uint32_t sx = op2_c3_fbits(1.0f / (float)gOP2M3BandW);
-	const uint32_t sy = op2_c3_fbits(1.0f / (float)gOP2M3BandH);
-
-	c[0] = sx;                       /* c0.x -> r1.x scale -> U */
-	c[1] = sy;                       /* c0.y -> r1.y scale -> V */
-	if (saidScale != sx) {
-		saidScale = sx;
-		IOLog("OP2 GPU8916 F4b-2b: b603 SCALE c0x 0x%08x c0y 0x%08x "
-		    "-- 1/%u and 1/%u, the varying arrives in pixels\n",
-		    (unsigned)sx, (unsigned)sy,
-		    (unsigned)gOP2M3BandW, (unsigned)gOP2M3BandH);
-	}
-}
-
 bool
 OP2GPU8916::drawPrepare(void)
 {
@@ -6670,25 +6622,18 @@ OP2GPU8916::drawPrepare(void)
 		 *                  one-line condition in a different function.
 		 */
 		/*
-		 * b607 -- THE BLOCK IS GONE FROM THIS FUNCTION. See the note on
-		 * op2_c3_band_scale() above :6190 for why. One compare and one
-		 * call is all this function contributes now; the float divides,
-		 * the static and the vararg IOLog are in that function's frame.
+		 * b608 -- THE SCALE IS OUT AGAIN, AND DELIBERATELY.
 		 *
-		 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
-		 *   b607 BOOTS  -> presence in drawPrepare() was the whole
-		 *                  problem. The varying path is COMPLETE for the
-		 *                  first time and verdict (K) becomes runnable
-		 *                  against its original numbers.
-		 *   b607 PANICS with the same x0/x2 -> even a CALL to new code
-		 *                  from this function is fatal, so the fault is
-		 *                  not the block's arithmetic and not its frame:
-		 *                  it is the function or the flag, and the next
-		 *                  question is different in kind.
+		 * b607 delivered it from op2_c3_band_scale() and panicked with
+		 * b603/b606's exact registers at arm 1, before the block could
+		 * run. b608 is not that experiment: it goes back to b605 -- no
+		 * scale, no helper, no call -- and changes ONE thing instead,
+		 * the FS program. A build carrying both would answer neither.
+		 *
+		 * c0.x/c0.y therefore hold kFsConst's 0.25/0.5 on this boot. The
+		 * band will paint one colour; that is the expected reading, not a
+		 * failure, and verdict (K) must not be run on this capture.
 		 */
-		if (gOP2BandVar != 0U && gOP2M3BandW != 0U && gOP2M3BandH != 0U) {
-			op2_c3_band_scale(c);
-		}
 	}
 	/*
 	 * b561 -- F5 TEST 2a: THE TEXTURE PAGE AND ITS THREE TABLES.
@@ -7403,8 +7348,39 @@ OP2GPU8916::stateProbe(void)
 	 * A306_INSTRLEN and both length registers are untouched and the
 	 * program is the only variable.
 	 */
+	/*
+	 * b608 -- THE VARYING PROGRAM IS OUT; THE VARYING WIRING STAYS IN.
+	 *
+	 * b605's capture shows the GPU WEDGING, and names the moment: the first
+	 * draw whose submission carries the varying. The 1242x512 band draw
+	 * (gOP2BandVar clear) retires 4/4 and writes 4096/4096. The very next
+	 * draw -- 1242x256, `b603 VAR` printed, so gOP2BandVar is set -- gets
+	 * `fences 3/4 changed 2048/4096`, and after it the ring's rptr is
+	 * FROZEN at 8400 while wptr climbs 8479 -> 9914. `busy` reads
+	 * `CP_ME,CP_NRT,PC_DCALL,VPC,SP,HLSQ,GPU_NOHC,GPU`. Eleven further
+	 * band draws then report `fences 0/4` and `first 0xcdcdcdcd`.
+	 *
+	 * VPC and SP in that busy set is the interpolator and the shader
+	 * processor. So either the FS program that READS the varying (`ldlv`)
+	 * wedges the SP, or the four state words that DECLARE it wedge the
+	 * VPC. This build separates those two halves and nothing else: the
+	 * state words, `PRIMVTX 0x241` and the varying FS page stay exactly as
+	 * b605 had them; only the program written into that page goes back to
+	 * the named one.
+	 *
+	 *   b608 draws (flat colour, no varying) -> the WIRING is fine and
+	 *        `kIr3FsVarTex` -- `ldlv` reading l[8] -- is what wedges the
+	 *        SP. The next build then moves the read, not the declaration.
+	 *   b608 still wedges -> the WIRING is what wedges the VPC, and the
+	 *        program is exonerated. Then the five dwords are wrong, and
+	 *        the cheapest one to doubt is TOTALVSOUTVAR in SP_VS_PARAM_REG.
+	 *
+	 * Either way this is a measurement of the GPU's own behaviour, not of
+	 * the kernel: the console stays alive through the wedge, so the log
+	 * survives even though nothing draws.
+	 */
 	memcpy((void *)((uintptr_t)fShaderFsVirt + A306_PROG_SHIFT_B547),
-	    (gOP2BandVar != 0U) ? kIr3FsVarTex : kOp2FsProgs[gOP2FsProg].prog,
+	    kOp2FsProgs[gOP2FsProg].prog,
 	    A306_INSTRLEN * 8U);
 	op2_flush_dcache((vm_offset_t)fShaderFsVirt, PAGE_SIZE);
 	{
