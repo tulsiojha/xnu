@@ -9944,20 +9944,40 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_D4_PRIMVTX_FD3         (0x240U)
 
 /*
- * b603 -- STRIDE_IN_VPC 1, i.e. "this vertex shader hands the VPC one vec4 of
- * varying". Same field, one step up from fd3's 0.
+ * b610 -- STRIDE_IN_VPC 2, and the reference is the reason it is not 1.
  *
- * The derivation above is `STRIDE_IN_VPC(align(fp->total_in,4)/4)`, and
- * `total_in` counts INPUTS. What the VPC must be told here is the number of
- * vec4 slots the vertex stage EXPORTS, and this draw exports exactly one --
- * r1, named by SP_VS_OUT[0].A_REGID (§7.141). So 0x240 | 1 = 0x241.
+ * a3xx.xml:1072-1078 documents the field and then warns about exactly the
+ * value this driver has been writing:
+ *
+ *     STRIDE_IN_VPC: ALIGN(next_outloc - 8, 4) / 4
+ *     (but, in cases where you'd expect 1, the blob driver uses 2,
+ *      so possibly 0 (no varying) or minimum of 2)
+ *
+ * The formula gives 1: one varying at OUTLOC 8 is a vec4, so next_outloc is
+ * 12 and ALIGN(12 - 8, 4) / 4 = 1. The driver wrote the formula's answer.
+ * The note says the blob never does -- 0 for no varying, and a MINIMUM OF 2
+ * otherwise. A field whose legal values are {0} U [2, 31] and which was
+ * handed 1 is a request the VPC cannot honour, and a VPC that cannot
+ * assemble its varying block is a wait, not a fault.
+ *
+ * THAT IS THE SHAPE THE CAPTURE SHOWS. b605, b608 and b609 all wedge on the
+ * first draw that carries this wiring, with `fault 0x00000000 int0
+ * 0x00000000` and `VPC,SP,HLSQ` busy -- no fault, rptr frozen at 8400.
+ *
+ * b603 wrote 0x241 and b609 wrote 0x241 with a corrected A_REGID, and the
+ * wedge was identical both times. So the wedge does not depend on WHICH
+ * register is exported -- which is what a wrong stride predicts, because the
+ * stride is wrong for every register.
+ *
+ * STRIDE_IN_VPC is bits 0:4, so 2 is 0x242 and does not disturb
+ * POLYMODE_FRONT/BACK_PTYPE at 5:7 and 8:10.
  *
  * This is a separate define rather than an edit to A306_D4_PRIMVTX_FD3 because
- * every draw in this driver except the b603 band must keep 0x240: the value is
+ * every draw in this driver except the band must keep 0x240: the value is
  * part of b332's evidence and changing it in place would silently re-open a
  * question that took three boots to close.
  */
-#define A306_D4_PRIMVTX_FD3_VARYING (0x241U)
+#define A306_D4_PRIMVTX_FD3_VARYING (0x242U)
 
 /*
  * The initiator's PRIM_TYPE, as 2d has always sent it: 9.
