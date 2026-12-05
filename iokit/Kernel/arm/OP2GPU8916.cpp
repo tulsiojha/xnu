@@ -4120,12 +4120,18 @@ static const uint32_t kIr3SamTex[10] = {
  * matter what the texture address held (§7.138). The gap was never the
  * descriptor; it was that this driver had no interpolated value anywhere.
  *
- * WHY THE VERTEX PROGRAM DOES NOT CHANGE (§7.141). `kIr3FetchVertex` loads
- * the position into r1 and never writes it again, and the bind declares
- * `SP_VS_OUT[0].A_REGID = regid(1,0) = 4` -- r1. So r1 at the end of the
- * vertex program IS the exported varying, already there, with no
- * instruction spent on it. `TOTAL_IN` stays 2 and no second attribute is
- * needed.
+ * WHY THE VERTEX PROGRAM DOES NOT CHANGE (§7.141). `kIr3FetchVertex` reads
+ * r1 -- the fetched attribute -- into r0 and never writes r1, and the bind
+ * declares `SP_VS_OUT[0].A_REGID = regid(1,0) = 4` -- r1. So r1 at the end
+ * of the vertex program still holds the attribute, per vertex, which is
+ * what a varying wants, with no instruction spent on it. `TOTAL_IN` stays 2
+ * and no second attribute is needed.
+ *
+ * CORRECTION (§7.143). This note used to say the program "loads the
+ * position into r1", which is the opposite direction: r1 is the SOURCE and
+ * r0 the destination. The misreading is not cosmetic -- it is what made
+ * "export r1" feel already-true, and the register field was then written
+ * as 0x608, which is regid(2,0), r2. See SP_VS_OUT[0] at :11280.
  *
  * THE SCALE LIVES HERE, NOT IN THE VERTEX STAGE. The varying arrives in
  * PIXELS, because this driver's geometry follows vertex data. The two
@@ -11264,14 +11270,29 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 *
 		 * Four registers, and each is the one the reference names:
 		 *
-		 *   SP_VS_OUT[0]     0x608 = A_COMPMASK 0x6 | A_REGID 4<<8
-		 *                    The vertex stage exports r1 (regid(1,0) =
-		 *                    4) as varying 0, with x and y present.
-		 *                    `kIr3FetchVertex` already loaded the
-		 *                    position into r1 and never overwrites it,
-		 *                    so no instruction is spent on this -- the
-		 *                    export is a declaration about a register
-		 *                    that is already correct (§7.141).
+		 *   SP_VS_OUT[0]     0x604 = A_REGID 4 | A_COMPMASK 3<<9
+		 *                    The vertex stage exports r1 as varying 0,
+		 *                    with x and y present.
+		 *
+		 *                    b609 -- THIS VALUE WAS 0x608 AND THAT IS A
+		 *                    DIFFERENT REGISTER. a3xx.xml:1346-1354 puts
+		 *                    A_REGID at bits 0:7, A_HALF at 8 and
+		 *                    A_COMPMASK at 9:12, so 0x608 is A_REGID 8
+		 *                    with A_COMPMASK 3 -- and 8 is regid(2,0),
+		 *                    r2, which no instruction in this driver
+		 *                    writes. The encoding is not a guess: b392
+		 *                    measured it, SP_FS_MRT[0].REGID 0 read r0
+		 *                    and 4 read r1 (:11030, :18097). So regid
+		 *                    is (num<<2)|comp and r1 is 4, not 8.
+		 *
+		 *                    `kIr3FetchVertex` READS r1 and writes r0 --
+		 *                    the old note here said it "loaded the
+		 *                    position into r1", which is backwards and
+		 *                    is what produced the wrong field. r1 holds
+		 *                    the fetched attribute, per vertex, which is
+		 *                    exactly what a varying wants; it is never
+		 *                    overwritten, so no instruction is spent on
+		 *                    this (§7.141, corrected by §7.143).
 		 *
 		 *   SP_VS_PARAM_REG  0x00100000 = TOTALVSOUTVAR 1 at 20:24.
 		 *                    One varying out. TOTAL_IN is untouched
@@ -11309,8 +11330,41 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 *   b605 panics -> the state words are causal (they take the
 		 *                  addresses of four constants).
 		 */
+		/*
+		 * b609 -- ONE FIELD. A_REGID 8 -> 4, and nothing else moves.
+		 *
+		 * b608 kept this wiring and put the named FS back, and it wedged
+		 * exactly as b605 did: rptr frozen at 8400, wptr climbing,
+		 * `fault 0x00000000 int0 0x00000000`, busy `VPC,SP,HLSQ`. No
+		 * fault, so the GPU is WAITING for something, not rejecting a
+		 * register. A varying exported from a register no instruction
+		 * writes is the shape of that wait: the VPC has nothing to
+		 * interpolate and never signals completion.
+		 *
+		 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+		 *
+		 *   b609 BOOTS and the band's draws retire (rptr advances,
+		 *        fences 4/4, a non-sentinel colour) -> A_REGID 8 named
+		 *        r2, nothing wrote r2, and the encoding is (num<<2)|comp
+		 *        as b392 measured. The wiring is then correct and the
+		 *        only thing left untested is `ldlv`, which is b610.
+		 *
+		 *   b609 WEDGES identically (rptr 8400, fences 3/4) -> 8 was
+		 *        already r1 and this reading of a3xx_regid is wrong.
+		 *        The wedge is then not the exported register, and the
+		 *        next place to look is TOTALVSOUTVAR or the VPC's own
+		 *        base state -- not the field layout.
+		 *
+		 *   b609 PANICS -> a new fault, and it is not this build's
+		 *        business to explain it.
+		 *
+		 * This build deliberately keeps b608's constant FS. Restoring
+		 * the varying FS as well would make a wedge ambiguous between
+		 * "the regid was not the cause" and "the FS is a second cause";
+		 * one field at a time is the only way the answer is readable.
+		 */
 		if (gOP2BandVar != 0U) {
-			const uint32_t vsOut = 0x00000608U;  /* r1.xy, regid 4 */
+			const uint32_t vsOut = 0x00000604U;  /* r1.xy, regid 4 */
 			const uint32_t vsParam = 0x00100000U; /* TOTALVSOUTVAR 1 */
 			const uint32_t vpcDst = 8U;           /* after r0 0..3 and clip 4..7 */
 			const uint32_t flat = 0U;             /* smooth, per varying */
