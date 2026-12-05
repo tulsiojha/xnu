@@ -203,6 +203,23 @@ static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
 #define OP2_FB_GPU_PERIOD 1800U
 #define OP2_FB_GPU_REPS      8U
 /*
+ * b595 -- THE OTHER CLOCK, SO THE TWO CAN BE COMPARED ON ONE LINE.
+ *
+ * §7.126 left this open rather than smoothed: rep 8 fired at vsync 14410 and
+ * the capture's own `timer tick` read 191000 when the port went away, which
+ * says 14,410 vsyncs completed in at most 191 s -- >= 75 Hz against
+ * OP2_FB_VSYNC_US 16667 (60 Hz). Two counters, two files, no boot that printed
+ * both, so "the wall-clock column is approximate" was the honest note.
+ *
+ * `op2_timer_tick_count` is sleh.c's vtimer interrupt counter, incremented in
+ * the handler before rtclock_intr(). It is a plain non-static global there, so
+ * one extern is all this needs. Printing it beside `count` turns the
+ * discrepancy into a measurement: vsync/tick is the vsync period as a fraction
+ * of the vtimer period, and the ratio is the same on every rep, so a rep that
+ * disagrees names a lost or doubled interrupt rather than a rounding.
+ */
+extern uint64_t op2_timer_tick_count;
+/*
  * b590: the sentinel the band's rows are filled with, and the shape of the
  * map. Defined HERE rather than beside the probe because vsyncFired() -- which
  * is 200 lines above the probe's body -- passes the value to it. A macro is
@@ -2159,10 +2176,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		 * 15 Hz loop -- the b560 shape, a flag that never advances.
 		 */
 		op2_fb_gputest_n++;
-		IOLog("OP2 FB: b592 rep %u of %u at vsync %u -- the same draw, "
-		    "repeated so a capture that starts late still sees one\n",
+		IOLog("OP2 FB: b592 rep %u of %u at vsync %u tick %llu -- the same "
+		    "draw, repeated so a capture that starts late still sees one; "
+		    "the two counters are printed together so their ratio can be "
+		    "read instead of assumed\n",
 		    (unsigned)op2_fb_gputest_n, (unsigned)OP2_FB_GPU_REPS,
-		    (unsigned)count);
+		    (unsigned)count,
+		    (unsigned long long)op2_timer_tick_count);
 		if (tgt != NULL) {
 			sw = tgt->width;
 			sh = tgt->height;

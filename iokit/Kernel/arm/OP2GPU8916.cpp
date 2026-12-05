@@ -5220,25 +5220,6 @@ op2_c3_vb_diamond(uint32_t *vb)
  */
 static uint32_t gOP2M3BandW, gOP2M3BandH;
 
-/*
- * b593 -- THE FIVE VALUES, CAUGHT WHERE THEY ARE EMITTED.
- *
- * §7.126's table has one side computed from source and the other side absent:
- * the band declares a 1242-px quad in five places and writes 32 columns, and
- * nothing in this file has ever printed what was actually put in the ring for
- * the band's OWN submission. Recomputing those values in a debug block would
- * be a second opinion about the same source lines -- so each is stored here at
- * the site that emits it, and one block prints them together with the vertex
- * page's first dwords.
- *
- * The page dump is the half that matters most: the b589 log line prints
- * `gOP2M3BandW/H`, the ARGUMENTS, while claiming to say "which geometry the
- * page holds". Those are the same number only if the page was built from them,
- * and that is exactly the thing under test.
- */
-static uint32_t gOP2DbgOn, gOP2DbgN;
-static uint32_t gOP2DbgFbdim, gOP2DbgScr, gOP2DbgWin, gOP2DbgRbrc, gOP2DbgBuf;
-
 static uint32_t
 op2_c3_vb_quad(uint32_t *vb)
 {
@@ -10347,7 +10328,6 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t v = gOP2C3Geom->w |
 		    (gOP2C3Geom->h << 14);
 
-		gOP2DbgFbdim = v;   /* b593 */
 		w = op2_c3_type0(ring, w, A3XX_RB_FRAME_BUFFER_DIMENSION, &v, 1);
 	}
 
@@ -10378,7 +10358,6 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		    ((sh - 1U) << 16);
 		const uint32_t v[2] = { tl, br };
 
-		gOP2DbgScr = br;    /* b593 */
 		w = op2_c3_type0(ring, w, A3XX_GRAS_SC_SCREEN_SCISSOR_TL, v, 2);
 	}
 	/*
@@ -10419,7 +10398,6 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t *v = (numIdx == A306_D4_RECT_FD3) ? vOne : vFull;
 		const uint32_t woff = 0U;
 
-		gOP2DbgWin = v[1];  /* b593 */
 		w = op2_c3_type0(ring, w, 0x2079U, v, 2);
 		w = op2_c3_type0(ring, w, 0x210eU, &woff, 1);
 	}
@@ -10504,8 +10482,6 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t bufInfo = 8U |
 		    (((gOP2C3Geom->pitch >> 5) & 0x7fffU) << 17);
 		const uint32_t mrtBase = A306_BUF_BASE(tgtPhys);
-		gOP2DbgRbrc = rbrc;   /* b593 */
-		gOP2DbgBuf = bufInfo;
 		const uint32_t v[8] = {
 			A306_RB_MODE_BYPASS,          /* 0x20c0 MODE_CONTROL */
 			rbrc,                         /* 0x20c1 RENDER_CNTL   */
@@ -10879,54 +10855,6 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		     numIdx == A306_D4_CLEAR) ? A306_TGT_W :
 		    A306_D4_VS_FETCH ? (numIdx - 1U) : 0U;
 		const uint32_t idx[4] = { 0U, idxMax, 0U, 0U };
-		/*
-		 * b593 -- WHAT THIS SUBMISSION ACTUALLY DECLARES, AND WHAT THE PAGE
-		 * ACTUALLY HOLDS.
-		 *
-		 * Every value below was stored where it was written into the ring
-		 * (see the gOP2Dbg* statics), not recomputed here, so a line that
-		 * says 1242 is a statement about the stream. The page dump is the
-		 * other half: `gOP2C3VbPhys` is the address the fetch names, and
-		 * the first twelve dwords there are the three vertices of each
-		 * triangle as float32x2. If the page holds 1242,0 the geometry
-		 * left this function correct and the clip is downstream; if it
-		 * holds 32,0 the page was built from something else and the log
-		 * line above it was quoting the arguments, not the page.
-		 *
-		 * Two draws print per M3 band: the control (64x64) first, then the
-		 * band. Same boot, same code, one field different -- which is the
-		 * only way this table has both sides filled in.
-		 */
-		if (gOP2DbgOn != 0U && gOP2DbgN < 6U) {
-			const uint32_t *pg = (const uint32_t *)gOP2VbVirt;
-
-			gOP2DbgN++;
-			IOLog("OP2 GPU8916 F4b-2b: b593 DECL #%u geom %ux%u pitch %u "
-			    "numIdx %u idxMax %u verts %u\n",
-			    (unsigned)gOP2DbgN,
-			    (unsigned)gOP2C3Geom->w, (unsigned)gOP2C3Geom->h,
-			    (unsigned)gOP2C3Geom->pitch, (unsigned)numIdx,
-			    (unsigned)idxMax, (unsigned)gOP2C3Verts);
-			IOLog("OP2 GPU8916 F4b-2b: b593 EMIT #%u fbdim 0x%08x scr "
-			    "0x%08x win 0x%08x rbrc 0x%08x buf 0x%08x\n",
-			    (unsigned)gOP2DbgN, (unsigned)gOP2DbgFbdim,
-			    (unsigned)gOP2DbgScr, (unsigned)gOP2DbgWin,
-			    (unsigned)gOP2DbgRbrc, (unsigned)gOP2DbgBuf);
-			if (pg != NULL) {
-				IOLog("OP2 GPU8916 F4b-2b: b593 PAGE #%u phys 0x%08x "
-				    "d0-5 %08x %08x %08x %08x %08x %08x\n",
-				    (unsigned)gOP2DbgN, (unsigned)gOP2C3VbPhys,
-				    pg[0], pg[1], pg[2], pg[3], pg[4], pg[5]);
-				IOLog("OP2 GPU8916 F4b-2b: b593 PAGE #%u d6-11 %08x "
-				    "%08x %08x %08x %08x %08x\n",
-				    (unsigned)gOP2DbgN,
-				    pg[6], pg[7], pg[8], pg[9], pg[10], pg[11]);
-			} else {
-				IOLog("OP2 GPU8916 F4b-2b: b593 PAGE #%u -- no vertex "
-				    "page mapped, so nothing can be said about it\n",
-				    (unsigned)gOP2DbgN);
-			}
-		}
 		/*
 		 * b428 -- the fetch group. With A306_D4_VS_FETCH the address is
 		 * the vertex page and the decode is a real float32x2 read; with
@@ -21494,31 +21422,29 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 			    A306_TEX_PAGE_MIP_B) : 0U;
 		}
 		/*
-		 * b591 -- AND THE SCISSOR IS CLEARED, WHICH IS THE WHOLE OF b590's
-		 * FINDING.
+		 * b591 -- THE SCISSOR IS CLEARED, AND b592/b594 NARROWED WHAT THAT
+		 * BUYS. Read this before trusting the paragraph's original claim.
 		 *
 		 * `gOP2C3ScissorW` is set to A306_OVERLAP_SPLIT (32) for the
-		 * second draw above and was cleared ONLY on the failure path. On
-		 * the success path it outlived its draw, so the next draw that
-		 * did not set it inherited it -- and the M3 band is exactly such
-		 * a draw: it runs after the sweep, on `gOP2FsArm == 0`, and never
-		 * touches these three globals.
+		 * second draw above and was cleared ONLY on the failure path, so
+		 * on the success path it outlived its draw. Clearing it here is
+		 * correct hygiene and it stays: a draw must not leave state the
+		 * next draw did not ask for.
 		 *
-		 * b590 measured the consequence on two targets in one
-		 * submission: the band wrote x 0..31 of a 1242-px quad (8192 px
-		 * of cyan, 309,760 untouched), and the CONTROL draw into the
-		 * driver's own 64x64 page was clipped to the same 32 px
-		 * (`changed 2048/4096` on both). A clip that is identical on a
-		 * 1242-wide surface and a 64-wide one cannot be a property of
-		 * either: it is the state, and GRAS_SC_SCREEN_SCISSOR (0x2074) is
-		 * the only per-draw state here that bounds x.
+		 * It is NOT the fix for the M3 band, and b592 measured that: with
+		 * this line in place the band still wrote 32 px of a 1242-px quad,
+		 * while the CONTROL draw into the driver's own 64x64 page went
+		 * from `changed 2048/4096` to `4096/4096`. One clear, one draw
+		 * moved, one did not.
 		 *
-		 * Cleared HERE and not in the band's entry because the leak is
-		 * this line's fault: a draw must not leave state that the next
-		 * draw did not ask for. Every caller sets all three before its own
-		 * draw (pair A :21343, pair B :21371, and the band path leaves
-		 * them at 0), so this is inert for the sweep -- which is what the
-		 * b591 boot re-measures rather than assumes.
+		 * b593 explained the dissociation. The control runs BEFORE the
+		 * pair block and the band ran INSIDE it -- `gOP2Overlap` is sticky,
+		 * the block had no arm test, and the band draws on
+		 * `gOP2FsArm == 0`. So the band's own submission re-set this global
+		 * one line after entering, and no clear at the leak could reach a
+		 * draw that sets it again. The real fix is the block's gate
+		 * (`gOP2Overlap && gOP2FsArm`, b594), which is what keeps a draw
+		 * that is not an arm out of a pair that is two arms by definition.
 		 */
 		gOP2C3ScissorW = 0U;
 		/*
@@ -21837,25 +21763,20 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
 	locked = op2_gpu8916_draw_begin();
 	waited = op2_gpu8916_draw_waited();
 	/*
-	 * b591 -- THE STATE THIS DRAW INHERITS, PRINTED BEFORE IT USES IT.
+	 * b595 -- b591's inherited-scissor print is retired, and the reason is
+	 * that the thing it watched for is now prevented rather than observed.
 	 *
-	 * b590 measured that the band was clipped to 32 px on two targets of
-	 * different widths, which can only be shared state; the only shared
-	 * state here that bounds x is the screen scissor, written from these
-	 * three globals. b590's fix clears `gOP2C3ScissorW` where the overlap
-	 * test leaks it, so on this boot all three must read 0 -- and 0 is not
-	 * "no scissor", it is "no OVERRIDE": drawInto() falls back to the
-	 * target's own width and height, which is the 1242 x 256 this draw
-	 * asks for.
-	 *
-	 * Printed rather than assumed for the reason b549 records: a value
-	 * that is unchanged is one less thing to explain, and a value that is
-	 * not 0 here is the leak surviving its fix, named on its own line.
+	 * The print existed to catch `gOP2C3ScissorW` surviving the F5 pair
+	 * block. b594 removed the mechanism: that block is gated on
+	 * `gOP2FsArm`, so it cannot run for a draw that is not an arm, and the
+	 * band is not an arm. A print that says "all three are 0" on every boot
+	 * for the rest of the port is a line the next reader has to explain --
+	 * §7.116's lesson, one round later. What replaces it as the guard is
+	 * `b594 BAND PLAIN` in drawSurface() plus the band's own `changed`:
+	 * a band clipped to 32 px again would print the same BAND PLAIN line
+	 * and a `changed` of 2048/4096, so the regression is still caught, by
+	 * the measurement rather than by a witness to the state that causes it.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b591 BAND SCISSOR x %u w %u h %u -- 0 means "
-	    "no override, so the scissor is the target's own\n",
-	    (unsigned)gOP2C3ScissorX, (unsigned)gOP2C3ScissorW,
-	    (unsigned)gOP2C3ScissorH);
 	/*
 	 * b589 -- the band lives for exactly one draw. Cleared on both paths so
 	 * a refusal cannot leave the sweep drawing bands: `gOP2FsArm` guards the
@@ -21864,13 +21785,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
 	 */
 	gOP2M3BandW = w;
 	gOP2M3BandH = h;
-	/* b593: the instrument covers this submission only -- the control draw
-	 * inside drawSurface() prints too, which is the point (same boot, same
-	 * code, one field different). */
-	gOP2DbgOn = 1U;
-	gOP2DbgN = 0U;
 	if (!OP2GPU8916::drawSurface(id, box, &d)) {
-		gOP2DbgOn = 0U;
 		gOP2M3BandW = 0U;
 		gOP2M3BandH = 0U;
 		op2_gpu8916_draw_end();
@@ -21881,7 +21796,6 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
 	}
 	gOP2M3BandW = 0U;
 	gOP2M3BandH = 0U;
-	gOP2DbgOn = 0U;
 	op2_gpu8916_draw_end();
 	/*
 	 * Every field is printed, and `changed` is the one that matters: a draw
