@@ -11272,10 +11272,41 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * STRIDE_IN_VPC 9 -- "this vertex shader hands the VPC nine
 		 * vec4s of varyings" -- for a shader whose only output is r0.
 		 * See A306_D4_PRIMVTX_FD3.
+		 *
+		 * b612 -- THE SELECT IS GONE; THIS IS ALWAYS fd3's VALUE.
+		 *
+		 * b611 exported r0, the only register an instruction writes,
+		 * and wedged byte-for-byte as b605/b608/b609/b610. So the
+		 * exported REGISTER is not the wedge -- r0, r1 and r2 all
+		 * stall it identically -- and neither is the stride's value,
+		 * since 1 and 2 behave the same.
+		 *
+		 * That leaves exactly two differences between a draw that
+		 * retires (b604, 14 of 14) and one that wedges: the four
+		 * state words, and this register. This build removes THIS
+		 * ONE and keeps the four, so:
+		 *
+		 *   b612 BOOTS -> STRIDE_IN_VPC being NONZERO is the wedge.
+		 *     The VPC is told to collect varying slots from a vertex
+		 *     stage that does not deliver them, and it waits. Note
+		 *     that 1 and 2 both failing is consistent with this: both
+		 *     are nonzero. The four words are then innocent, and what
+		 *     a nonzero stride needs is a vertex shader that actually
+		 *     hands over that many slots.
+		 *   b612 WEDGES -> the four writes themselves stall the pipe
+		 *     and this register is innocent. Then bisect the four,
+		 *     starting with SP_VS_PARAM_REG, because that is the only
+		 *     one the base state also writes (:7427, inside a 3-dword
+		 *     block from 0x22c4) and the only one that clobbers a
+		 *     field b341 identified as load-bearing.
+		 *
+		 * Keeping the four and reverting this is deliberately the
+		 * more interpretable direction: 0x240 is the value every one
+		 * of the 14 retiring band draws uses, so it is a known-good
+		 * state rather than a second new one.
 		 */
 		{
-			const uint32_t pv = (gOP2BandVar != 0U) ?
-			    A306_D4_PRIMVTX_FD3_VARYING : A306_D4_PRIMVTX_FD3;
+			const uint32_t pv = A306_D4_PRIMVTX_FD3;
 
 			w = op2_c3_type0(ring, w, 0x21ecU, &pv, 1);
 		}
@@ -11448,10 +11479,11 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			    A3XX_SP_FS_FLAT_SHAD_MODE_0, &flat, 1);
 			IOLog("OP2 GPU8916 F4b-2b: b603 LINK VS_OUT0 0x%08x "
 			    "PARAM 0x%08x VPC_DST0 %u FLAT %u PRIMVTX 0x%x "
-			    "-- r1 is the varying, ldlv reads l[8]\n",
+			    "-- b612: PRIMVTX reverted, r0 exported, "
+			    "ldlv would read l[8]\n",
 			    (unsigned)vsOut, (unsigned)vsParam,
 			    (unsigned)vpcDst, (unsigned)flat,
-			    (unsigned)A306_D4_PRIMVTX_FD3_VARYING);
+			    (unsigned)A306_D4_PRIMVTX_FD3);
 		}
 	}
 
