@@ -163,7 +163,28 @@ extern "C" int op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w,
 static uint32_t op2_fb_gputest_at;      /* vsync tick to draw at; 0 = off */
 static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
 /* b589: rows of the band, and the last band draw's own numbers. */
-#define OP2_FB_BAND_ROWS 256U
+/*
+ * b596 -- M4's first element: THE LAYER'S EXTENT IS OUR GEOMETRY, AT 2x.
+ *
+ * M3 drew 1242 x 256 and the panel showed 480 x 99, which is 256/2208 x 854 =
+ * 99.0 -- the height was checked against the geometry once. A single check
+ * cannot distinguish "the height follows the vertex page" from "256 happened to
+ * land on 99 rows", and the second would mean the extent is being produced
+ * somewhere other than where we think.
+ *
+ * So this round changes ONE CONSTANT and nothing else: 256 -> 512 rows. The
+ * vertex page, the frame-buffer dimension, both scissors, the pitch and the
+ * colour are all derived from `bh`, so they move together or not at all. If the
+ * extent and the panel both double, the layer's height is the geometry's and
+ * axis-aligned scaling in y is a property this driver has rather than one it
+ * was seen to exhibit once.
+ *
+ * The surface is 2208 rows, so 512 is inside it with room to spare, and the
+ * sentinel fill covers exactly the same 512 rows -- the probe's rectangle and
+ * the fill's rectangle are the same `bh`, which is what makes the extent a
+ * measurement rather than a coincidence.
+ */
+#define OP2_FB_BAND_ROWS 512U
 /*
  * b592: THE DRAW IS REPEATED, BECAUSE THE CAPTURE IS THE FRAGILE PART.
  *
