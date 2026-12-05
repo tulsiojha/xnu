@@ -11465,54 +11465,79 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 *     the write itself is what the VPC chokes on.
 			 */
 			const uint32_t vsOut = 0x00000600U;  /* r0.xy, regid 0 */
-			const uint32_t vsParam = 0x00100000U; /* TOTALVSOUTVAR 1 */
+			/*
+			 * b614 -- PARAM AT THE BASE STATE'S OWN VALUE.
+			 *
+			 * b613 removed two of the four writes and PANICKED, and
+			 * the panic is b603/b606/b607's exact pair -- x0
+			 * 0xfffffff007005490, x2 0xfffffff00760cc1c -- right
+			 * after an arm's verdict. So the panic is NOT about the
+			 * scale: it is a latent fault that any CODE-SHAPE change
+			 * to this path triggers. Immediate-only changes
+			 * (b608-b612) boot; structural ones do not.
+			 *
+			 * THAT RULES OUT BISECTING THE FOUR BY REMOVAL. Every
+			 * "write three instead of four" build is a shape change
+			 * and will panic before it can answer anything. The only
+			 * available axis is VALUES.
+			 *
+			 * So: one value, and it is the one that is known good.
+			 * The base state writes this register at :7427 inside a
+			 * 3-dword block from 0x22c4, as 0x0000FC00 -- POSREGID
+			 * 0, PSIZEREGID 0xFC, TOTALVSOUTVAR 0. All 14 band draws
+			 * that retire in b604 use exactly that value. The
+			 * per-draw block has been overwriting it with
+			 * 0x00100000, which sets TOTALVSOUTVAR 1 AND drops
+			 * PSIZEREGID to 0 -- and b341 established that
+			 * PSIZEREGID 0 means "the point size is in r0.x", the
+			 * clip position's x, which is negative.
+			 *
+			 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+			 *   b614 BOOTS and the band's draws retire -> the
+			 *     DECLARATION OF A VARYING COUNT is the wedge, not
+			 *     the export and not the destination. The four
+			 *     writes are then harmless in themselves, and the
+			 *     next question is what a varying needs besides a
+			 *     count -- with the strong possibility that the
+			 *     answer is a vertex shader that hands one over.
+			 *   b614 WEDGES identically -> PARAM's value is not it
+			 *     either, and the remaining value to doubt is
+			 *     VPC_DST's 8, then A_COMPMASK's 3.
+			 *
+			 * This changes ONE immediate. The call count, the
+			 * register set and the frame are untouched, which is the
+			 * whole reason it can be booted at all.
+			 */
+			const uint32_t vsParam = 0x0000FC00U; /* base state's own */
 
 			/*
-			 * b613 -- TWO OF THE FOUR ARE GONE: VPC_DST and
-			 * FLAT_SHAD are NOT emitted. This is a BINARY SPLIT of
-			 * the four writes, not a guess at which one is wrong.
+			 * b614 -- THE FOUR WRITES ARE BACK, AT b612's SHAPE.
 			 *
-			 * b612 reverted PC_PRIM_VTX_CNTL to 0x240, the value
-			 * all 14 retiring band draws use, and the wedge was
-			 * unchanged -- `PRIMVTX 0x240` confirmed in-band. So
-			 * that register is innocent and the FOUR WRITES are
-			 * what stall the pipe.
+			 * b613 removed VPC_DST and FLAT_SHAD and PANICKED with
+			 * b603/b606/b607's exact registers. That is the panic,
+			 * not an answer: removing a call changes the compiled
+			 * shape of this function, and this function does not
+			 * survive that. b614 therefore restores the two writes
+			 * so the call count, the register set and the frame are
+			 * exactly b612's, which boots.
 			 *
-			 *   b613 BOOTS -> the wedge is VPC_DST or FLAT_SHAD.
-			 *        b614 then adds FLAT_SHAD back and leaves
-			 *        VPC_DST out; boots names VPC_DST, wedges
-			 *        names FLAT_SHAD.
-			 *   b613 WEDGES -> the wedge is vsOut or vsParam.
-			 *        b614 then drops vsParam and keeps vsOut;
-			 *        boots names vsParam, wedges names vsOut.
-			 *
-			 * EITHER WAY TWO BOOTS IDENTIFY IT. One-at-a-time
-			 * costs up to four and the first one is as likely to
-			 * be the innocent half.
-			 *
-			 * WHY THIS HALF IS KEPT: vsOut and vsParam are the
-			 * DECLARATION -- which register carries varying 0, and
-			 * how many varyings exist. VPC_DST and FLAT_SHAD are
-			 * the destination and the interpolation mode, which
-			 * only mean anything once a declaration exists. If any
-			 * single write is fatal it is more likely to be the
-			 * declaration than the thing that describes where it
-			 * goes, so the split puts the suspect pair on the side
-			 * that survives a boot: a wedge here narrows to two
-			 * candidates that are both plausible, a boot narrows to
-			 * two that are both auxiliary.
-			 *
-			 * The log prints what is ACTUALLY emitted and marks the
-			 * two that are not, because a line that printed all four
-			 * would describe a submission that was never made.
+			 * The only thing that differs from b612 is vsParam's
+			 * value, above. Values are the only axis available.
 			 */
+			const uint32_t vpcDst = 8U;  /* after r0 0..3 and clip 4..7 */
+			const uint32_t flat = 0U;    /* smooth, per varying */
+
 			w = op2_c3_type0(ring, w, A3XX_SP_VS_OUT_REG(0),
 			    &vsOut, 1);
 			w = op2_c3_type0(ring, w, A3XX_SP_VS_PARAM_REG,
 			    &vsParam, 1);
+			w = op2_c3_type0(ring, w, A3XX_SP_VS_VPC_DST_REG(0),
+			    &vpcDst, 1);
+			w = op2_c3_type0(ring, w,
+			    A3XX_SP_FS_FLAT_SHAD_MODE_0, &flat, 1);
 			IOLog("OP2 GPU8916 F4b-2b: b603 LINK VS_OUT0 0x%08x "
 			    "PARAM 0x%08x PRIMVTX 0x%x "
-			    "-- b613: VPC_DST and FLAT_SHAD NOT emitted\n",
+			    "-- b614: PARAM at the base state's value\n",
 			    (unsigned)vsOut, (unsigned)vsParam,
 			    (unsigned)A306_D4_PRIMVTX_FD3);
 		}
