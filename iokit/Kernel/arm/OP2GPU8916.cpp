@@ -11504,11 +11504,59 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 *     either, and the remaining value to doubt is
 			 *     VPC_DST's 8, then A_COMPMASK's 3.
 			 *
-			 * This changes ONE immediate. The call count, the
-			 * register set and the frame are untouched, which is the
-			 * whole reason it can be booted at all.
+			 * The call count, the register set and the frame are
+			 * untouched, which is the whole reason it can be booted
+			 * at all.
+			 *
+			 * CORRECTION, after b614 DREW: this note claimed "ONE
+			 * immediate". That was wrong. 0x00100000 -> 0x0000FC00
+			 * moves TWO fields -- PSIZEREGID 0x00 -> 0xFC and
+			 * TOTALVSOUTVAR 1 -> 0 -- so b614 cannot say which one
+			 * removed the wedge. b615, below, separates them.
 			 */
-			const uint32_t vsParam = 0x0000FC00U; /* base state's own */
+			/*
+			 * b615 -- SEPARATE THE TWO FIELDS b614 CHANGED AT ONCE.
+			 *
+			 * b614 DREW: PANIC 0, 14 of 14 band draws landed, no
+			 * `fences 0/4`, no `fences 3/4`, ring advancing to
+			 * 12140. The wedge is gone and a bootable baseline
+			 * exists for the first time since b605.
+			 *
+			 * BUT b614 CHANGED TWO FIELDS, NOT ONE, and its runner
+			 * said "one immediate" -- which was wrong. PARAM went
+			 * 0x00100000 -> 0x0000FC00:
+			 *
+			 *   PSIZEREGID    bits  8:15   0x00 -> 0xFC
+			 *   TOTALVSOUTVAR bits 20:24   1    -> 0
+			 *
+			 * Either could have removed the wedge. This build sets
+			 * TOTALVSOUTVAR back to 1 and LEAVES PSIZEREGID at
+			 * 0xFC: PARAM 0x0010FC00. One field moves from b614.
+			 *
+			 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+			 *
+			 *   b615 WEDGES identically -> TOTALVSOUTVAR 1 is the
+			 *     wedge. That is consistent with b341, which
+			 *     measured that PSIZEREGID 0 makes a draw COVER
+			 *     NOTHING BUT STILL RETIRE -- it does not stall the
+			 *     pipe. If b615 wedges, PSIZEREGID is exonerated by
+			 *     this boot as well, and the conclusion is that
+			 *     declaring a varying count of one stalls the pipe
+			 *     when the vertex stage hands none over.
+			 *
+			 *   b615 BOOTS -> PSIZEREGID 0 was the wedge, which
+			 *     would CONTRADICT b341's measurement and need
+			 *     explaining before anything else is built on it. It
+			 *     would also mean the varying is now declared AND the
+			 *     pipe runs -- the export is from r0, so the UV
+			 *     would come from the clip position and the band
+			 *     should show a gradient rather than one colour.
+			 *
+			 * Either answer is worth the boot, and only this build
+			 * can give it. Values remain the only axis: the call
+			 * count, the register set and the frame are b614's.
+			 */
+			const uint32_t vsParam = 0x0010FC00U; /* 1 varying, PSIZE 0xFC */
 
 			/*
 			 * b614 -- THE FOUR WRITES ARE BACK, AT b612's SHAPE.
@@ -11537,7 +11585,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			    A3XX_SP_FS_FLAT_SHAD_MODE_0, &flat, 1);
 			IOLog("OP2 GPU8916 F4b-2b: b603 LINK VS_OUT0 0x%08x "
 			    "PARAM 0x%08x PRIMVTX 0x%x "
-			    "-- b614: PARAM at the base state's value\n",
+			    "-- b615: TOTALVSOUTVAR 1, PSIZEREGID 0xFC\n",
 			    (unsigned)vsOut, (unsigned)vsParam,
 			    (unsigned)A306_D4_PRIMVTX_FD3);
 		}
