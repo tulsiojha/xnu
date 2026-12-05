@@ -11466,23 +11466,54 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 */
 			const uint32_t vsOut = 0x00000600U;  /* r0.xy, regid 0 */
 			const uint32_t vsParam = 0x00100000U; /* TOTALVSOUTVAR 1 */
-			const uint32_t vpcDst = 8U;           /* after r0 0..3 and clip 4..7 */
-			const uint32_t flat = 0U;             /* smooth, per varying */
 
+			/*
+			 * b613 -- TWO OF THE FOUR ARE GONE: VPC_DST and
+			 * FLAT_SHAD are NOT emitted. This is a BINARY SPLIT of
+			 * the four writes, not a guess at which one is wrong.
+			 *
+			 * b612 reverted PC_PRIM_VTX_CNTL to 0x240, the value
+			 * all 14 retiring band draws use, and the wedge was
+			 * unchanged -- `PRIMVTX 0x240` confirmed in-band. So
+			 * that register is innocent and the FOUR WRITES are
+			 * what stall the pipe.
+			 *
+			 *   b613 BOOTS -> the wedge is VPC_DST or FLAT_SHAD.
+			 *        b614 then adds FLAT_SHAD back and leaves
+			 *        VPC_DST out; boots names VPC_DST, wedges
+			 *        names FLAT_SHAD.
+			 *   b613 WEDGES -> the wedge is vsOut or vsParam.
+			 *        b614 then drops vsParam and keeps vsOut;
+			 *        boots names vsParam, wedges names vsOut.
+			 *
+			 * EITHER WAY TWO BOOTS IDENTIFY IT. One-at-a-time
+			 * costs up to four and the first one is as likely to
+			 * be the innocent half.
+			 *
+			 * WHY THIS HALF IS KEPT: vsOut and vsParam are the
+			 * DECLARATION -- which register carries varying 0, and
+			 * how many varyings exist. VPC_DST and FLAT_SHAD are
+			 * the destination and the interpolation mode, which
+			 * only mean anything once a declaration exists. If any
+			 * single write is fatal it is more likely to be the
+			 * declaration than the thing that describes where it
+			 * goes, so the split puts the suspect pair on the side
+			 * that survives a boot: a wedge here narrows to two
+			 * candidates that are both plausible, a boot narrows to
+			 * two that are both auxiliary.
+			 *
+			 * The log prints what is ACTUALLY emitted and marks the
+			 * two that are not, because a line that printed all four
+			 * would describe a submission that was never made.
+			 */
 			w = op2_c3_type0(ring, w, A3XX_SP_VS_OUT_REG(0),
 			    &vsOut, 1);
 			w = op2_c3_type0(ring, w, A3XX_SP_VS_PARAM_REG,
 			    &vsParam, 1);
-			w = op2_c3_type0(ring, w, A3XX_SP_VS_VPC_DST_REG(0),
-			    &vpcDst, 1);
-			w = op2_c3_type0(ring, w,
-			    A3XX_SP_FS_FLAT_SHAD_MODE_0, &flat, 1);
 			IOLog("OP2 GPU8916 F4b-2b: b603 LINK VS_OUT0 0x%08x "
-			    "PARAM 0x%08x VPC_DST0 %u FLAT %u PRIMVTX 0x%x "
-			    "-- b612: PRIMVTX reverted, r0 exported, "
-			    "ldlv would read l[8]\n",
+			    "PARAM 0x%08x PRIMVTX 0x%x "
+			    "-- b613: VPC_DST and FLAT_SHAD NOT emitted\n",
 			    (unsigned)vsOut, (unsigned)vsParam,
-			    (unsigned)vpcDst, (unsigned)flat,
 			    (unsigned)A306_D4_PRIMVTX_FD3);
 		}
 	}
