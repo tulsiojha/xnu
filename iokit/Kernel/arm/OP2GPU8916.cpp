@@ -21819,6 +21819,50 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h)
 	return (int)d.changed;
 }
 
+/*
+ * b597 -- THE SAME BAND ON THE OTHER TEXTURE PAGE. M4's second element.
+ *
+ * b596 proved a layer's EXTENT is the geometry's. What M4 needs next is two
+ * layers in one frame that can be told apart, and the band's vertex page has
+ * no y offset and draws one colour -- so two layers have to differ in what
+ * they SAMPLE, not where they sit.
+ *
+ * The cheapest lever for that is `gOP2TexB`, the page selector the sweep has
+ * used 122 times a boot: it is read when the descriptor's mip[0] is built
+ * (:6494), which happens inside every drawSurface(), so setting it here
+ * changes the page for THIS draw and nothing else. The alternative -- the
+ * fragment program -- is `gOP2C3Prog`, which is computed inside the arm
+ * machinery (:21185) and would need that machinery's re-arm dance replicated
+ * outside it. A page is a bool; a program is a rewrite plus a bind re-arm.
+ *
+ * The save/restore is not defensive habit. `gOP2TexB` is a global that the
+ * sweep owns, and a band draw that left it flipped would change the NEXT
+ * arm's texture -- the b560 shape of defect exactly: a global that outlives
+ * its draw. The band runs from the vsync workloop while the sweep is between
+ * arms, so this restore is what keeps the two from writing each other's state.
+ *
+ * Printed, because the counts alone cannot say which page produced them: the
+ * probe buckets `ours` (the band's usual cyan) separately from `other`, so a
+ * second layer shows up as a SPLIT -- and the colour `other` names is the
+ * observation, not a prediction. What is predicted is the split.
+ */
+extern "C" int
+op2_gpu8916_draw_band_page(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
+    uint32_t pageB)
+{
+	bool saved = gOP2TexB;
+	int r;
+
+	IOLog("OP2 GPU8916 F4b-2b: b597 LAYER page %u %ux%u -- the same band, "
+	    "the other texture page; page 0 samples A (the cyan the last four "
+	    "boots measured), page 1 samples B\n",
+	    (unsigned)pageB, (unsigned)w, (unsigned)h);
+	gOP2TexB = (pageB != 0U);
+	r = op2_gpu8916_draw_band(id, box, w, h);
+	gOP2TexB = saved;
+	return r;
+}
+
 extern "C" int
 op2_gpu8916_draw_into(uint32_t id, uint32_t box)
 {

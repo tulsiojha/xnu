@@ -160,6 +160,9 @@ extern "C" int op2_gpu8916_draw_into(uint32_t id, uint32_t box);
  */
 extern "C" int op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w,
     uint32_t h);
+/* b597: the same band on the other texture page -- M4's second layer. */
+extern "C" int op2_gpu8916_draw_band_page(uint32_t id, uint32_t box, uint32_t w,
+    uint32_t h, uint32_t pageB);
 static uint32_t op2_fb_gputest_at;      /* vsync tick to draw at; 0 = off */
 static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
 /* b589: rows of the band, and the last band draw's own numbers. */
@@ -185,6 +188,15 @@ static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
  * measurement rather than a coincidence.
  */
 #define OP2_FB_BAND_ROWS 512U
+/*
+ * b597 -- M4's second element: a SECOND LAYER, on the other texture page.
+ *
+ * Rows of the second layer, 0 to disable it. Half the band, so the probe's
+ * whole-band rectangle splits 1:1 between the two layers and the split is
+ * readable from the buckets that already exist (`ours` = the cyan page A
+ * produces, `other` = whatever page B produces). No new instrument.
+ */
+#define OP2_FB_LAYER_B_ROWS 256U
 /*
  * b592: THE DRAW IS REPEATED, BECAUSE THE CAPTURE IS THE FRAGILE PART.
  *
@@ -2226,6 +2238,29 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		op2_fb_band_h = bh;
 		op2_fb_band_id = op2_fb_last_shown_id;
 		wrote = op2_gpu8916_draw_band(op2_fb_last_shown_id, 64, bw, bh);
+		/*
+		 * b597 -- THE SECOND LAYER, ON THE OTHER TEXTURE PAGE.
+		 *
+		 * Same target, same x, same width, HALF the height, different page.
+		 * It is drawn second, so it lands on top of the first layer's upper
+		 * half, and the two are told apart by what they sampled rather than
+		 * where they sit -- which is the only way this geometry can express
+		 * two layers (the vertex page has no y offset).
+		 *
+		 * `OP2_FB_LAYER_B_ROWS` is half of the band on purpose: the probe's
+		 * rectangle is the whole `bh`, so a half-covered top gives a split
+		 * that is exactly 1:1 and can be read off two buckets. A layer B that
+		 * silently failed to draw would leave `other 0` and the full 635,904
+		 * of cyan -- which is the failure this split distinguishes, and the
+		 * reason the height is a constant rather than a variable.
+		 */
+		if (OP2_FB_LAYER_B_ROWS != 0U) {
+			uint32_t bhB = (OP2_FB_LAYER_B_ROWS < bh) ?
+			    OP2_FB_LAYER_B_ROWS : bh;
+
+			(void)op2_gpu8916_draw_band_page(op2_fb_last_shown_id, 64,
+			    bw, bhB, 1U);
+		}
 		if (tgt != NULL) {
 			nzAfter = op2_fb_sample_nz(tgt, 0x7fffffffu);
 			IOLog("OP2 FB: b590 after: nz %u/%u content x %u..%u "
