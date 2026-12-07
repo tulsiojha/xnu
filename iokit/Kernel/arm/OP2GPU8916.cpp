@@ -11964,7 +11964,72 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 *     written per-draw at all -- they are base state, and
 			 *     the write itself is what the VPC chokes on.
 			 */
-			const uint32_t vsOut = 0x00000600U;  /* r0.xy, regid 0 */
+			/*
+			 * b629 -- EXPORT r1 INSTEAD OF r0. THE FIRST TIME THIS
+			 * HAS BEEN ASKED WITH A CONSISTENT DECLARATION.
+			 *
+			 * b628 closed the last value in the set: TOTALVSOUTVAR 2
+			 * was written (the log says PARAM 0x0020fc00) and the
+			 * declaring draw wedged at the identical submission --
+			 * start 8002, w 173, RPTR 8175, fences 3/4. So:
+			 *
+			 *   b623  producer's four registers   -> not the wedge
+			 *   b627  consumer's count            -> not the wedge
+			 *   b628  TOTALVSOUTVAR 0/1/2         -> not the wedge
+			 *
+			 * Read all seven wedges by VALUE and the invariant is not
+			 * a number at all. It is a BINARY: every build that
+			 * declares any varying hangs, and every build that
+			 * declares none draws. stride 2 with ATTR 0 (b610/b611)
+			 * hangs; ATTR 1 with stride 0 (b616/b617) hangs; the full
+			 * consistent set (b623/b627/b628) hangs; everything zero
+			 * (b614 and before) draws. No value theory survives that.
+			 *
+			 * What is left is the EXPORT -- whether the VS can hand
+			 * the VPC a register at all. And the export has been
+			 * tested exactly once, at A_REGID 4, in b609/b610, when
+			 * the declaration around it was BROKEN: TOTALATTR 0,
+			 * PACK 0, stride 2 or 0. It wedged, and that reading was
+			 * filed as "r1 and r2 are never written by an
+			 * instruction, so the VPC has nothing to interpolate".
+			 *
+			 * That reasoning has a hole. `kIr3FetchVertex` does not
+			 * write r1 -- the VERTEX FETCHER does, from
+			 * VFD_DECODE(0).REGID = regid(1,0) = 4. r1 holds the
+			 * fetched attribute, per vertex, and it is never
+			 * overwritten. It is the one register in the file that
+			 * carries real per-vertex data and is NOT the clip
+			 * position.
+			 *
+			 * So the hypothesis this boot tests, in one field: r0 is
+			 * the POSITION -- declared to the VPC through
+			 * SP_VS_PARAM.POSREGID 0 -- and a VPC asked to consume
+			 * the position register a second time as an attribute has
+			 * nothing it can give. b611's own note reached for this
+			 * and then tested r0 instead, on the grounds that r1 is
+			 * unwritten. It is written, by the fetcher.
+			 *
+			 * ONE IMMEDIATE: A_REGID 0 -> 4. 0x600 -> 0x604. A_HALF
+			 * stays 0, A_COMPMASK stays 3 (x and y), B stays 0. The
+			 * register set, the call count and the frame are b628's
+			 * byte for byte.
+			 *
+			 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+			 *   b629 DRAWS and the declaring draw retires -> THE
+			 *     POSITION REGISTER CANNOT DOUBLE AS A VARYING
+			 *     SOURCE. The declaration was never the fault; the
+			 *     export was, and it was invisible because the only
+			 *     register ever exported was the one the VPC had
+			 *     already claimed. The FS would then read r1.xy = the
+			 *     fetched attribute, which is a real per-vertex value
+			 *     and the first thing in this port that can ramp.
+			 *   b629 WEDGES identically -> the export register is
+			 *     irrelevant, the VPC cannot produce ANY declared
+			 *     attribute, and the fault is below the declaration:
+			 *     VPC_ATTR's LMSIZE/THRDASSIGN, or placement. That is
+			 *     b611's fallback and it becomes the next rung.
+			 */
+			const uint32_t vsOut = 0x00000604U;  /* r1.xy, regid 4 */
 			/*
 			 * b614 -- PARAM AT THE BASE STATE'S OWN VALUE.
 			 *
@@ -12056,7 +12121,63 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * can give it. Values remain the only axis: the call
 			 * count, the register set and the frame are b614's.
 			 */
-			const uint32_t vsParam = 0x0010FC00U; /* 1 varying, PSIZE 0xFC */
+			/*
+			 * b628 -- TOTALVSOUTVAR 1 -> 2, AND IT IS THE ONLY FIELD
+			 * THAT HAS NEVER MOVED.
+			 *
+			 * Read the wedge table above by VALUE instead of by build
+			 * and one column is perfectly correlated:
+			 *
+			 *   b610  stride 2, ATTR 0, PACK 0,      VSOUTVAR 1  -> wedge
+			 *   b611  stride 2, ATTR 0, PACK 0,      VSOUTVAR 1  -> wedge
+			 *   b614  stride 0, ATTR 0, PACK 0,      VSOUTVAR 0  -> DREW
+			 *   b615  stride 0, ATTR 0, PACK 0,      VSOUTVAR 1  -> wedge
+			 *   b616  stride 0, ATTR 1, PACK 0x10100,VSOUTVAR 1  -> wedge
+			 *   b617  stride 0, ATTR 1, PACK 0x10100,VSOUTVAR 1  -> wedge
+			 *   b623  stride 2, ATTR 2, PACK 0x20200,VSOUTVAR 1  -> wedge
+			 *   b627  b623 + INITIALOUTSTANDING 2,   VSOUTVAR 1  -> wedge
+			 *
+			 * Every wedge has TOTALVSOUTVAR 1. Every boot has 0. Seven
+			 * builds, and the field has been varied exactly ONCE --
+			 * between 0 and 1, in b615, with everything else at zero.
+			 * b616-b627 then held it at 1 while varying every other
+			 * register in the declaration, which is why they all look
+			 * like the same stall: they ARE the same value.
+			 *
+			 * AND THE BUILD CONTRADICTS ITSELF. The b623 comment ten
+			 * lines above derives this number from the reference --
+			 * "total_in = 2 components, align(2,4)/4 = 1, floored to 2"
+			 * -- and then writes 1. Either the arithmetic is right and
+			 * the immediate is wrong, or the arithmetic is wrong. That
+			 * question has never been asked of the hardware.
+			 *
+			 * THE UNITS OBJECTION, STATED BEFORE THE FLASH. §7.167
+			 * argued 1 was right because fd3 passes `fp->varying_in`
+			 * to TOTALVSOUTVAR and `fp->total_in` to the other three,
+			 * so the two are slots and components -- one slot, two
+			 * components. That reading is coherent and may be correct.
+			 * It has one weakness: `varying_in` is not in any vendored
+			 * file. fd3_context.c is not in ref/, so the units are
+			 * INFERRED from the fact that two variables exist, not
+			 * READ. A parameter whose value is inferred from the shape
+			 * of an API is a guess wearing a derivation's clothes.
+			 *
+			 * So this boot settles it the only way it can be settled:
+			 *   b628 DRAWS and the band's draws retire -> TOTALVSOUTVAR
+			 *     must equal the COMPONENT count, b615's isolation of
+			 *     it was a real effect measured at the wrong value, and
+			 *     the declaration is consistent for the first time.
+			 *   b628 WEDGES identically -> TOTALVSOUTVAR is not the
+			 *     wedge at ANY value (0, 1 and 2 all stall once the
+			 *     declaration is real), the slots-vs-components
+			 *     reading was right, and the field axis is closed for
+			 *     the second and last time.
+			 *
+			 * ONE IMMEDIATE, and that is deliberate: b608-b612 were
+			 * all immediate-only and all booted. The call count, the
+			 * register set and the frame are b627's byte for byte.
+			 */
+			const uint32_t vsParam = 0x0020FC00U; /* 2 comps, PSIZE 0xFC */
 
 			/*
 			 * b614 -- THE FOUR WRITES ARE BACK, AT b612's SHAPE.
@@ -20477,10 +20598,9 @@ OP2GPU8916::start(IOService *provider)
 	 * same state -- the state line below is b623's, unchanged, because the
 	 * varying set is unchanged.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b627 FS-RECEIVER -- the varying set is b623's, "
-	    "unchanged, and SP_FS_CTRL_REG1 now carries INITIALOUTSTANDING %u; "
-	    "the declaration gets a receiving half for the first time\n",
-	    (unsigned)A306_D4_VAR_NCOMP);
+	IOLog("OP2 GPU8916 F4b-2b: b629 EXPORT-R1 -- the declaration is b628's "
+	    "byte for byte except SP_VS_OUT[0], which names r1 (the fetched "
+	    "attribute) instead of r0 (the clip position the VPC already owns)\n");
 
 	fGCC = (volatile uint32_t *)ml_io_map(GCC_OXILI_PHYS, GCC_OXILI_SIZE);
 	fBimc = (volatile uint32_t *)ml_io_map(GCC_BIMC_PHYS, GCC_BIMC_SIZE);
