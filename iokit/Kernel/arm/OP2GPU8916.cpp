@@ -3283,10 +3283,233 @@ struct op2_fs_prog {
 	const uint32_t *prog;
 	uint32_t expect;
 };
+/*
+ * b618 -- THE SAME PROGRAM READING l[0] INSTEAD OF l[8], AND IT IS ONE DWORD.
+ *
+ * §7.154's question, and it is the cheap one: the position is interpolated on
+ * EVERY draw, with TOTALVSOUTVAR 0, and the band already draws a flat colour
+ * from it. This driver's own convention says where it lives -- SP_VS_VPC_DST is
+ * written as `loc + 8` because the slots are "after r0 0..3 and clip 4..7" --
+ * so l[0..3] should already hold the interpolated position in the fragment
+ * stage's local memory. If it does, the fragment stage can get a per-pixel
+ * coordinate WITHOUT DECLARING A VARIING, which is the thing that has wedged
+ * the pipe in every build from b605 to b617.
+ *
+ * The encoding is `kIr3FsVarTex`'s first pair, `0x02C00010, 0xC7C20004`, which
+ * is `ldlv.f32 r1.xy, l[8], 2`: the local-memory offset is OFF, bits 1:13, and
+ * `(0x02C00010 >> 1) & 0x1fff` is 8. Setting OFF to 0 gives 0x02C00000 and
+ * every other dword in the program is byte-for-byte what it was -- same five
+ * instructions, same length registers, same shape. One immediate.
+ *
+ * WHAT IT PREDICTS. The control page is drawn by the same latched program, so
+ * its distinct-dword count is the witness: a constant program gives 1 distinct
+ * (b614/b615/b616/b617 all read 1), and a UV that varies across the draw gives
+ * many. More than one distinct dword means l[0] carries the pixel coordinate.
+ * One means it does not, and the varying is blocked by a destination (the VSC
+ * buffer fd3_gmem.c configures and this driver never writes), not by a mode.
+ *
+ * NOTE THE DELIBERATE OMISSION: nothing declares a varying here. That is the
+ * whole point -- this build tests whether the cheap route exists at all, on
+ * b614's known-good configuration, and it cannot wedge for the b615 reason
+ * because there is no declaration to wedge on.
+ */
+/*
+ * b619 -- THE TELLTALE. Four distinct immediates, one per channel.
+ *
+ * WHY b618's PROGRAM IS GONE. b618 put `ldlv r1.xy, l[0], 2` in this slot and
+ * the band's page read 0xff78ffff -- which is not what a sampler produces. The
+ * log says what that value is, in its own words: `b584 C arm 120 off 0 c0z
+ * 0x3ef10000 expect 0xff78ffff` prints the page byte the ARM CONSTANT predicts,
+ * and it predicted the band page exactly. So the band's fragment stage ran a
+ * program that writes c0.z into r0.z, and there is exactly one of those in the
+ * tree: kIr3FsProbe, written to the same page by the F5 arm block at
+ * op2_gpu8916_draw_arm's `wantProbe = true` (:22078), a constant left over from
+ * b582 where it was deliberately fixed and never restored.
+ *
+ * That is the same class as b604's `|| gOP2BandVar` term: a constant that was
+ * correct for one experiment and outlived it. b618 did not test `ldlv l[0]`;
+ * it tested kIr3FsProbe for the 37th time.
+ *
+ * SO THE NEXT QUESTION IS NOT ABOUT l[0], IT IS ABOUT THE WITNESS. Before any
+ * value can be attributed to a program, the boot has to show that the program's
+ * r0 reaches the page at all. A program whose output cannot be confused with
+ * anything else does that in one capture, and this one has FOUR independent
+ * bytes so a partial result still names its own cause:
+ *
+ *   mov r0.x, 0.25   byte0 = 0x40
+ *   mov r0.y, 0.50   byte1 = 0x80
+ *   mov r0.z, 0.75   byte2 = 0xbf
+ *   mov r0.w, 1.00   byte3 = 0xff
+ *
+ * PRE-REGISTERED, and each outcome names a different world:
+ *
+ *   0xffbf8040   all four bytes: the program ran from instruction 0 and its r0
+ *                reaches the page. The witness is ALIVE and b618's flat reading
+ *                was the probe, not l[0]. Next boot then reads l[0] again with
+ *                the probe out of the way.
+ *   0xffbf????   the high half only: the fetch enters at instruction 2, so
+ *                instructions 0 and 1 never execute. That is b546/b551's claim,
+ *                which b396 argues against; this boot separates them, and it
+ *                would mean every program this driver has written since b551
+ *                has been running its last three instructions.
+ *   0xff78ffff   unchanged: the program did not run, or r0 does not reach the
+ *                page. The witness is DEAD by a value no sampler and no
+ *                constant can produce, and it must be fixed before another
+ *                question is asked.
+ *
+ * All four floats are exact in binary and each maps to a byte that rounds
+ * cleanly (0.25 -> 63.75, 0.5 -> 127.5, 0.75 -> 191.25, 1.0 -> 255), so the
+ * prediction is arithmetic and not an approximation. 0xffbf8040 has never
+ * appeared in any capture this project holds -- checked, not assumed.
+ *
+ * The length is unchanged at five instructions, so no length or offset register
+ * moves: the dwords are the only variable, which is the b514 property that has
+ * made every program experiment in this series attributable.
+ */
+static const uint32_t kIr3FsTelltale[10] = {
+	0x3e800000U, 0x20444000U,   /* mov.f32f32 r0.x, 0.25   byte0 = 0x40 */
+	0x3f000000U, 0x20444001U,   /* mov.f32f32 r0.y, 0.50   byte1 = 0x80 */
+	0x3f400000U, 0x20444002U,   /* mov.f32f32 r0.z, 0.75   byte2 = 0xbf */
+	0x3f800000U, 0x20444003U,   /* mov.f32f32 r0.w, 1.00   byte3 = 0xff */
+	0x00000000U, 0x03000000U,   /* end                                   */
+};
+
+/*
+ * b622 -- THE l[0] SAMPLER, RESTORED. b618's program, unchanged, byte for byte:
+ * `ldlv r1.xy, l[0], 2` reads the FS's local memory at offset 0, the two `mul`s
+ * scale it by c0.x/c0.y (0.25/0.5, fixed in kFsConst), and `sam` fetches the
+ * texel at that UV.
+ *
+ * The instruction at issue is the first: OFF 0 reads l[0], and VPC_DST's `loc
+ * + 8` convention ("after r0 0..3 and clip 4..7") says l[0..3] should already
+ * hold the interpolated position on every draw, even with TOTALVSOUTVAR 0.
+ * This boot asks whether it does.
+ *
+ * Five instructions, ten dwords -- the same length as every program in this
+ * series, so no length or offset register moves and the program is the only
+ * variable (§7.141/7.144/7.150).
+ */
+static const uint32_t kIr3FsPosTex[10] = {
+	0x02C00000U, 0xC7C20004U,   /* ldlv.f32 r1.xy, l[0], 2               */
+	0x10000004U, 0x40C00004U,   /* mul.f32 r1.x, r1.x, c0.x              */
+	0x10010005U, 0x40C00005U,   /* mul.f32 r1.y, r1.y, c0.y              */
+	0x00000009U, 0xa0c01f00U,   /* sam.f32 r0.xyzw, r1.xy, s#0, t#0      */
+	0x00000000U, 0x03000000U,   /* end                                   */
+};
+
+/*
+ * b623 -- THE VARYING IS THE COLOUR. THE INSTRUMENT b622 SHOULD HAVE USED.
+ *
+ * WHY THE SAMPLER INSTRUMENT IS BLIND, AND THIS IS ARITHMETIC RATHER THAN A
+ * JUDGEMENT. kIr3FsPosTex builds its UV as `position * c0.x`, and kFsConst's
+ * c0.x is 0.25 (fixed, not 1/w -- the RULES file says a premise quoted from a
+ * comment is not a measurement, so read the array). The varying a vertex
+ * program can export here is r0.xy, which is the CLIP position: after the
+ * `mov r0.x, r1.x` pair it is in [-1, 1]. So the UV is in [-0.25, 0.25] and
+ * the texture's split is at u = 0.5. THE WALK CANNOT REACH THE SPLIT. Both
+ * worlds sample the white half, and "the varying is empty" and "the varying
+ * is the position" then differ by a few counts in B -- which is exactly the
+ * 3930/150/8/8 split b622 measured and could not read. That is §7.162a's
+ * loose end, and it is the b602 TRAP one register over: an instrument whose
+ * success and failure produce the same colour is not an instrument.
+ *
+ * SO THE VARYING IS WRITTEN STRAIGHT TO THE COLOUR REGISTER. No constant, no
+ * sampler, no threshold -- the value IS the output:
+ *
+ *     r0.x <- l[0].x   (B under BGRA)   the varying's x
+ *     r0.y <- l[0].y   (G)              the varying's y
+ *     r0.z <- 0.25     (R)              a CONSTANT MARKER, byte 0x40
+ *     r0.w <- 1.00     (A)              opaque
+ *
+ * and the two worlds are then different dwords, not different counts:
+ *
+ *     l[0] empty      0xff400000 exactly, one distinct dword, and the panel
+ *                     shows a flat dark-blue-black band (R = 0x40, B = G = 0)
+ *     l[0] the position   R is still 0x40 on every fragment -- the marker --
+ *                     while B and G SWEEP with x and y. Many distinct dwords,
+ *                     and the panel shows a two-axis gradient.
+ *
+ * The marker channel is what makes this a content test and not a count test:
+ * a count says "not uniform", and §7.162 already showed a count can be met by
+ * values that are not the thing under test. Here a value is a texel-free
+ * dword whose byte 2 must be 0x40, so "these are varying values" and "these
+ * are something else" are separated by a bit pattern rather than a number.
+ *
+ * EVERY DWORD IS COPIED FROM A MEASURED INSTRUCTION, NOT DERIVED FROM THE ISA.
+ * That is the rule the AOSP-mirror episode paid for. The four sources:
+ *
+ *   ldlv.f32 r0.xy, l[0], 2   kIr3FsPosTex[0..1] with the destination
+ *                             register byte 0x04 -> 0x00, i.e. r1 -> r0 and
+ *                             nothing else. That exact instruction ran in
+ *                             b622 and returned four distinct values, so the
+ *                             encoding is measured, not recalled.
+ *   mov.f32f32 r0.z, 0.25     kIr3FsTelltale[4..5], byte for byte -- the
+ *   mov.f32f32 r0.w, 1.00     instruction b621's panel turned ORANGE on.
+ *   mov.f32f32 r0.x, r0.x     kIr3FetchVertex[0..1] with the source register
+ *                             byte 0x04 -> 0x00. A self-move: it is the
+ *                             filler that keeps the program at five
+ *                             instructions without changing a single value,
+ *                             because A306_INSTRLEN feeds SP_VS/FS_LENGTH_REG
+ *                             and a length change is a different experiment.
+ *
+ * The filler is placed AFTER the ldlv so it cannot disturb r0.xy.
+ */
+static const uint32_t kIr3FsVarCol[10] = {
+	0x02C00000U, 0xC7C20000U,   /* ldlv.f32 r0.xy, l[0], 2               */
+	0x3e800000U, 0x20444002U,   /* mov.f32f32 r0.z, 0.25   R = 0x40      */
+	0x3f800000U, 0x20444003U,   /* mov.f32f32 r0.w, 1.00   A = 0xff      */
+	0x00000000U, 0x20044000U,   /* mov.f32f32 r0.x, r0.x   (filler)      */
+	0x00000000U, 0x03000000U,   /* end                                   */
+};
+
 static const struct op2_fs_prog kOp2FsProgs[] = {
 	{ "ca_uber_fragment_lp0_cp0_fo0", kIr3MovOne,     0xffffffffU },
-	{ "ca_uber_fragment_lp0_cp0_fo1", kIr3MovHalf,    0x80808080U },
+	/*
+	 * b623 -- fo1 IS NOW kIr3FsVarCol, AND THE SAMPLER IS RETIRED AS AN
+	 * INSTRUMENT. The b622 text below is kept because it is the record of
+	 * why the sampler question was asked; it is superseded because its UV
+	 * walk cannot reach the texture's split (kIr3FsVarCol's header has the
+	 * arithmetic). The varying is now written straight to the colour.
+	 *
+	 * b622 -- fo1 goes back to the l[0] SAMPLER, and it is the first time the
+	 * question it asks can be answered.
+	 *
+	 * b618 put this same program here and read 0xff78ffff, which was taken to
+	 * mean "l[0] is empty". It did not: the F5 block wrote kIr3FsProbe over
+	 * this page on the first arm draw, so the program never ran (§7.159). A
+	 * flat reading is evidence only once the program under test is the program
+	 * that executes, and b621 established that (§7.161).
+	 *
+	 * WHAT MAKES THIS ROUND MEASURABLE. kFsConst's c0.xy is 0.25/0.5, NOT
+	 * 1/w -- so UV = position * 0.25, and across the 64-pixel readback box the
+	 * UV sweeps 0..15.75, i.e. across sixteen texels of a texture that b565
+	 * measured to have a boundary. Therefore:
+	 *
+	 *   l[0] empty      UV is (0,0) for every fragment -> ONE texel ->
+	 *                   control histogram reads 1 distinct, 0x8000ff00
+	 *   l[0] live       UV varies across the box -> several texels ->
+	 *                   control histogram reads MORE THAN ONE distinct
+	 *
+	 * And the instrument has a positive control from the immediately preceding
+	 * boot: b621's constant program read exactly `1 distinct -- 0xffbf8040
+	 * x4096`. So a 1 here is a measurement and not a dead pipe.
+	 *
+	 * `expect` is 0 because a sampler has no single output. The criterion is
+	 * the distinct-dword count, not this field.
+	 *
+	 * b623 KEEPS `expect` AT 0 FOR THE SAME REASON AND CHANGES THE CRITERION
+	 * AGAIN: kIr3FsVarCol's output is the varying, which is a ramp and not a
+	 * single dword. The criterion is now the CONTENT -- every dword must carry
+	 * R = 0x40 -- plus the distinct count, in that order. A count alone is what
+	 * §7.162 showed can be met by values that are not the thing under test.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo1", kIr3FsVarCol,   0x00000000U },
 	{ "ca_uber_fragment_lp0_cp0_fo2", kIr3MovQuarter, 0x40404040U },
+	/*
+	 * The telltale stays in the table so the previous round's witness remains
+	 * available without re-deriving it. Nothing selects this name this boot.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo3", kIr3FsTelltale, 0xffbf8040U },
 };
 #define OP2_FS_PROG_COUNT (sizeof(kOp2FsProgs) / sizeof(kOp2FsProgs[0]))
 /* Which entry drawPrepare() places at the FS offset. 0 is the old behaviour. */
@@ -4176,6 +4399,8 @@ static const uint32_t kIr3FsVarTex[10] = {
 	0x00000000U, 0x03000000U,   /* end                                   */
 };
 
+
+
 /*
  * b555 -- COUNT THE ARM DRAWS AND DECIDE WHEN TO MOVE THE ADDRESS.
  *
@@ -4258,7 +4483,27 @@ op2_c3_fs_arm_tick(void)
 			}
 			return;
 		}
-		memcpy(gOP2ShaderFsVirt, kIr3SamTex, A306_INSTRLEN * 8U);
+		/*
+		 * b621 -- THE PAYLOAD WAS THE ONLY THING WRONG.
+		 *
+		 * b620 removed the probe write (§7.159) and the page came back as
+		 * 0x8000ff00 -- A306_TEX_A_HALF_DW, "green, alpha 0x80", page A's
+		 * texel -- because THIS write, at arm draw 1, had already replaced
+		 * the declared program at arm draw 2's expense. There have been two
+		 * unconditional writers to this page since b574, and the page has
+		 * been one of THEM, never the declaration.
+		 *
+		 * The block must not be deleted: it is what sets gOP2FsCacheInv,
+		 * gOP2FsRewrite and gOP2FsFlipPending, the re-arm of §7.106 without
+		 * which a rewritten page is never re-fetched. The PROTOCOL is
+		 * needed; only the PAYLOAD was wrong. So it now writes the program
+		 * the plugin declared, and the re-arm runs over that.
+		 *
+		 * One expression. No call added or removed, no condition
+		 * restructured -- the b608-b612 class that boots.
+		 */
+		memcpy(gOP2ShaderFsVirt, kOp2FsProgs[gOP2FsProg].prog,
+		    A306_INSTRLEN * 8U);
 		op2_flush_dcache((vm_offset_t)gOP2ShaderFsVirt, PAGE_SIZE);
 		gOP2FsTex = true;
 		gOP2FsCacheInv = true;
@@ -4274,10 +4519,10 @@ op2_c3_fs_arm_tick(void)
 		 */
 		gOP2TexB = true;
 		IOLog("OP2 GPU8916 F4b-2b: b578 FS SAMPLER at arm draw %u: page "
-		    "0x%08x <- kIr3SamTex, slot 14 mip[0] <- page B 0x%08x. "
-		    "From arm 2 the frame is a PAIR of arms: odd arms draw "
-		    "page B over the whole box, even arms composite page A on "
-		    "the left half\n",
+		    "0x%08x <- the DECLARED program (b621), slot 14 mip[0] <- "
+		    "page B 0x%08x. From arm 2 the frame is a PAIR of arms: "
+		    "odd arms draw page B over the whole box, even arms "
+		    "composite page A on the left half\n",
 		    (unsigned)gOP2ArmN, (unsigned)gOP2ShaderFsPhys,
 		    (unsigned)gOP2C3TexBPhys);
 		return;
@@ -5413,6 +5658,22 @@ static uint32_t gOP2BandClipW;
  * why the band's ordinary draw is still bit-identical to b596's.
  */
 static uint32_t gOP2BandVar;
+/*
+ * b618 -- THE BAND'S OWN TEXTURE-STATE FLAG.
+ *
+ * The band's sampler state is emitted under `gOP2FsTex`, which is the
+ * SWEEP's flag, with b603's `|| gOP2BandVar` term disabled for the b604
+ * bisect and never restored -- because every build since wedged before
+ * it could matter. b618 needs it: the band's fragment program now ends
+ * in `sam` and layer B declares nothing, so `gOP2BandVar` is 0 and the
+ * band would fetch from an unbound texture, which the b603 comment warns
+ * is "a fault or a garbage texel" and either would be misread as "the
+ * coordinate did not arrive".
+ *
+ * It is set and cleared in the band entry point, not in drawSurface(), so
+ * it cannot leak the way b590's scissor did.
+ */
+static uint32_t gOP2BandTex;
 
 static uint32_t
 op2_c3_vb_quad(uint32_t *vb)
@@ -9755,6 +10016,39 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_D4_ZERO_F          0x00000000U   /* 0.0f */
 #define A306_D4_FBDIM           (A306_TGT_W | (A306_TGT_H << 14))
 #define A306_D4_VPC_ATTR        ((1U << 12) | (1U << 28))  /* THRDASSIGN, LMSIZE */
+
+/*
+ * b623 -- THE VARYING'S COMPONENT COUNT, AND WHY IT IS 2 RATHER THAN 1.
+ *
+ * This one number is written into three registers that the reference sets from
+ * a single variable, and getting its UNIT wrong is what six boots have been
+ * paying for. fd3_program.c:462-467 writes
+ *
+ *     VPC_ATTR  TOTALATTR       fp->total_in
+ *     VPC_PACK  NUMFPNONPOSVAR  fp->total_in
+ *               NUMNONPOSVSVAR  fp->total_in
+ *
+ * and fd3_emit.c:616 fixes the unit of `total_in` without ambiguity, because
+ * it divides it by four to get a stride measured in vec4s:
+ *
+ *     uint32_t stride_in_vpc = align(fp->total_in, 4) / 4;
+ *
+ * So total_in is in COMPONENTS, not in varyings and not in vec4 slots. The
+ * varying this driver exports is r0.xy -- SP_VS_OUT[0] A_COMPMASK 3 -- which
+ * is TWO components, so every one of those fields is 2.
+ *
+ * b616 wrote 1 and b617 wrote 1, on the reading that "one varying" is one.
+ * That is the third instance of the b614 mistake in this file: a packed
+ * register is not one field, and a count is not in the units it looks like.
+ * The count being 1 while the export delivers 2 is an interpolator asked for
+ * one component and handed two, which is the same shape of disagreement as
+ * b350's INITIALOUTSTANDING 0 against VFD_CONTROL_0 saying 1.
+ *
+ * A306_D4_VAR_NCOMP is stated once here and used three times for the same
+ * reason the two VS/PARAM counts were derived from one define at b428: two
+ * numbers that must agree should not be typed twice.
+ */
+#define A306_D4_VAR_NCOMP       2U  /* r0.xy: A_COMPMASK 3 */
 #define A306_D4_BIN_WIDTH       (((A306_TGT_W >> 5) & 0xffU) << 4)
 /*
  * Where the pixel lands. kVsConst puts the vertex at NDC (-31/32, -31/32),
@@ -11000,9 +11294,120 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * step 2 -- see A306_D4_PRIMVTX_FD3.
 	 */
 	{
-		const uint32_t vpc[2] = { A306_D4_VPC_ATTR, 0U };
+		/*
+		 * b616 -- THE VPC IS TOLD THE VARYING EXISTS.
+		 *
+		 * b614 (TOTALVSOUTVAR 0) drew 14 of 14; b615 (TOTALVSOUTVAR
+		 * 1, everything else identical) wedged. So the SP declaring
+		 * one varying is exactly what stalls the pipe -- and until
+		 * now the VPC was told the opposite:
+		 *
+		 *   VPC_ATTR 0x2280  TOTALATTR bits 0:8 = 0
+		 *   VPC_PACK 0x2281  NUMFPNONPOSVAR bits 8:15  = 0
+		 *                    NUMNONPOSVSVAR bits 16:23 = 0
+		 *
+		 * This write is `{ A306_D4_VPC_ATTR, 0U }`, i.e. the second
+		 * dword -- VPC_PACK -- is ZERO, and a3xx.xml:1224-1230 says
+		 * its two fields are "always seem to be set to same as
+		 * TOTALATTR". The SP was being told "one varying out" while
+		 * the interpolator was told "no non-position varyings". A
+		 * VPC with no slot to interpolate into, asked to interpolate
+		 * one, is a wait -- which is the signature: no fault,
+		 * `fault 0 int0 0`, rptr frozen.
+		 *
+		 * The count is applied ONLY to the band draw, through a
+		 * ternary of the same shape as the `pv` select that every
+		 * build from b605 to b612 booted with. A global change would
+		 * tell the whole 120-arm sweep it has a varying it never
+		 * declares -- the mirror of the fault being fixed.
+		 *
+		 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+		 *   b616 BOOTS and the band's draws retire -> the VPC must be
+		 *     told the varying count, and the varying now exists end
+		 *     to end: declared in the SP, exported from r0,
+		 *     interpolated by the VPC. The export is r0, so the UV is
+		 *     the clip position -- check whether the band's colour
+		 *     VARIES ACROSS x.
+		 *   b616 WEDGES -> the count is not the whole story and the
+		 *     next place to look is VPC_VARYING_INTERP / PS_REPL,
+		 *     which this driver never writes and whose repl enum has
+		 *     no zero value.
+		 */
+		/*
+		 * b617 -- THE INTERPOLATOR'S MODE TABLES, WHICH THIS DRIVER
+		 * NEVER WROTE.
+		 *
+		 * fd3_program.c (the reference, now on disk) emits, in its
+		 * RENDER pass and not in its binning pass:
+		 *
+		 *   VPC_ATTR    TOTALATTR fp->total_in
+		 *   VPC_PACK    NUMFPNONPOSVAR/NUMNONPOSVSVAR fp->total_in
+		 *   VPC_VARYING_INTERP[0..3]   0x2282..0x2285
+		 *   VPC_VARYING_PS_REPL[0..3]  0x2286..0x2289
+		 *   SP_FS_FLAT_SHAD_MODE[0..1] 0x22e8/0x22e9
+		 *
+		 * The last three lines are the interpolator's per-component
+		 * mode table, and this driver writes NONE of them. b616
+		 * wrote TOTALATTR 1 and the pipe stalled, so the count alone
+		 * is not the contract; the table is the other half, and it
+		 * had never been written at all.
+		 *
+		 * THEY ARE CONTIGUOUS. 0x2280..0x2289 is one run --
+		 * ATTR, PACK, INTERP[0..3], PS_REPL[0..3] -- so this is a
+		 * LENGTH change on the packet that already exists, not a new
+		 * call. That distinction is load-bearing: b603/b606/b607
+		 * (code added) and b613 (calls removed) all panicked with
+		 * x0 0xfffffff007005490, and b608-b612 (immediates only)
+		 * all booted. The call count stays at one.
+		 *
+		 * The non-band path keeps count 2, so every other draw --
+		 * the whole 120-arm sweep -- emits byte-for-byte what it
+		 * emitted in b616. Only the band draw grows.
+		 *
+		 * THE VALUES, and they are all zero for this draw:
+		 *   INTERP  C0/C1 = SMOOTH (0) for the two components in
+		 *           compmask 3; C2..CF stay 0, which is SMOOTH.
+		 *           The a3xx_intp_mode enum's zero IS SMOOTH, so
+		 *           the reference produces zeros here too.
+		 *   PS_REPL all zero -- fd3 only sets it for a varying that
+		 *           feeds a point coordinate. (Its enum has no zero
+		 *           value, which is why "the enum is invalid" was a
+		 *           candidate; the reference says fd3 leaves it 0
+		 *           for an ordinary varying, so that candidate dies
+		 *           here rather than in a boot.)
+		 *
+		 * SO THIS IS NOT "WRITE THE RIGHT VALUES" -- IT IS "WRITE
+		 * THEM AT ALL". If the pipe runs, the mode table's reset
+		 * value was not zero and the VPC was interpolating through
+		 * garbage. If it stalls identically, the render-pass
+		 * configuration is now complete and the only difference
+		 * left from the reference is the BINNING PASS, which is
+		 * where the varying DATA is produced and which this driver
+		 * has never run.
+		 *
+		 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+		 *   b617 BOOTS and the band's draws retire -> the mode table
+		 *     had never been latched, the varying now exists end to
+		 *     end, and the control page's distinct-dword count says
+		 *     whether it INTERPOLATES (r0.xy is the clip position,
+		 *     so a working varying varies across x).
+		 *   b617 STALLS at the same draw -> the render-pass side is
+		 *     complete. The varying is then blocked by the missing
+		 *     binning pass, not by a register, and that is the next
+		 *     rung -- a structural one.
+		 */
+		const uint32_t vpc[10] = {
+			A306_D4_VPC_ATTR |
+			    ((gOP2BandVar != 0U) ? A306_D4_VAR_NCOMP : 0U),
+			(gOP2BandVar != 0U)
+			    ? ((A306_D4_VAR_NCOMP << 8) |
+			       (A306_D4_VAR_NCOMP << 16)) : 0U,
+			0U, 0U, 0U, 0U,   /* VPC_VARYING_INTERP[0..3]  */
+			0U, 0U, 0U, 0U,   /* VPC_VARYING_PS_REPL[0..3] */
+		};
 
-		w = op2_c3_type0(ring, w, A3XX_VPC_ATTR_DW, vpc, 2);
+		w = op2_c3_type0(ring, w, A3XX_VPC_ATTR_DW, vpc,
+		    (gOP2BandVar != 0U) ? 10U : 2U);
 	}
 
 	/*
@@ -11259,7 +11664,9 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 
 		IOLog("OP2 GPU8916 C3Y: step %u VFD_INDEX_MAX=0x%08x "
 		    "PC_PRIM_VTX_CNTL=0x%08x\n", step, idxMax,
-		    (unsigned)A306_D4_PRIMVTX_FD3);
+		    (unsigned)((gOP2BandVar != 0U)
+		        ? A306_D4_PRIMVTX_FD3_VARYING
+		        : A306_D4_PRIMVTX_FD3));
 
 		w = op2_c3_type0(ring, w, A3XX_VFD_CONTROL_0, ctl, 2);
 		w = op2_c3_type0(ring, w, A3XX_VFD_INDEX_MIN, idx, 4);
@@ -11306,7 +11713,57 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * state rather than a second new one.
 		 */
 		{
-			const uint32_t pv = A306_D4_PRIMVTX_FD3;
+			/*
+			 * b623 -- THE STRIDE COMES BACK, AND IT COMES BACK WITH THE
+			 * COUNTS IT BELONGS TO.
+			 *
+			 * b612's answer was "STRIDE_IN_VPC being NONZERO is the
+			 * wedge", because b611 (export r0, four state words, stride
+			 * 2) wedged while b612 (export r0, four state words, stride
+			 * 0) booted. That reading was CORRECT about what it
+			 * measured and WRONG about what it concluded, because b612
+			 * also had TOTALATTR 0 and VPC_PACK 0: the interpolator was
+			 * told "no varying components" and the stride was the only
+			 * thing asking for any. The two were never varied together.
+			 *
+			 * THE SET HAS NEVER BEEN ASSEMBLED. Every wedge boot has
+			 * supplied one half of one configuration:
+			 *
+			 *   b610  stride 2, TOTALATTR 0, PACK 0        -> wedge
+			 *   b611  stride 2, TOTALATTR 0, PACK 0        -> wedge
+			 *   b615  stride 0, TOTALATTR 0, PACK 0        -> wedge
+			 *   b616  stride 0, TOTALATTR 1, PACK 0x10100  -> wedge
+			 *   b617  stride 0, TOTALATTR 1, PACK 0x10100  -> wedge
+			 *   b623  stride 2, TOTALATTR 2, PACK 0x20200  <- this boot
+			 *
+			 * fd3 emits all three from one function and one variable
+			 * (fd3_emit.c:616-619 and fd3_program.c:461-467), and the
+			 * two numbers are derived from each other: the stride is
+			 * `align(total_in,4)/4` floored at 2, and total_in is the
+			 * component count. A stride with no attributes, or
+			 * attributes with no stride, is not a smaller version of
+			 * the configuration -- it is a DIFFERENT, contradictory
+			 * one, which is why six boots wedged identically and none
+			 * of them localized the fault. This is the b614 lesson
+			 * running the other way: b614 changed two fields at once
+			 * and could not attribute; these boots changed one field
+			 * at a time out of a set that has no valid subset.
+			 *
+			 * THE VALUE IS THE REFERENCE'S ARITHMETIC, NOT A GUESS:
+			 * total_in = 2 components, align(2,4)/4 = 1, floored to 2
+			 * -- and a3xx.xml:1074 states the same rule in its own
+			 * words ("ALIGN(next_outloc - 8, 4) / 4 ... in cases where
+			 * you'd expect 1, the blob driver uses 2"). Two sources,
+			 * one number.
+			 *
+			 * It is applied to the band draw only, through the same
+			 * ternary shape b605-b612 booted with. A global change
+			 * would tell the 120-arm sweep it hands over varyings it
+			 * never declares -- the mirror of the fault being fixed.
+			 */
+			const uint32_t pv = (gOP2BandVar != 0U)
+			    ? A306_D4_PRIMVTX_FD3_VARYING
+			    : A306_D4_PRIMVTX_FD3;
 
 			w = op2_c3_type0(ring, w, 0x21ecU, &pv, 1);
 		}
@@ -11583,11 +12040,32 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			    &vpcDst, 1);
 			w = op2_c3_type0(ring, w,
 			    A3XX_SP_FS_FLAT_SHAD_MODE_0, &flat, 1);
-			IOLog("OP2 GPU8916 F4b-2b: b603 LINK VS_OUT0 0x%08x "
-			    "PARAM 0x%08x PRIMVTX 0x%x "
-			    "-- b615: TOTALVSOUTVAR 1, PSIZEREGID 0xFC\n",
+			/*
+			 * b623 -- THE LOG MUST PRINT THE VALUE THE EMITTER
+			 * WRITES, not the compile-time constant it used to be.
+			 * b612's line named A306_D4_PRIMVTX_FD3 unconditionally,
+			 * and with `pv` conditional that would be a rendered
+			 * number that is no longer a variable -- the `prog 0`
+			 * defect (§7.159) in the opposite direction: a line that
+			 * keeps printing the old value while the submission
+			 * carries a new one.
+			 *
+			 * VPC_ATTR and VPC_PACK are recomputed here from the same
+			 * two defines the emitter uses, so the line and the
+			 * submission cannot disagree even if the define changes.
+			 */
+			IOLog("OP2 GPU8916 F4b-2b: b623 SET COMPLETE VS_OUT0 0x%08x "
+			    "PARAM 0x%08x PRIMVTX 0x%x VPC_ATTR 0x%08x "
+			    "VPC_PACK 0x%08x ncomp %u -- stride, totalattr and pack "
+			    "are the reference's one set for the first time\n",
 			    (unsigned)vsOut, (unsigned)vsParam,
-			    (unsigned)A306_D4_PRIMVTX_FD3);
+			    (unsigned)((gOP2BandVar != 0U)
+			        ? A306_D4_PRIMVTX_FD3_VARYING
+			        : A306_D4_PRIMVTX_FD3),
+			    (unsigned)(A306_D4_VPC_ATTR | A306_D4_VAR_NCOMP),
+			    (unsigned)((A306_D4_VAR_NCOMP << 8) |
+			        (A306_D4_VAR_NCOMP << 16)),
+			    (unsigned)A306_D4_VAR_NCOMP);
 		}
 	}
 
@@ -12408,9 +12886,17 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * Fifteen dwords against a 1024-dword reservation (the stream is 138),
 	 * so the room arithmetic is unchanged.
 	 */
-	if (gOP2FsTex && gOP2ConstPhys != 0U) {   /* b604: b603's second
-						   * term (gOP2BandVar) is
-						   * disabled for the bisect */
+	/*
+	 * b618 -- THE BAND GETS ITS TEXTURE STATE BACK, ON ITS OWN FLAG.
+	 *
+	 * b604 disabled b603's second term (`|| gOP2BandVar`) to bisect the
+	 * wedge, and it was never restored because nothing after it reached
+	 * the fetch. The band's program ends in `sam` again, and with the
+	 * varying gone there is no `gOP2BandVar` to test, so the term becomes
+	 * `gOP2BandTex` -- set in the band entry point and cleared with it.
+	 * The condition's SHAPE is b604's, which booted; only the flag moves.
+	 */
+	if ((gOP2FsTex || gOP2BandTex != 0U) && gOP2ConstPhys != 0U) {
 		w = op2_c3_tex_state(ring, w, gOP2ConstPhys);
 	}
 
@@ -19823,6 +20309,15 @@ OP2GPU8916::start(IOService *provider)
 	    (fFlags & OP2_GPU_FLAG_IB) ? 1 : 0,
 	    (fFlags & OP2_GPU_FLAG_PIPE) ? 1 : 0);
 
+	/*
+	 * b621 -- the marker stays HERE, and for b618's reason: an identity line
+	 * that only prints when the experiment succeeds is not an identity check.
+	 * It is unconditional and comes up at init, before any draw.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b623 SET-COMPLETE -- stride 2, TOTALATTR 2 "
+	    "and PACK 2/2 are the reference's one set for the first time; the "
+	    "varying is written straight to the colour with R marked 0x40\n");
+
 	fGCC = (volatile uint32_t *)ml_io_map(GCC_OXILI_PHYS, GCC_OXILI_SIZE);
 	fBimc = (volatile uint32_t *)ml_io_map(GCC_BIMC_PHYS, GCC_BIMC_SIZE);
 	fGccTop = (volatile uint32_t *)ml_io_map(GCC_TOP_PHYS, GCC_TOP_SIZE);
@@ -21878,8 +22373,31 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 		 * the constant block. Both arms run the probe, so the one
 		 * write below happens once at the first arm and never again,
 		 * and the boot's only moving part is c0.z.
+		 *
+		 * b620 -- AND THAT CONSTANT WAS AN UNCONDITIONAL WRITER. b582
+		 * bought "the program cannot be the variable" with a write that
+		 * happens on the first arm draw of every boot, into the same page
+		 * the plugin's declared program goes to. b619 measured the cost
+		 * rather than arguing it:
+		 *
+		 *   b552 DEFERRED BIND ... prog 1 [ca_uber_fragment_lp0_cp0_fo1]
+		 *        page virt 0xfffffff003446000 phys 0x91b45000
+		 *   b579 PROG at arm draw 2: FS page 0x91b45000 <- kIr3FsProbe
+		 *
+		 * so the declared program was written, then overwritten, and the
+		 * band's page read the probe's own output (0xff78ffff) in both
+		 * b618 and b619. `gOP2C3Prog` is written in exactly one place --
+		 * this block (:22140) -- and never by the declare, so it is 0 at
+		 * the first arm draw, `wantProg` is 1, and the write always fires.
+		 *
+		 * The fix is not to write something else; it is to write NOTHING.
+		 * With `wantProbe` false, `wantProg` is 0, which EQUALS
+		 * `gOP2C3Prog` 0, so the guard below is false and the page keeps
+		 * whatever the declare put there. One immediate, no call added or
+		 * removed, no condition restructured -- the b608-b612 class that
+		 * boots, unlike the b603/b606/b607/b613 class that does not.
 		 */
-		const bool wantProbe = true;
+		const bool wantProbe = false;
 		const uint32_t wantProg = wantProbe ? 1U : 0U;
 
 		gOP2BlendOn = false;
@@ -22289,7 +22807,7 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 			    "prog %s box %u c0=0x%08x c%u=0x%08x c%u=0x%08x "
 			    "desc 0x%08x %s\n",
 			    (unsigned)gOP2ArmN,
-			    (gOP2C3Prog == 0U) ? "SAMPLE" : "PROBE",
+			    (gOP2C3Prog == 0U) ? "DECLARED" : "PROBE",
 			    box, r0[0], cA, r0[cA], cB, r0[cB],
 			    (unsigned)desc,
 			    (desc == want) ? "IDENTITY" : "DESC-MOVED");
@@ -22523,12 +23041,24 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * global over.
 	 */
 	gOP2BandVar = var;
+	/*
+	 * b619 -- the texture state stays ON, exactly as b618 had it, even though
+	 * the telltale does not sample. One variable per boot: the program's
+	 * dwords are the only difference from b618, so if the page moves it moved
+	 * because of them. Turning the texture state off would be a second change
+	 * and would make the packet length differ as well.
+	 */
+	gOP2BandTex = 1U;
+	IOLog("OP2 GPU8916 F4b-2b: b623 band %ux%u var %u -- the varying is "
+	    "written to the colour, so the criterion is the CONTENT: every "
+	    "dword must carry R 0x40, and empty is exactly 0xff400000\n",
+	    (unsigned)w, (unsigned)h, (unsigned)var);
 	if (var != 0U) {
-		IOLog("OP2 GPU8916 F4b-2b: b603 VAR %ux%u -- the FS reads the "
-		    "varying (ldlv l[8]) and scales it by 1/%ux1/%u, then "
-		    "samples; the page is white left of %u and black right\n",
-		    (unsigned)w, (unsigned)h, (unsigned)w, (unsigned)h,
-		    (unsigned)(w / 2U));
+		IOLog("OP2 GPU8916 F4b-2b: b623 VAR %ux%u -- the FS reads the "
+		    "varying (ldlv l[0]) and writes it STRAIGHT to the colour: "
+		    "B,G = the varying, R = 0x40 marker, A = 0xff. Empty reads "
+		    "0xff400000; a position reads a ramp carrying R 0x40\n",
+		    (unsigned)w, (unsigned)h);
 	}
 	if (tag != 0U || alpha != 0U) {
 		IOLog("OP2 GPU8916 F4b-2b: b601 DRAW %ux%u tag %u alpha 0x%08x "
@@ -22602,6 +23132,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		gOP2BandClipW = 0U;    /* b602: and the scissor */
 		gOP2C3ScissorW = 0U;
 		gOP2BandVar = 0U;      /* b603: and the varying */
+		gOP2BandTex = 0U;      /* b618: and the band's texture state */
 		gOP2BlendOn = false;
 		op2_gpu8916_draw_end();
 		IOLog("OP2 GPU8916 F4b-2b: b587 M3 surface %u box %u REFUSED by "
@@ -22616,6 +23147,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	gOP2BandClipW = 0U;        /* b602: and the scissor */
 	gOP2C3ScissorW = 0U;
 	gOP2BandVar = 0U;          /* b603: and the varying */
+	gOP2BandTex = 0U;          /* b618: and the band's texture state */
 	gOP2BlendOn = false;       /* b601: the blend goes with it */
 	op2_gpu8916_draw_end();
 	/*

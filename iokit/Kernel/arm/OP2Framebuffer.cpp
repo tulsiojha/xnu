@@ -304,6 +304,51 @@ static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
  * So layer A keeps the byte stream it had in b602 and is the control in the
  * same boot, and layer B differs from it in exactly one thing: `var`.
  */
+/*
+ * b618 -- LAYER B STOPS DECLARING A VARYING, WHICH IS THE WHOLE POINT.
+ *
+ * Every build from b605 to b617 declared one VS output varying and the pipe
+ * stalled at the draw that carried the declaration (§7.152: at THAT draw, not
+ * at the 306th). b617 closed the render-pass register set -- VPC_ATTR, PACK,
+ * VARYING_INTERP, PS_REPL, FLAT_SHAD, VPC_DST, VS_OUT -- against the reference
+ * and the stall did not move, so the varying is not blocked by a mode.
+ *
+ * This round asks the cheaper question instead of building the binning
+ * infrastructure: the position is interpolated on every draw with NO varying
+ * declared, so if l[0..3] holds it (which VPC_DST's `loc + 8` says it does),
+ * the fragment stage can have a per-pixel coordinate for free.
+ *
+ * So `var` goes to 0: no declaration, no wiring, b614's known-good
+ * configuration, and nothing to wedge on. The fragment program is the only
+ * variable and it reads l[0] instead of l[8].
+ */
+/*
+ * b623 -- BACK TO 1, AND THE b618 REASONING ABOVE IS THE ONE THAT HAS TO BE
+ * ANSWERED RATHER THAN REPEATED.
+ *
+ * b618's argument was: the position is interpolated on every draw with no
+ * varying declared, so l[0] may already hold it, and asking is cheaper than
+ * building the delivery. b622 ASKED, and the answer was no -- the page read
+ * 96% white with a few near-white dwords, which is a constant texel and not a
+ * coordinate. So the free coordinate does not exist, and the declaration has
+ * to be paid for.
+ *
+ * What b618 also established, and what makes this boot different from
+ * b605-b617, is that the render-pass register set was never the problem: b617
+ * closed it against the reference and the stall did not move. The three values
+ * that were NOT closed are the three this build closes -- and they were never
+ * closed TOGETHER (the table is in the b623 note at the PRIMVTX select in
+ * OP2GPU8916.cpp). Every earlier boot supplied a stride with no attributes, or
+ * attributes with no stride, and neither is a valid configuration.
+ *
+ * The fragment program changes with it, from the sampler to kIr3FsVarCol,
+ * because the sampler instrument cannot see the difference it is being asked
+ * about: UV = position * 0.25 and the texture splits at 0.5, so both worlds
+ * sample the white half. kIr3FsVarCol writes the varying straight to the
+ * colour and marks the red channel with a constant 0x40, so "empty" is the
+ * single dword 0xff400000 and "the position" is a two-axis ramp that still
+ * carries R = 0x40 on every fragment.
+ */
 #define OP2_FB_LAYER_B_VAR   1U
 /*
  * b592: THE DRAW IS REPEATED, BECAUSE THE CAPTURE IS THE FRAGILE PART.
