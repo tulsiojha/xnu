@@ -3454,8 +3454,51 @@ static const uint32_t kIr3FsPosTex[10] = {
  *
  * The filler is placed AFTER the ldlv so it cannot disturb r0.xy.
  */
+/*
+ * b625 -- THE SAME PROGRAM READING l[8] INSTEAD OF l[0], AND IT IS ONE DWORD.
+ *
+ * §7.164 measured that l[0] is constant within a draw and different between
+ * draws, which reads as "the VPC does not interpolate". That reading has a
+ * precondition nobody has tested: that l[0] IS the varying space. The driver's
+ * own convention says it is not.
+ *
+ *   SP_VS_VPC_DST[0] is written as 8, with this file's comment on it:
+ *   "r0 is 0..3, the clip position is 4..7, so the first varying slot is 8.
+ *   The fragment stage's `ldlv ... l[8]` reads exactly this location."
+ *
+ * So the declared varying lands at l[8]. Every boot from b618 to b624 read
+ * l[0] -- b618 changed the offset from 8 to 0 deliberately, calling l[0] "the
+ * cheap route", and its note ("l[0..3] should already hold the interpolated
+ * position") was a hypothesis, never a measurement.
+ *
+ * A per-draw constant that differs between draws is EXACTLY what the vertex
+ * stage's register file would look like if l[0] were a snapshot taken once per
+ * draw. So the two readings are separated by one immediate:
+ *
+ *   OFF is bits 1:13 (0x02C00010 >> 1 & 0x1fff == 8), so 0x02C00000 -> 0x02C00010
+ *   is l[0] -> l[8] and every other dword of the program is byte for byte what
+ *   it was: same five instructions, same length, same registers.
+ *
+ * WHAT EACH OUTCOME MEANS, WRITTEN BEFORE THE FLASH:
+ *
+ *   l[8] RAMPS            the varying was always interpolated and the last
+ *                         seven boots were reading the wrong address. M6.1
+ *                         becomes the UV scale, then M6.2's descriptor.
+ *   l[8] FLAT, NON-EMPTY  the value is per-draw at the declared slot too, so
+ *                         the interpolator conclusion stands at the address
+ *                         the declaration names.
+ *   l[8] == 0xff400000    slot 8 is EMPTY without a declaration. Then the
+ *                         varying needs the declaration, and the declaration
+ *                         wedges the pipe (b623) -- which makes the gap
+ *                         structural rather than a register.
+ *
+ * This is the b602 trap in its general form: an instrument can report
+ * faithfully about a subject that is not the one under test, and the only way
+ * to tell is to move the instrument to the address the machine's own
+ * documentation names.
+ */
 static const uint32_t kIr3FsVarCol[10] = {
-	0x02C00000U, 0xC7C20000U,   /* ldlv.f32 r0.xy, l[0], 2               */
+	0x02C00010U, 0xC7C20000U,   /* ldlv.f32 r0.xy, l[8], 2   (b625)      */
 	0x3e800000U, 0x20444002U,   /* mov.f32f32 r0.z, 0.25   R = 0x40      */
 	0x3f800000U, 0x20444003U,   /* mov.f32f32 r0.w, 1.00   A = 0xff      */
 	0x00000000U, 0x20044000U,   /* mov.f32f32 r0.x, r0.x   (filler)      */
@@ -20325,9 +20368,9 @@ OP2GPU8916::start(IOService *provider)
 	 * same state -- the state line below is b623's, unchanged, because the
 	 * varying set is unchanged.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b624 COLUMN-PROBE -- the varying set is "
-	    "b623's (stride 2, TOTALATTR 2, PACK 2/2); the band probe now prints "
-	    "left/mid/right dwords per row\n");
+	IOLog("OP2 GPU8916 F4b-2b: b625 SLOT-8 -- the varying set is b623's and "
+	    "the band probe still prints three columns; the FS reads l[8], the "
+	    "slot SP_VS_VPC_DST names\n");
 
 	fGCC = (volatile uint32_t *)ml_io_map(GCC_OXILI_PHYS, GCC_OXILI_SIZE);
 	fBimc = (volatile uint32_t *)ml_io_map(GCC_BIMC_PHYS, GCC_BIMC_SIZE);
