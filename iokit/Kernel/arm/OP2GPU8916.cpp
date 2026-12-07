@@ -20368,9 +20368,9 @@ OP2GPU8916::start(IOService *provider)
 	 * same state -- the state line below is b623's, unchanged, because the
 	 * varying set is unchanged.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b625 SLOT-8 -- the varying set is b623's and "
-	    "the band probe still prints three columns; the FS reads l[8], the "
-	    "slot SP_VS_VPC_DST names\n");
+	IOLog("OP2 GPU8916 F4b-2b: b626 CTRL-COLUMNS -- the varying set is b623's "
+	    "and the FS reads l[8]; the control histogram now carries row0 and "
+	    "rowmid left/mid/right\n");
 
 	fGCC = (volatile uint32_t *)ml_io_map(GCC_OXILI_PHYS, GCC_OXILI_SIZE);
 	fBimc = (volatile uint32_t *)ml_io_map(GCC_BIMC_PHYS, GCC_BIMC_SIZE);
@@ -21972,11 +21972,45 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 				ho++;
 			}
 		}
+		/*
+		 * b626 -- THREE COLUMNS OF THE POPULATION THAT HAS VALUES.
+		 *
+		 * §7.165's differential: in one boot, with the SAME program, this
+		 * 64x64 control draw produces four distinct dwords and the band
+		 * produces one. The program is not the difference, the draw is.
+		 * But a distinct COUNT cannot say whether those four values form a
+		 * ramp across the box or a bimodal pattern -- and that is the
+		 * question that decides whether the interpolator works at all.
+		 *
+		 * gOP2DrawBox is compacted row-major by op2_draw_gather, `box`
+		 * dwords per row, so column x of row r is gOP2DrawBox[r*box + x].
+		 * Left, middle and right of row 0, and of the middle row. A ramp
+		 * gives six values that differ along each row; a bimodal pattern
+		 * gives the same value at all three columns.
+		 *
+		 * This EXTENDS the existing IOLog instead of adding one: the call
+		 * count on this path is part of what b603-b613 established must not
+		 * change, and a print with more arguments is still one call.
+		 */
+		uint32_t c0 = 0U, cm = 0U, c1 = 0U, d0 = 0U, dm = 0U, d1 = 0U;
+		if (box >= 2U) {
+			const uint32_t mb = box / 2U;
+			const uint32_t lb = box - 1U;
+
+			c0 = gOP2DrawBox[0];
+			cm = gOP2DrawBox[mb];
+			c1 = gOP2DrawBox[lb];
+			d0 = gOP2DrawBox[(uint64_t)mb * box];
+			dm = gOP2DrawBox[(uint64_t)mb * box + mb];
+			d1 = gOP2DrawBox[(uint64_t)mb * box + lb];
+		}
 		IOLog("OP2 GPU8916 F4b: %s histogram: %u distinct in %u changed "
 		    "dwords -- 0x%08x x%u 0x%08x x%u 0x%08x x%u 0x%08x x%u "
-		    "other %u\n",
+		    "other %u r0 0x%08x 0x%08x 0x%08x rm 0x%08x 0x%08x "
+		    "0x%08x\n",
 		    what, hn, seen,
-		    hv[0], hc[0], hv[1], hc[1], hv[2], hc[2], hv[3], hc[3], ho);
+		    hv[0], hc[0], hv[1], hc[1], hv[2], hc[2], hv[3], hc[3], ho,
+		    c0, cm, c1, d0, dm, d1);
 	}
 	/*
 	 * The bounding box is reported in the GRID THE RB WRITES IN -- 64 dwords
