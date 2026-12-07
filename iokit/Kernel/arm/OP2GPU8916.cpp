@@ -12084,6 +12084,115 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			w = op2_c3_type0(ring, w,
 			    A3XX_SP_FS_FLAT_SHAD_MODE_0, &flat, 1);
 			/*
+			 * b627 -- THE DECLARATION'S RECEIVING HALF, WHICH THIS
+			 * DRIVER HAS NEVER WRITTEN.
+			 *
+			 * Six boots have now supplied every register on the
+			 * PRODUCING side of a varying -- the VS export
+			 * (SP_VS_OUT), the destination (SP_VS_VPC_DST), the
+			 * count (SP_VS_PARAM), the attribute total
+			 * (VPC_ATTR.TOTALATTR), the pack (VPC_PACK), the
+			 * stride (PC_PRIM_VTX_CNTL), and the mode tables
+			 * (VPC_VARYING_INTERP / PS_REPL / SP_FS_FLAT_SHAD).
+			 * b623 assembled all of them at the reference's values
+			 * and the pipe still parks with `busy VPC,SP,HLSQ`,
+			 * `fault 0`, at CP_WAIT_FOR_IDLE. A wait, never a
+			 * rejection.
+			 *
+			 * The reference's declaration is not all on the VPC.
+			 * fd3_program.c:353-356 writes ONE MORE FIELD from the
+			 * same variable:
+			 *
+			 *   A3XX_SP_FS_CTRL_REG1_INITIALOUTSTANDING(fp->total_in)
+			 *
+			 * and `fp->total_in` is the identical expression fd3
+			 * already gives to VPC_ATTR_TOTALATTR (:462), to
+			 * VPC_PACK_NUMFPNONPOSVAR/NUMNONPOSVSVAR (:466-467) and
+			 * to stride_in_vpc (fd3_emit.c:616). Four registers, one
+			 * number. b623 wrote three of them and this one stayed
+			 * at zero.
+			 *
+			 * THIS DRIVER HAS NEVER SET IT. SP_FS_CTRL_REG1 is
+			 * written at :7817 (stateProbe), :10739
+			 * (op2_c3_shader_bind) and :10856
+			 * (op2_c3_shader_bind_fd3), and all three compute
+			 * CONSTLEN | CONSTFOOTPRINT << 10 | 63 << 24 -- bits
+			 * 20:23 untouched. Worse, a DRAWING submission emits
+			 * none of them: A306_D4_BIND_IN_DRAW is 0, so
+			 * op2_c3_shader_bind is skipped at :12187 and the SP
+			 * runs on the state the init stage left. The band's
+			 * draw therefore reaches the pipe with
+			 * INITIALOUTSTANDING 0 while VPC_ATTR.TOTALATTR says 2.
+			 *
+			 * The VPC is told to produce two components; the shader
+			 * processor is told it is owed none. That is the
+			 * triangle `busy VPC,SP,HLSQ` describes, and it is
+			 * exactly b350's fault on the other stage -- there
+			 * SP_VS_CTRL_REG1.INITIALOUTSTANDING was 0 while
+			 * VFD_CONTROL_0.TOTALATTRTOVS said 1, and it stalled the
+			 * pipe (:17719). Same field, same shape, the half of the
+			 * handshake this driver keeps forgetting.
+			 *
+			 * WHY NOT TOTALVSOUTVAR 2. That was the other candidate
+			 * and it is refuted at zero boot cost: fd3 passes
+			 * `fp->varying_in` to TOTALVSOUTVAR (:276) and
+			 * `fp->total_in` to the other three, so the two are
+			 * DIFFERENT variables in different units -- slots and
+			 * components. b623's PARAM 0x0010FC00 is TOTALVSOUTVAR
+			 * 1, which is one slot, and the same submission's
+			 * VS_OUT0 0x00000600 is one A slot with A_COMPMASK 3 =
+			 * two components. 1 and 2 are consistent; only the
+			 * NUMBER OF COMPONENTS was ever missing, and it is
+			 * missing on the SP, not on the VPC.
+			 *
+			 * THE LAYOUT, from a3xx.xml:1419-1424: CONSTLENGTH 0:9,
+			 * CONSTFOOTPRINT 10:19, INITIALOUTSTANDING 20:23,
+			 * HALFPRECVAROFFSET 24:30. The value below is the
+			 * expression this file's three other sites already use,
+			 * with the one field added -- not a new expression.
+			 *
+			 * THE CONFOUND, STATED BEFORE THE FLASH. The register is
+			 * written whole, so CONSTLEN, CONSTFOOTPRINT and
+			 * HALFPRECVAROFFSET also move from whatever the init
+			 * stage left to the values every other site in this file
+			 * writes. If b627 wedges, the next boot writes only bits
+			 * 20:23 (0x00200000) and isolates the field; the two
+			 * boots together then answer it.
+			 *
+			 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+			 *   b627 BOOTS and the draw that inherits the
+			 *     declaration RETIRES (fences 4/4, `changed` > 0 on
+			 *     the control page, no `NO SURFACE VERDICT`) -> the
+			 *     handshake was the missing half, the varying exists
+			 *     end to end for the first time, and the question
+			 *     becomes what it CONTAINS -- the ramp test, which
+			 *     b626 already has a corrected criterion for.
+			 *   b627 WEDGES identically (fences 3/4, busy
+			 *     VPC,SP,HLSQ, fault 0) -> the SP-side input count is
+			 *     not the wedge either, and both halves of the
+			 *     declaration are exonerated. What is left is that a
+			 *     render-pass submission cannot carry a varying at
+			 *     all without the binning pass, which is structural
+			 *     and is the next rung rather than the next field.
+			 *   b627 PANICS -> the fault is the code shape of this
+			 *     block, not the value; b605 added the same number of
+			 *     statements here and booted, so that would be new.
+			 */
+			const uint32_t fsCtrl1 =
+			    (A306_CONSTLEN & 0x3ffU) |
+			    (A306_CONSTFOOTPRINT << 10) |
+			    (A306_D4_VAR_NCOMP << 20) |
+			    (63U << 24);
+
+			w = op2_c3_type0(ring, w, A3XX_SP_FS_CTRL_REG1,
+			    &fsCtrl1, 1);
+			IOLog("OP2 GPU8916 F4b-2b: b627 FS_CTRL1 0x%08x "
+			    "INITIALOUTSTANDING %u, TOTALATTR %u -- the "
+			    "producer and the consumer now say the same "
+			    "number\n", (unsigned)fsCtrl1,
+			    (unsigned)A306_D4_VAR_NCOMP,
+			    (unsigned)A306_D4_VAR_NCOMP);
+			/*
 			 * b623 -- THE LOG MUST PRINT THE VALUE THE EMITTER
 			 * WRITES, not the compile-time constant it used to be.
 			 * b612's line named A306_D4_PRIMVTX_FD3 unconditionally,
@@ -20368,9 +20477,10 @@ OP2GPU8916::start(IOService *provider)
 	 * same state -- the state line below is b623's, unchanged, because the
 	 * varying set is unchanged.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b626 CTRL-COLUMNS -- the varying set is b623's "
-	    "and the FS reads l[8]; the control histogram now carries row0 and "
-	    "rowmid left/mid/right\n");
+	IOLog("OP2 GPU8916 F4b-2b: b627 FS-RECEIVER -- the varying set is b623's, "
+	    "unchanged, and SP_FS_CTRL_REG1 now carries INITIALOUTSTANDING %u; "
+	    "the declaration gets a receiving half for the first time\n",
+	    (unsigned)A306_D4_VAR_NCOMP);
 
 	fGCC = (volatile uint32_t *)ml_io_map(GCC_OXILI_PHYS, GCC_OXILI_SIZE);
 	fBimc = (volatile uint32_t *)ml_io_map(GCC_BIMC_PHYS, GCC_BIMC_SIZE);
