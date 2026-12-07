@@ -20313,10 +20313,21 @@ OP2GPU8916::start(IOService *provider)
 	 * b621 -- the marker stays HERE, and for b618's reason: an identity line
 	 * that only prints when the experiment succeeds is not an identity check.
 	 * It is unconditional and comes up at init, before any draw.
+	 *
+	 * b624 -- THE BUILD CHANGES NOTHING THE GPU DOES. b623 established that
+	 * the varying set wedges the pipe and that l[0] is not zero without it;
+	 * what is unanswered is whether the value VARIES ACROSS THE BAND or is
+	 * constant within a draw. The photograph says no gradient, and a
+	 * photograph is a witness of presence, not of a level. So b624 adds a
+	 * READER: the band probe prints the dword at the left edge, the middle
+	 * and the right edge of every row it samples. Flat gives three equal
+	 * numbers; a ramp gives three different ones. Same draw, same program,
+	 * same state -- the state line below is b623's, unchanged, because the
+	 * varying set is unchanged.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b623 SET-COMPLETE -- stride 2, TOTALATTR 2 "
-	    "and PACK 2/2 are the reference's one set for the first time; the "
-	    "varying is written straight to the colour with R marked 0x40\n");
+	IOLog("OP2 GPU8916 F4b-2b: b624 COLUMN-PROBE -- the varying set is "
+	    "b623's (stride 2, TOTALATTR 2, PACK 2/2); the band probe now prints "
+	    "left/mid/right dwords per row\n");
 
 	fGCC = (volatile uint32_t *)ml_io_map(GCC_OXILI_PHYS, GCC_OXILI_SIZE);
 	fBimc = (volatile uint32_t *)ml_io_map(GCC_BIMC_PHYS, GCC_BIMC_SIZE);

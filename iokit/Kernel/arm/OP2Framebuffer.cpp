@@ -2954,6 +2954,24 @@ op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h, uint32_t sent)
 		const uint32_t r = (h * i) / OP2_FB_BAND_ROWS_N;
 		uint32_t fx = 0xffffffffU, lx = 0U, nO = 0U, nZ = 0U, nS = 0U;
 		uint32_t nX = 0U;
+		/*
+		 * b624 -- THREE COLUMNS OF THE SAME ROW, AND WHY THIS IS THE
+		 * MEASUREMENT AND NOT A NICETY.
+		 *
+		 * b623's panel read showed a violet band with NO horizontal
+		 * gradient while the 64-pixel control box read four distinct
+		 * dwords. A photograph witnesses presence, order and extent; it
+		 * cannot witness a level, and "no visible gradient" is a level
+		 * claim. The page can settle it in one row: the dword at x=0,
+		 * at x=w/2 and at x=w-1 is either three equal numbers (the
+		 * varying is FLAT within the draw -- one value for the whole
+		 * band, which is what a wallpaper cannot use) or three different
+		 * ones (it varies with x). This is a reader only: the draw, the
+		 * program, the geometry and the state are b623's, so nothing
+		 * about what the GPU does changes and the b603-b613 shape rule
+		 * is untouched.
+		 */
+		uint32_t v0 = 0U, vm = 0U, vl = 0U;
 		const uint32_t *row;
 
 		if (r >= h) {
@@ -2963,6 +2981,9 @@ op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h, uint32_t sent)
 		for (x = 0; x < w; x++) {
 			const uint32_t v = row[x];
 
+			if (x == 0U) v0 = v;
+			if (x == (w / 2U)) vm = v;
+			if (x == (w - 1U)) vl = v;
 			if (v == sent) {
 				nS++;
 				continue;
@@ -2977,7 +2998,8 @@ op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h, uint32_t sent)
 			IOLog("OP2 FB: b590 row %u all sentinel\n", r);
 		} else {
 			IOLog("OP2 FB: b590 row %u x %u..%u ours %u zero %u "
-			    "other %u sent %u\n", r, fx, lx, nO, nZ, nX, nS);
+			    "other %u sent %u left 0x%08x mid 0x%08x right 0x%08x\n",
+			    r, fx, lx, nO, nZ, nX, nS, v0, vm, vl);
 		}
 	}
 
