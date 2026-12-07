@@ -3498,7 +3498,7 @@ static const uint32_t kIr3FsPosTex[10] = {
  * documentation names.
  */
 static const uint32_t kIr3FsVarCol[10] = {
-	0x02C00010U, 0xC7C20000U,   /* ldlv.f32 r0.xy, l[8], 2   (b625)      */
+	0x02C00040U, 0xC7C20000U,   /* ldlv.f32 r0.xy, l[32], 2  (b630)      */
 	0x3e800000U, 0x20444002U,   /* mov.f32f32 r0.z, 0.25   R = 0x40      */
 	0x3f800000U, 0x20444003U,   /* mov.f32f32 r0.w, 1.00   A = 0xff      */
 	0x00000000U, 0x20044000U,   /* mov.f32f32 r0.x, r0.x   (filler)      */
@@ -20598,9 +20598,10 @@ OP2GPU8916::start(IOService *provider)
 	 * same state -- the state line below is b623's, unchanged, because the
 	 * varying set is unchanged.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b629 EXPORT-R1 -- the declaration is b628's "
-	    "byte for byte except SP_VS_OUT[0], which names r1 (the fetched "
-	    "attribute) instead of r0 (the clip position the VPC already owns)\n");
+	IOLog("OP2 GPU8916 F4b-2b: b630 READER-CHECK -- the declaration is b629's "
+	    "and the FS now reads l[32] instead of l[8]; if the histogram is "
+	    "unchanged the ldlv OFF field is inert and every slot reading since "
+	    "b624 measured one location\n");
 
 	fGCC = (volatile uint32_t *)ml_io_map(GCC_OXILI_PHYS, GCC_OXILI_SIZE);
 	fBimc = (volatile uint32_t *)ml_io_map(GCC_BIMC_PHYS, GCC_BIMC_SIZE);
