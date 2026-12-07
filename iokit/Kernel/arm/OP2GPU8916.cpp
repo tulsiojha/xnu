@@ -11330,128 +11330,6 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_IMAGE_OUTPUT_REG, &img, 1);
 	}
 
-	/*
-	 * VPC's thread assignment. fd3 emits this immediately before the draw
-	 * (fd3_program.c:413), so it is state the draw reads, not state that
-	 * can be set once at init. PC_PRIM_VTX_CNTL is written separately, as
-	 * step 2 -- see A306_D4_PRIMVTX_FD3.
-	 */
-	{
-		/*
-		 * b616 -- THE VPC IS TOLD THE VARYING EXISTS.
-		 *
-		 * b614 (TOTALVSOUTVAR 0) drew 14 of 14; b615 (TOTALVSOUTVAR
-		 * 1, everything else identical) wedged. So the SP declaring
-		 * one varying is exactly what stalls the pipe -- and until
-		 * now the VPC was told the opposite:
-		 *
-		 *   VPC_ATTR 0x2280  TOTALATTR bits 0:8 = 0
-		 *   VPC_PACK 0x2281  NUMFPNONPOSVAR bits 8:15  = 0
-		 *                    NUMNONPOSVSVAR bits 16:23 = 0
-		 *
-		 * This write is `{ A306_D4_VPC_ATTR, 0U }`, i.e. the second
-		 * dword -- VPC_PACK -- is ZERO, and a3xx.xml:1224-1230 says
-		 * its two fields are "always seem to be set to same as
-		 * TOTALATTR". The SP was being told "one varying out" while
-		 * the interpolator was told "no non-position varyings". A
-		 * VPC with no slot to interpolate into, asked to interpolate
-		 * one, is a wait -- which is the signature: no fault,
-		 * `fault 0 int0 0`, rptr frozen.
-		 *
-		 * The count is applied ONLY to the band draw, through a
-		 * ternary of the same shape as the `pv` select that every
-		 * build from b605 to b612 booted with. A global change would
-		 * tell the whole 120-arm sweep it has a varying it never
-		 * declares -- the mirror of the fault being fixed.
-		 *
-		 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
-		 *   b616 BOOTS and the band's draws retire -> the VPC must be
-		 *     told the varying count, and the varying now exists end
-		 *     to end: declared in the SP, exported from r0,
-		 *     interpolated by the VPC. The export is r0, so the UV is
-		 *     the clip position -- check whether the band's colour
-		 *     VARIES ACROSS x.
-		 *   b616 WEDGES -> the count is not the whole story and the
-		 *     next place to look is VPC_VARYING_INTERP / PS_REPL,
-		 *     which this driver never writes and whose repl enum has
-		 *     no zero value.
-		 */
-		/*
-		 * b617 -- THE INTERPOLATOR'S MODE TABLES, WHICH THIS DRIVER
-		 * NEVER WROTE.
-		 *
-		 * fd3_program.c (the reference, now on disk) emits, in its
-		 * RENDER pass and not in its binning pass:
-		 *
-		 *   VPC_ATTR    TOTALATTR fp->total_in
-		 *   VPC_PACK    NUMFPNONPOSVAR/NUMNONPOSVSVAR fp->total_in
-		 *   VPC_VARYING_INTERP[0..3]   0x2282..0x2285
-		 *   VPC_VARYING_PS_REPL[0..3]  0x2286..0x2289
-		 *   SP_FS_FLAT_SHAD_MODE[0..1] 0x22e8/0x22e9
-		 *
-		 * The last three lines are the interpolator's per-component
-		 * mode table, and this driver writes NONE of them. b616
-		 * wrote TOTALATTR 1 and the pipe stalled, so the count alone
-		 * is not the contract; the table is the other half, and it
-		 * had never been written at all.
-		 *
-		 * THEY ARE CONTIGUOUS. 0x2280..0x2289 is one run --
-		 * ATTR, PACK, INTERP[0..3], PS_REPL[0..3] -- so this is a
-		 * LENGTH change on the packet that already exists, not a new
-		 * call. That distinction is load-bearing: b603/b606/b607
-		 * (code added) and b613 (calls removed) all panicked with
-		 * x0 0xfffffff007005490, and b608-b612 (immediates only)
-		 * all booted. The call count stays at one.
-		 *
-		 * The non-band path keeps count 2, so every other draw --
-		 * the whole 120-arm sweep -- emits byte-for-byte what it
-		 * emitted in b616. Only the band draw grows.
-		 *
-		 * THE VALUES, and they are all zero for this draw:
-		 *   INTERP  C0/C1 = SMOOTH (0) for the two components in
-		 *           compmask 3; C2..CF stay 0, which is SMOOTH.
-		 *           The a3xx_intp_mode enum's zero IS SMOOTH, so
-		 *           the reference produces zeros here too.
-		 *   PS_REPL all zero -- fd3 only sets it for a varying that
-		 *           feeds a point coordinate. (Its enum has no zero
-		 *           value, which is why "the enum is invalid" was a
-		 *           candidate; the reference says fd3 leaves it 0
-		 *           for an ordinary varying, so that candidate dies
-		 *           here rather than in a boot.)
-		 *
-		 * SO THIS IS NOT "WRITE THE RIGHT VALUES" -- IT IS "WRITE
-		 * THEM AT ALL". If the pipe runs, the mode table's reset
-		 * value was not zero and the VPC was interpolating through
-		 * garbage. If it stalls identically, the render-pass
-		 * configuration is now complete and the only difference
-		 * left from the reference is the BINNING PASS, which is
-		 * where the varying DATA is produced and which this driver
-		 * has never run.
-		 *
-		 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
-		 *   b617 BOOTS and the band's draws retire -> the mode table
-		 *     had never been latched, the varying now exists end to
-		 *     end, and the control page's distinct-dword count says
-		 *     whether it INTERPOLATES (r0.xy is the clip position,
-		 *     so a working varying varies across x).
-		 *   b617 STALLS at the same draw -> the render-pass side is
-		 *     complete. The varying is then blocked by the missing
-		 *     binning pass, not by a register, and that is the next
-		 *     rung -- a structural one.
-		 */
-		const uint32_t vpc[10] = {
-			A306_D4_VPC_ATTR |
-			    ((gOP2BandVar != 0U) ? A306_D4_VAR_NCOMP : 0U),
-			(gOP2BandVar != 0U)
-			    ? ((A306_D4_VAR_NCOMP << 8) |
-			       (A306_D4_VAR_NCOMP << 16)) : 0U,
-			0U, 0U, 0U, 0U,   /* VPC_VARYING_INTERP[0..3]  */
-			0U, 0U, 0U, 0U,   /* VPC_VARYING_PS_REPL[0..3] */
-		};
-
-		w = op2_c3_type0(ring, w, A3XX_VPC_ATTR_DW, vpc,
-		    (gOP2BandVar != 0U) ? 10U : 2U);
-	}
 
 	/*
 	 * 2d's fragment-stage and point-size writes. Part of the control, not a
@@ -11705,11 +11583,18 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		    A306_D4_VFD_DECODE_ATTR : A306_D4_VFD_DECODE;
 		const uint32_t thr = A306_D4_VFD_THRESH;
 
+		/*
+		 * b631 -- `at w=%u` is the other half of the order witness:
+		 * the VPC block's log prints its own offset, and the two
+		 * numbers together are what proves the relocation ran. w here
+		 * is the offset the packet is written at, before the write.
+		 */
 		IOLog("OP2 GPU8916 C3Y: step %u VFD_INDEX_MAX=0x%08x "
-		    "PC_PRIM_VTX_CNTL=0x%08x\n", step, idxMax,
+		    "PC_PRIM_VTX_CNTL=0x%08x at w=%u\n", step, idxMax,
 		    (unsigned)((gOP2BandVar != 0U)
 		        ? A306_D4_PRIMVTX_FD3_VARYING
-		        : A306_D4_PRIMVTX_FD3));
+		        : A306_D4_PRIMVTX_FD3),
+		    (unsigned)w);
 
 		w = op2_c3_type0(ring, w, A3XX_VFD_CONTROL_0, ctl, 2);
 		w = op2_c3_type0(ring, w, A3XX_VFD_INDEX_MIN, idx, 4);
@@ -12339,6 +12224,214 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			    (unsigned)((A306_D4_VAR_NCOMP << 8) |
 			        (A306_D4_VAR_NCOMP << 16)),
 			    (unsigned)A306_D4_VAR_NCOMP);
+		}
+	/*
+	 * b631 -- THE VPC STATE MOVES TO WHERE THE REFERENCE PUTS IT.
+	 *
+	 * This block used to sit ~700 dwords EARLIER, before the VFD group
+	 * and before PC_PRIM_VTX_CNTL, and the comment that justified that
+	 * placement cited fd3_program.c:413 for it. Line 413 is a blank line
+	 * inside the interpolation-mode loop; the VPC_ATTR emit is at
+	 * :461-467, inside fd3_program_emit, and fd3_emit.c:704 calls
+	 * fd3_program_emit AFTER the PC_PRIM_VTX_CNTL write at :628. So the
+	 * reference's order is
+	 *
+	 *     PC_PRIM_VTX_CNTL (STRIDE_IN_VPC)    fd3_emit.c:628
+	 *     SP_VS_CTRL_REG1 / SP_VS_OUT         fd3_program.c:276-319
+	 *     SP_FS_CTRL_REG1                     fd3_program.c:353-356
+	 *     VPC_ATTR / PACK / INTERP / PS_REPL  fd3_program.c:461-479
+	 *     the shaders, then the draw
+	 *
+	 * and this driver's order was the reverse on the one pair that can
+	 * deadlock: it told the VPC to produce two attributes (TOTALATTR 2)
+	 * before it told the VPC the stride those attributes are laid out
+	 * with (STRIDE_IN_VPC 2). A VPC that sizes an attribute run from a
+	 * stride it has not been given yet has nothing to hand the SP, and
+	 * the SP waits for it -- `busy VPC,SP,HLSQ`, `fault 0`, parked at
+	 * CP_WAIT_FOR_IDLE, which is the signature every declaring build
+	 * since b623 has produced.
+	 *
+	 * WHY THIS IS THE LAST AXIS AND NOT A SIXTH VALUE. The five nulls
+	 * (b623 the producer set, b627 INITIALOUTSTANDING, b628
+	 * TOTALVSOUTVAR 2, b629 A_REGID 4, b630 ldlv OFF 32) all changed a
+	 * VALUE. An order fault cannot be fixed by a value, which is why
+	 * the invariant looked binary: every build that declares ANY
+	 * varying hangs, every build that declares none draws. A zero
+	 * TOTALATTR makes the stride irrelevant, so no value theory and no
+	 * order theory can be told apart until the order itself is varied.
+	 *
+	 * THE SET IS COMPLETE, VERIFIED AT ZERO BOOT COST. Every register
+	 * fd3_program_emit writes is written by this driver: the OUT_PKT0
+	 * list resolves to HLSQ_CONTROL_0, SP_VS_CTRL0/1, SP_VS_OBJ_OFFSET,
+	 * SP_VS_LENGTH, SP_VS_OUT, SP_VS_VPC_DST, SP_FS_CTRL0/1/2,
+	 * SP_FS_OBJ_OFFSET, SP_FS_LENGTH, SP_FS_MRT[0], SP_FS_OUTPUT,
+	 * SP_FS_FLAT_SHAD_MODE_0, SP_SP_CTRL, VPC_ATTR, VPC_VARYING_INTERP
+	 * and VPC_VARYING_PS_REPL -- and the only one missing is
+	 * VFD_PERFCOUNTER0_SELECT, where fd3 writes 0. The values are the
+	 * reference's: THRDASSIGN(1) is bit 12, LMSIZE(1) is bit 28,
+	 * VPC_PACK is total_in in both fields, STRIDE_IN_VPC is
+	 * align(2,4)/4 = 1 floored to MAX2(...,2) = 2, and 0x242 carries
+	 * exactly bit 1. So this is not a missing field and not a wrong
+	 * value. It is the order, or it is nothing.
+	 *
+	 * ONE CALL, MOVED. The call count, the register set and the values
+	 * are unchanged; only the position in the submission is. b603/b606/
+	 * b607 (code added) and b613 (calls removed) all panicked, so the
+	 * shape is deliberately preserved: the array and its one emit move
+	 * together, still inside a bare scope, still executed by every draw.
+	 * Layer A of the same frame is the control -- it declares nothing
+	 * and its bytes move with this block, so a layer A that wedges
+	 * means the MOVE broke the control and the boot refuses rather than
+	 * reporting.
+	 *
+	 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+	 *   b631 BOOTS, layer A retires AND the declaring draw retires
+	 *     (fences 4/4 in the `, want` form, band present) -> the VPC
+	 *     sizes its attribute run at VPC_ATTR time from the stride it
+	 *     currently holds, so TOTALATTR must be written after
+	 *     STRIDE_IN_VPC. M6.1's varying then exists end to end and the
+	 *     next question is its CONTENT, not its existence.
+	 *   b631 WEDGES identically (fences 3/4, busy VPC,SP,HLSQ,
+	 *     fault 0, same start/w) -> order is not the axis. The varying
+	 *     path is then complete, at the reference's values, in the
+	 *     reference's order, and still deadlocks; what remains is
+	 *     structural -- the binning pass, or varying storage this
+	 *     driver has never allocated -- and no further register will
+	 *     move it.
+	 *   b631 PANICS -> the move changed the compiled shape after all;
+	 *     re-do it as a gate rather than a move.
+	 */
+		{
+			/*
+			 * b616 -- THE VPC IS TOLD THE VARYING EXISTS.
+			 *
+			 * b614 (TOTALVSOUTVAR 0) drew 14 of 14; b615 (TOTALVSOUTVAR
+			 * 1, everything else identical) wedged. So the SP declaring
+			 * one varying is exactly what stalls the pipe -- and until
+			 * now the VPC was told the opposite:
+			 *
+			 *   VPC_ATTR 0x2280  TOTALATTR bits 0:8 = 0
+			 *   VPC_PACK 0x2281  NUMFPNONPOSVAR bits 8:15  = 0
+			 *                    NUMNONPOSVSVAR bits 16:23 = 0
+			 *
+			 * This write is `{ A306_D4_VPC_ATTR, 0U }`, i.e. the second
+			 * dword -- VPC_PACK -- is ZERO, and a3xx.xml:1224-1230 says
+			 * its two fields are "always seem to be set to same as
+			 * TOTALATTR". The SP was being told "one varying out" while
+			 * the interpolator was told "no non-position varyings". A
+			 * VPC with no slot to interpolate into, asked to interpolate
+			 * one, is a wait -- which is the signature: no fault,
+			 * `fault 0 int0 0`, rptr frozen.
+			 *
+			 * The count is applied ONLY to the band draw, through a
+			 * ternary of the same shape as the `pv` select that every
+			 * build from b605 to b612 booted with. A global change would
+			 * tell the whole 120-arm sweep it has a varying it never
+			 * declares -- the mirror of the fault being fixed.
+			 *
+			 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+			 *   b616 BOOTS and the band's draws retire -> the VPC must be
+			 *     told the varying count, and the varying now exists end
+			 *     to end: declared in the SP, exported from r0,
+			 *     interpolated by the VPC. The export is r0, so the UV is
+			 *     the clip position -- check whether the band's colour
+			 *     VARIES ACROSS x.
+			 *   b616 WEDGES -> the count is not the whole story and the
+			 *     next place to look is VPC_VARYING_INTERP / PS_REPL,
+			 *     which this driver never writes and whose repl enum has
+			 *     no zero value.
+			 */
+			/*
+			 * b617 -- THE INTERPOLATOR'S MODE TABLES, WHICH THIS DRIVER
+			 * NEVER WROTE.
+			 *
+			 * fd3_program.c (the reference, now on disk) emits, in its
+			 * RENDER pass and not in its binning pass:
+			 *
+			 *   VPC_ATTR    TOTALATTR fp->total_in
+			 *   VPC_PACK    NUMFPNONPOSVAR/NUMNONPOSVSVAR fp->total_in
+			 *   VPC_VARYING_INTERP[0..3]   0x2282..0x2285
+			 *   VPC_VARYING_PS_REPL[0..3]  0x2286..0x2289
+			 *   SP_FS_FLAT_SHAD_MODE[0..1] 0x22e8/0x22e9
+			 *
+			 * The last three lines are the interpolator's per-component
+			 * mode table, and this driver writes NONE of them. b616
+			 * wrote TOTALATTR 1 and the pipe stalled, so the count alone
+			 * is not the contract; the table is the other half, and it
+			 * had never been written at all.
+			 *
+			 * THEY ARE CONTIGUOUS. 0x2280..0x2289 is one run --
+			 * ATTR, PACK, INTERP[0..3], PS_REPL[0..3] -- so this is a
+			 * LENGTH change on the packet that already exists, not a new
+			 * call. That distinction is load-bearing: b603/b606/b607
+			 * (code added) and b613 (calls removed) all panicked with
+			 * x0 0xfffffff007005490, and b608-b612 (immediates only)
+			 * all booted. The call count stays at one.
+			 *
+			 * The non-band path keeps count 2, so every other draw --
+			 * the whole 120-arm sweep -- emits byte-for-byte what it
+			 * emitted in b616. Only the band draw grows.
+			 *
+			 * THE VALUES, and they are all zero for this draw:
+			 *   INTERP  C0/C1 = SMOOTH (0) for the two components in
+			 *           compmask 3; C2..CF stay 0, which is SMOOTH.
+			 *           The a3xx_intp_mode enum's zero IS SMOOTH, so
+			 *           the reference produces zeros here too.
+			 *   PS_REPL all zero -- fd3 only sets it for a varying that
+			 *           feeds a point coordinate. (Its enum has no zero
+			 *           value, which is why "the enum is invalid" was a
+			 *           candidate; the reference says fd3 leaves it 0
+			 *           for an ordinary varying, so that candidate dies
+			 *           here rather than in a boot.)
+			 *
+			 * SO THIS IS NOT "WRITE THE RIGHT VALUES" -- IT IS "WRITE
+			 * THEM AT ALL". If the pipe runs, the mode table's reset
+			 * value was not zero and the VPC was interpolating through
+			 * garbage. If it stalls identically, the render-pass
+			 * configuration is now complete and the only difference
+			 * left from the reference is the BINNING PASS, which is
+			 * where the varying DATA is produced and which this driver
+			 * has never run.
+			 *
+			 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+			 *   b617 BOOTS and the band's draws retire -> the mode table
+			 *     had never been latched, the varying now exists end to
+			 *     end, and the control page's distinct-dword count says
+			 *     whether it INTERPOLATES (r0.xy is the clip position,
+			 *     so a working varying varies across x).
+			 *   b617 STALLS at the same draw -> the render-pass side is
+			 *     complete. The varying is then blocked by the missing
+			 *     binning pass, not by a register, and that is the next
+			 *     rung -- a structural one.
+			 */
+			const uint32_t vpc[10] = {
+				A306_D4_VPC_ATTR |
+				    ((gOP2BandVar != 0U) ? A306_D4_VAR_NCOMP : 0U),
+				(gOP2BandVar != 0U)
+				    ? ((A306_D4_VAR_NCOMP << 8) |
+				       (A306_D4_VAR_NCOMP << 16)) : 0U,
+				0U, 0U, 0U, 0U,   /* VPC_VARYING_INTERP[0..3]  */
+				0U, 0U, 0U, 0U,   /* VPC_VARYING_PS_REPL[0..3] */
+			};
+
+			/*
+			 * b631's ORDER WITNESS. The claim under test is a claim about
+			 * POSITION, so the capture has to carry a position: this line
+			 * prints the ring offset the packet is written at, and the C3Y
+			 * line prints the offset PC_PRIM_VTX_CNTL was written at. The
+			 * VPC offset must be the LARGER of the two. A boot whose log
+			 * shows them in the old order did not run this change, and its
+			 * fences are not evidence about the hypothesis.
+			 */
+			const uint32_t vpcW = w;
+
+			w = op2_c3_type0(ring, w, A3XX_VPC_ATTR_DW, vpc,
+			    (gOP2BandVar != 0U) ? 10U : 2U);
+			IOLog("OP2 GPU8916 F4b-2b: b631 VPC BLOCK at w=%u, ATTR "
+			    "0x%08x PACK 0x%08x, %u dwords -- after PRIMVTX and "
+			    "after the SP program state, which is fd3's order\n",
+			    (unsigned)vpcW, (unsigned)vpc[0], (unsigned)vpc[1],
+			    (unsigned)((gOP2BandVar != 0U) ? 10U : 2U));
 		}
 	}
 
@@ -20598,6 +20691,10 @@ OP2GPU8916::start(IOService *provider)
 	 * same state -- the state line below is b623's, unchanged, because the
 	 * varying set is unchanged.
 	 */
+	IOLog("OP2 GPU8916 F4b-2b: b631 VPC-ORDER -- the varying state is "
+	    "emitted AFTER PC_PRIM_VTX_CNTL and after the SP program state, "
+	    "which is fd3's order; the values, the register set and the call "
+	    "count are b630's, so only the POSITION in the submission moved\n");
 	IOLog("OP2 GPU8916 F4b-2b: b630 READER-CHECK -- the declaration is b629's "
 	    "and the FS now reads l[32] instead of l[8]; if the histogram is "
 	    "unchanged the ldlv OFF field is inert and every slot reading since "
