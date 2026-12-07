@@ -349,7 +349,28 @@ static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
  * single dword 0xff400000 and "the position" is a two-axis ramp that still
  * carries R = 0x40 on every fragment.
  */
-#define OP2_FB_LAYER_B_VAR   1U
+/*
+ * b632 -- BACK TO 0, AND THIS IS A PRECONDITION RATHER THAN A VARIABLE.
+ *
+ * b631 closed the register axis of M6.1: the declaration is complete, at the
+ * reference's values, in the reference's order, and any non-zero engagement
+ * of it still parks the VPC. docs/11 7.175 parks the question and moves the
+ * ladder to M6.2, the descriptor -- which needs a pipe that RETIRES, because
+ * the whole measurement is the colour a completed draw leaves in the band.
+ *
+ * With `var` at 1 the band's layer B is the declaring submission: it stalls
+ * at 3/4 and the ten draws after it report 0/4, so layer B's pixels are never
+ * written and layer A's rows are all the boot can read. That is b631's own
+ * result (`fences 3/4 = 1`, `0/4 = 10`) and it is not something a texture
+ * question can be asked through.
+ *
+ * So this is b614's known-good configuration restored -- no declaration, no
+ * wiring, nothing to wedge on -- and it is not a second variable in the sense
+ * the one-change rule means: it changes no register the texture path reads and
+ * no program byte. It removes the fault that would otherwise make the boot
+ * unreadable, and the boot's own control is that the band retires at all.
+ */
+#define OP2_FB_LAYER_B_VAR   0U
 /*
  * b592: THE DRAW IS REPEATED, BECAUSE THE CAPTURE IS THE FRAGILE PART.
  *

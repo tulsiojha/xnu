@@ -3505,8 +3505,52 @@ static const uint32_t kIr3FsVarCol[10] = {
 	0x00000000U, 0x03000000U,   /* end                                   */
 };
 
+/*
+ * b632 -- kIr3SamTex, moved here from the texture block (see the note left at
+ * its old site, which keeps the derivation). It is back in kOp2FsProgs[] for
+ * M6.2, so the table needs it before the table is written.
+ *
+ *   mov.f32f32 r1.x, c0.x          the UV's u, from the constant file
+ *   mov.f32f32 r1.y, c0.y          the UV's v
+ *   sam.f32   r0.xyzw, r1.xy, s#0, t#0
+ *   end
+ *   nop                            padding to five, unreachable
+ */
+static const uint32_t kIr3SamTex[10] = {
+	0x00000000U, 0x20244004U,   /* mov.f32f32 r1.x, c0.x                 */
+	0x00000001U, 0x20244005U,   /* mov.f32f32 r1.y, c0.y                 */
+	0x00000009U, 0xa0c01f00U,   /* sam.f32 r0.xyzw, r1.xy, s#0, t#0      */
+	0x00000000U, 0x03000000U,   /* end                                   */
+	0x00000000U, 0x00000000U,   /* nop -- padding to five, unreachable   */
+};
+
 static const struct op2_fs_prog kOp2FsProgs[] = {
 	{ "ca_uber_fragment_lp0_cp0_fo0", kIr3MovOne,     0xffffffffU },
+	/*
+	 * b632 -- M6.2. fo1 GOES BACK TO THE SAMPLER, AND IT IS NOT A
+	 * RETRACTION OF b623.
+	 *
+	 * b623 retired the sampler as an instrument because its UV could not
+	 * reach the texture's split: kIr3FsPosTex built the UV as
+	 * `position * c0.x` with c0.x = 0.25, so the walk ran over
+	 * [-0.25, 0.25] and both worlds sampled the white half. That
+	 * objection is about kIr3FsPosTex -- the program that DERIVES its UV
+	 * from a varying -- and it does not apply to kIr3SamTex, whose UV is
+	 * c0.xy directly. The instrument that was blind was the one that
+	 * needed a varying to exist; the one that reads a constant is exactly
+	 * as sharp as the constant is.
+	 *
+	 * And the question has changed. b623-b631 were asking whether the VPC
+	 * produces a varying, and that question is parked (docs/11 7.175).
+	 * This boot asks whether the TP decodes the descriptor's WIDTH,
+	 * HEIGHT and PITCH, which needs no varying at all: one draw, one
+	 * constant, one texel. The sampler is the right instrument for that
+	 * question and the varying program is not.
+	 *
+	 * kIr3FsVarCol stays defined and out of the table for the same reason
+	 * kIr3FsTelltale does: the previous round's subject stays available
+	 * without re-deriving it, and nothing selects it.
+	 */
 	/*
 	 * b623 -- fo1 IS NOW kIr3FsVarCol, AND THE SAMPLER IS RETIRED AS AN
 	 * INSTRUMENT. The b622 text below is kept because it is the record of
@@ -3546,7 +3590,7 @@ static const struct op2_fs_prog kOp2FsProgs[] = {
 	 * R = 0x40 -- plus the distinct count, in that order. A count alone is what
 	 * §7.162 showed can be met by values that are not the thing under test.
 	 */
-	{ "ca_uber_fragment_lp0_cp0_fo1", kIr3FsVarCol,   0x00000000U },
+	{ "ca_uber_fragment_lp0_cp0_fo1", kIr3SamTex,     0x00000000U },
 	{ "ca_uber_fragment_lp0_cp0_fo2", kIr3MovQuarter, 0x40404040U },
 	/*
 	 * The telltale stays in the table so the previous round's witness remains
@@ -3965,6 +4009,62 @@ static void    *gOP2TexBVirt;
 static uint32_t gOP2C3TexBPhys;
 static bool     gOP2TexB;
 /*
+ * b632 -- page C, the coordinate encoder the descriptor now names, and the
+ * three globals that carry one draw's question into it.
+ *
+ * `gOP2TexCVirt` is allocated once and filled once: it is a boot-time input,
+ * not a variable. `gOP2TexCPhys` being 0 means the allocation failed, and the
+ * mip table then keeps page B so the boot measures the old subject rather than
+ * an address of 0 -- a fault this boot did not ask about.
+ *
+ * `gOP2BandProg` overrides the FS program for exactly one draw, the way
+ * `gOP2BandTag` overrides c0.z: 0 is "no override", so every other draw keeps
+ * the program the client's NAME selected and the band is the only change.
+ *
+ * `gOP2TexUVN` is the probe index, 0 for "no override". The sampler reads its
+ * coordinate from c0.x/c0.y, so a draw samples exactly one texel and the sweep
+ * across probes is a sweep across DRAWS. Written under the draw lock by
+ * op2_gpu8916_draw_band(), read by drawPrepare(), cleared on both exit paths --
+ * the b599/b601 shape, and for the reason b560 paid for: a flag with no writer
+ * still set is a second way for the boot to be wrong.
+ */
+static void    *gOP2TexCVirt;
+static uint32_t gOP2C3TexCPhys;
+static bool     gOP2TexCSaid;
+static uint32_t gOP2BandProg;
+static uint32_t gOP2TexUVN;
+static uint32_t gOP2TexUVSeq;
+/*
+ * The three probes. Each is a value whose product with 64 is NOT an integer,
+ * so the texel is unambiguous under NEAREST and does not depend on which side
+ * of a boundary the TP rounds to -- b565 had to change a 2x2 block for exactly
+ * that reason and this boot does not.
+ *
+ *   u = v = 0.15 -> 9.60  -> texel 9
+ *   u = v = 0.55 -> 35.20 -> texel 35
+ *   u = v = 0.85 -> 54.40 -> texel 54
+ *
+ * In binary: 0.15f = 0x3E19999A, 0.55f = 0x3F0CCCCD, 0.85f = 0x3F59999A. The
+ * floats are slightly above the decimal values, which moves each product
+ * further from its boundary and never across one.
+ */
+#define A306_TEX_UV_PROBES      3U
+/*
+ * The float and the texel it must produce are stored TOGETHER, because the
+ * print must not recompute what the write does: b593's `sw 32` beside `w 1242`
+ * is the defect class, and a line that says "texel 35" while the constant
+ * encodes 34 would be the same mistake in a different register. The texel
+ * column is floor(u * A306_TEX_C_W) worked out once, here, by hand.
+ */
+static const struct {
+	uint32_t bits;
+	uint32_t texel;
+} kOp2TexUV[A306_TEX_UV_PROBES] = {
+	{ 0x3e19999aU,  9U },           /* 0.15 * 64 =  9.60 ->  9 */
+	{ 0x3f0ccccdU, 35U },           /* 0.55 * 64 = 35.20 -> 35 */
+	{ 0x3f59999aU, 54U },           /* 0.85 * 64 = 54.40 -> 54 */
+};
+/*
  * b575 -- THE DESCRIPTOR PROBE. Written by drawSurface() and read by
  * drawPrepare() through the same one-expression rule the scissor and the mip
  * table already follow: the value that goes into TEX_CONST_0 is the value the
@@ -4361,13 +4461,23 @@ op2_c3_fs_arm(bool armed)
  * (sy) on `end` is the first thing to test -- it is the one convention here
  * that the reference states only as "as far as we know".
  */
-static const uint32_t kIr3SamTex[10] = {
-	0x00000000U, 0x20244004U,   /* mov.f32f32 r1.x, c0.x                 */
-	0x00000001U, 0x20244005U,   /* mov.f32f32 r1.y, c0.y                 */
-	0x00000009U, 0xa0c01f00U,   /* sam.f32 r0.xyzw, r1.xy, s#0, t#0      */
-	0x00000000U, 0x03000000U,   /* end                                   */
-	0x00000000U, 0x00000000U,   /* nop -- padding to five, unreachable   */
-};
+/*
+ * b632 -- `kIr3SamTex` IS NOT DEFINED HERE ANY MORE. IT IS 900 LINES UP.
+ *
+ * The derivation of every dword -- the cat5 field walk, the `sam` encoding,
+ * the (sy) argument -- stays here, where it was written in b561 and where it
+ * belongs: it is the record of how the instruction was derived, and moving it
+ * would separate it from the surrounding texture notes.
+ *
+ * The ARRAY moved because b632 puts kIr3SamTex back in kOp2FsProgs[], and that
+ * table is above this point. A macro must precede its user; so must an array.
+ * This is b472's correction (`kFsConst`'s two macros were used 240 lines above
+ * their definition and the tree did not compile) in the other direction, and
+ * it is recorded rather than silently done because the next reader will find
+ * this comment and the literal in different places.
+ *
+ * The dwords are unchanged, byte for byte: this is a move, not an edit.
+ */
 
 /*
  * b603 -- THE VARYING, READ AND SCALED, THEN SAMPLED. M6.1.
@@ -5297,6 +5407,65 @@ static uint32_t gOP2ConstPhys;
 #define A306_TEX_A_HALF_DW      0x8000ff00U  /* green, alpha 0x80 */
 
 /*
+ * b632 -- M6.2. PAGE C: THE DESCRIPTOR'S NEW SUBJECT, AND A PAGE THAT
+ * DESCRIBES ITSELF.
+ *
+ * WHY A NEW PAGE AND NOT A BIGGER PAGE A. b435/b557 measured that a rewrite
+ * at an address the part has already read is a null -- the fetch is keyed by
+ * ADDRESS. Page A's bytes are the input of ten boots; overwriting them would
+ * make every earlier reading unattributable in the same boot that asks a new
+ * question. Page C is a second allocation for the same reason page B was.
+ *
+ * WHAT IS UNDER TEST. Every texture this driver has ever sampled has been
+ * 16x16 at pitch 64 -- the smallest geometry that has a boundary. The client's
+ * surface is 1242x2208 at pitch 5120, so WIDTH, HEIGHT and PITCH are three
+ * fields that have never been decoded at any value but one, and "the sampler
+ * works" (b565) is not evidence that they are decoded at all: a TP that
+ * ignored all three and hard-wired 16/16/64 would have produced every result
+ * this project holds. That is the gap M6.2 exists to close.
+ *
+ * WHY THE PAGE IS A COORDINATE ENCODER. The sampled dword has to NAME the
+ * texel the TP read, or the boot can only say "a colour came back". So
+ *
+ *     texel (x, y) -> byte0 = x, byte1 = y, byte2 = 0x80, byte3 = 0xff
+ *
+ * and the stored dword is 0xff80yyxx. Byte 2 is a MARKER: no texel of page A
+ * or page B carries 0x80 there (page A's green texel is 0x8000ff00, whose
+ * byte 2 is 0x00), so a dword with byte2 == 0x80 can only have come from page
+ * C. That separates "the descriptor moved" from "the fetch still reads the old
+ * page" with a bit pattern instead of an inference -- the same reason the b567
+ * texel was a colour and not a count.
+ *
+ * THE BYTE ORDER IS MEASURED, NOT ASSUMED. b621 pinned it: kFsConst is
+ * (0.25, 0.5, 0.75, 1.0) and the stored dword is 0xffbf8040, so the shader's
+ * x reaches byte 0 and the target is BGRA8. `sam` writes r0.xyzw from the
+ * texel in the format's channel order with SWIZ identity and SWAP 0, so
+ * r0.x = texel byte0 = x, and the RB stores it back to byte 0. The round trip
+ * is byte0 -> byte0, which is why the readout decodes without a permutation.
+ *
+ * THE UV IS A CONSTANT PER DRAW (kIr3SamTex reads c0.x/c0.y), so one draw
+ * samples ONE texel and the whole band is that colour. The sweep is therefore
+ * across DRAWS, not across pixels -- which is what makes this boot possible
+ * without a varying (M6.1 is parked, docs/11 7.175).
+ */
+#define A306_TEX_C_W            64U
+#define A306_TEX_C_H            64U
+#define A306_TEX_C_PITCH        (A306_TEX_C_W * 4U)      /* 256 bytes */
+#define A306_TEX_C_BYTES        (A306_TEX_C_PITCH * A306_TEX_C_H)
+#define A306_TEX_C_MARK         0x80U
+/*
+ * PITCHALIGN is `log2(pitchalign / 16)` per the field's own doc
+ * (a3xx.xml:1726), and it is a MINIMUM PITCH FOR MIPMAP LEVELS. With
+ * MIPLVLS 0 there are no levels for it to govern, and fd3 never writes the
+ * field at all -- so it is derived from the pitch here rather than left at
+ * page A's 2, because a descriptor whose fields disagree with each other is
+ * the one thing this file's layout rule forbids (see op2_c3_tex_fill's
+ * header). It is part of the same single change: the descriptor now describes
+ * a 256-byte pitch, and every field derived from the pitch moves with it.
+ */
+#define A306_TEX_C_PITCHALIGN   4U                       /* log2(256 / 16) */
+
+/*
  * The sampler, two dwords (A3XX_TEX_SAMP, a3xx.xml).
  *
  *   dword0  CLAMPENABLE 0, MIPFILTER_LINEAR 0, XY_MAG NEAREST(0),
@@ -5341,9 +5510,24 @@ static uint32_t gOP2ConstPhys;
 #define A306_TEXCONST0          ((1U << 30) | (0x33U << 22) | \
                                  (0U << 4) | (1U << 7) | (2U << 10) | \
                                  (3U << 13))
-#define A306_TEXCONST1          ((2U << 28) | (A306_TEX_W << 14) | \
-                                 A306_TEX_H)
-#define A306_TEXCONST2          ((A306_TEX_PITCH & 0x3ffffU) << 12)
+/*
+ * b632 -- THE THREE FIELDS THAT HAVE ONLY EVER HAD ONE VALUE NOW HAVE ANOTHER.
+ *
+ * dword1 carried WIDTH 16 and HEIGHT 16 and dword2 carried PITCH 64. They are
+ * derived from A306_TEX_C_* now, so the page and the descriptor that describes
+ * it are one set of numbers rather than two that happen to agree -- the rule
+ * op2_c3_tex_fill's header states and the reason a 64-wide page cannot be
+ * described by a 16-wide descriptor in this file.
+ *
+ * Everything else in the descriptor is page A's, byte for byte: TILE_MODE
+ * LINEAR, SWIZ identity, MIPLVLS 0, MSAATEX 1X, FMT 0x33, TYPE 2D, INDX 14,
+ * SWAP WZYX. INDX in particular is NOT moved: b576/b577 measured that the
+ * descriptor is a register file latched once and that INDX is not a lever, so
+ * the selector stays at slot 14 and only the TABLE's content changes (mb[0]).
+ */
+#define A306_TEXCONST1          ((A306_TEX_C_PITCHALIGN << 28) | \
+                                 (A306_TEX_C_W << 14) | A306_TEX_C_H)
+#define A306_TEXCONST2          ((A306_TEX_C_PITCH & 0x3ffffU) << 12)
 #define A306_TEXCONST3          0U
 
 /*
@@ -6252,6 +6436,32 @@ op2_c3_tex_fill_b(uint32_t *tex)
 	    A306_TEX_B_MAGENTA;
 }
 
+/*
+ * b632 -- PAGE C, THE COORDINATE ENCODER. See the A306_TEX_C_* block for why
+ * the page describes itself.
+ *
+ * texel (x, y) = 0xff80yyxx: byte0 = x, byte1 = y, byte2 = 0x80 (the marker),
+ * byte3 = 0xff. Uniform in nothing -- every texel of the page is distinct, so
+ * the readout is a coordinate and not a yes/no.
+ *
+ * x and y are masked to a byte, which for a 64-wide page is a no-op; the mask
+ * is written so that a future wider page cannot silently wrap the encoding
+ * into a plausible-looking coordinate.
+ */
+static void
+op2_c3_tex_fill_c(uint32_t *tex)
+{
+	for (uint32_t y = 0; y < A306_TEX_C_H; y++) {
+		uint32_t *row = tex + (y * A306_TEX_C_W);
+
+		for (uint32_t x = 0; x < A306_TEX_C_W; x++) {
+			row[x] = 0xff000000U |
+			    (A306_TEX_C_MARK << 16) |
+			    ((y & 0xffU) << 8) | (x & 0xffU);
+		}
+	}
+}
+
 
 /*
  * A fence is a CP_MEM_WRITE to a distinct word of the pre-filled status page.
@@ -6851,17 +7061,59 @@ OP2GPU8916::drawPrepare(void)
 		    gOP2ArmN;
 
 		c[2] = op2_b582_arm_const(tagN);    /* c0.z -> r0.z -> RED */
+		/*
+		 * b632 -- THE COORDINATE, WRITTEN WHERE THE OTHER OVERRIDE IS
+		 * WRITTEN AND FOR THE SAME REASON.
+		 *
+		 * kIr3SamTex's first two instructions are `mov r1.x, c0.x` and
+		 * `mov r1.y, c0.y`, so c0.xy IS the UV of every fragment in the
+		 * draw. This is the same block, the same offset and the same
+		 * per-draw rewrite as c0.z above -- b584 measured that the FS
+		 * constant block arrives from the declared address on every
+		 * draw, which is what makes a per-draw UV possible at all and is
+		 * also why a poke from outside this function cannot work (the
+		 * write here would overwrite it).
+		 *
+		 * Gated on gOP2TexUVN so every draw that is not the band keeps
+		 * kFsConst's 0.25/0.5 -- the coordinate b565 measured, which
+		 * makes the arm sweep's own draws a second, unchanged subject in
+		 * the same boot rather than a second variable.
+		 */
+		if (gOP2TexUVN != 0U && gOP2TexUVN <= A306_TEX_UV_PROBES) {
+			const uint32_t uv = kOp2TexUV[gOP2TexUVN - 1U].bits;
+
+			c[0] = uv;                  /* c0.x -> r1.x -> u */
+			c[1] = uv;                  /* c0.y -> r1.y -> v */
+		}
 		if (saidArm != tagN) {
 			saidArm = tagN;
+			/*
+			 * b632 -- THE ARGUMENT COUNT, FIXED. THIS LINE HAD SEVEN
+			 * CONVERSIONS AND SIX ARGUMENTS since b584.
+			 *
+			 * `expect 0x%02x%02xffff` is THREE conversions, and the
+			 * list below it supplied two, so `(tag %u` was fed the
+			 * string pointer and `from %s` was fed whatever followed
+			 * -- a log line that has never printed the tag it names,
+			 * in a witness the b584 verdict read as a measurement.
+			 * The compiler said so (`more '%' conversions than data
+			 * arguments`) on every build since, which is the lesson:
+			 * a warning that repeats is still a warning.
+			 *
+			 * The form is now one conversion per fact rather than a
+			 * reconstructed dword, because the dword's byte order is
+			 * exactly what this line exists to report and rebuilding
+			 * it in the format string was the thing that broke.
+			 */
 			IOLog("OP2 GPU8916 F4b-2b: b584 C arm %u off %u "
-			    "c0z 0x%08x expect 0x%02x%02xffff -- the RED "
-			    "byte is the arm (tag %u from %s)\n",
+			    "c0z 0x%08x -- the RED byte is the arm "
+			    "(tag %u from %s); byte1 predicts 0x%02x\n",
 			    (unsigned)gOP2ArmN, (unsigned)tagOff,
 			    (unsigned)c[2],
-			    (unsigned)((tagOff == 0U) ? 0xffU : 0x00U),
 			    (unsigned)(tagN & 0xffU),
 			    (gOP2BandTag != 0U) ? "the b599 override" :
-			    "the sweep");
+			    "the sweep",
+			    (unsigned)((tagOff == 0U) ? 0xffU : 0x00U));
 		}
 		/*
 		 * b601 -- THE ALPHA BYTE, WHICH COMES FROM c1 AND NOT c0.
@@ -7003,6 +7255,25 @@ OP2GPU8916::drawPrepare(void)
 			    A306_TEX_BYTES);
 		}
 	}
+	/*
+	 * b632 -- page C, the coordinate encoder. Same reason as page B for the
+	 * separate allocation; the size is the point (16 KB against page A's
+	 * 1 KB), so this is also the first allocation in this driver that is
+	 * larger than one page and therefore the first that can show a pitch
+	 * the TP has to walk rather than a single row it can hold.
+	 */
+	if (gOP2TexCVirt == NULL && gOP2C3TexPhys != 0U) {
+		uint64_t texCPhys = 0;
+
+		gOP2TexCVirt = IOMallocContiguous(A306_TEX_C_BYTES, PAGE_SIZE,
+		    &texCPhys);
+		if (gOP2TexCVirt != NULL) {
+			gOP2C3TexCPhys = (uint32_t)texCPhys;
+			op2_c3_tex_fill_c((uint32_t *)gOP2TexCVirt);
+			op2_flush_dcache((vm_offset_t)gOP2TexCVirt,
+			    A306_TEX_C_BYTES);
+		}
+	}
 	if (gOP2C3TexPhys != 0U) {
 		uint32_t *t = (uint32_t *)((uintptr_t)gOP2ConstVirt +
 		    A306_TEX_PAGE_SAMP);
@@ -7086,11 +7357,52 @@ OP2GPU8916::drawPrepare(void)
 		 * Table A (slot 0) stays page A and is not read by this boot.
 		 */
 		m[0] = gOP2C3TexPhys;
-		mb[0] = ((gOP2TexB || gOP2C3TexBPhys == 0U) ?
+		/*
+		 * b632 -- SLOT 14 IS PAGE C NOW, AND THE SELECTOR DOES NOT MOVE.
+		 *
+		 * The descriptor still says INDX 14 (b576/b577: a latched field is
+		 * not a lever), so the table the fetch walks is mb[], and mb[0]
+		 * names the page. Pointing it at page C is therefore the whole of
+		 * "the descriptor's subject changed": W/H/PITCH are in the
+		 * descriptor, the ADDRESS is here, and both moved together in one
+		 * build so neither can explain the other.
+		 *
+		 * Page B is kept allocated and its table slot 0 (m[0]) still names
+		 * page A, so the fallback when page C could not be allocated is
+		 * the magenta page every earlier boot measured -- an old subject
+		 * rather than a null about a new one.
+		 */
+		mb[0] = (gOP2C3TexCPhys != 0U) ? gOP2C3TexCPhys :
+		    ((gOP2TexB || gOP2C3TexBPhys == 0U) ?
 		    gOP2C3TexBPhys : gOP2C3TexPhys);
 		for (i = 1U; i < A306_MAX_MIP_LEVELS; i++) {
 			m[i] = 0U;
 			mb[i] = 0U;
+		}
+		/*
+		 * b632 -- THE DESCRIPTOR AND THE PREDICTION, IN ONE LINE, BEFORE
+		 * THE RESULT EXISTS. The pre-registration lives in the log as
+		 * well as in the runner: a capture that outlives its runner
+		 * still carries what the boot expected, and the two cannot
+		 * disagree about which texel each probe names.
+		 */
+		if (!gOP2TexCSaid) {
+			gOP2TexCSaid = true;
+			IOLog("OP2 GPU8916 F4b-2b: b632 DESCRIPTOR page C 0x%08x "
+			    "%ux%u RGBA8 pitch %u, PITCHALIGN %u; CONST0 "
+			    "0x%08x CONST1 0x%08x CONST2 0x%08x INDX 14 -> "
+			    "mip[0] 0x%08x. uv 0.15/0.55/0.85 -> texel "
+			    "9/35/54 -> 0xff800909/0xff802323/0xff803636; "
+			    "16x16 would be 0xff800202/0xff800808/0xff800d0d; "
+			    "pitch 64 would be 0xff800209/0xff800823/"
+			    "0xff800d36\n",
+			    (unsigned)gOP2C3TexCPhys, A306_TEX_C_W,
+			    A306_TEX_C_H, A306_TEX_C_PITCH,
+			    A306_TEX_C_PITCHALIGN,
+			    (unsigned)A306_TEXCONST0,
+			    (unsigned)A306_TEXCONST1,
+			    (unsigned)A306_TEXCONST2,
+			    (unsigned)mb[0]);
 		}
 		if (gOP2TexSaid++ == 0U) {
 			IOLog("OP2 GPU8916 F4b-2b: b561 TEX page 0x%08x, %ux%u "
@@ -7690,7 +8002,7 @@ OP2GPU8916::stateProbe(void)
 	 * survives even though nothing draws.
 	 */
 	memcpy((void *)((uintptr_t)fShaderFsVirt + A306_PROG_SHIFT_B547),
-	    kOp2FsProgs[gOP2FsProg].prog,
+	    kOp2FsProgs[(gOP2BandProg != 0U) ? gOP2BandProg : gOP2FsProg].prog,
 	    A306_INSTRLEN * 8U);
 	op2_flush_dcache((vm_offset_t)fShaderFsVirt, PAGE_SIZE);
 	{
@@ -20691,6 +21003,26 @@ OP2GPU8916::start(IOService *provider)
 	 * same state -- the state line below is b623's, unchanged, because the
 	 * varying set is unchanged.
 	 */
+	/*
+	 * b632 -- THE IDENTITY MARKER, AND WHY IT IS NOT THE DESCRIPTOR LINE.
+	 *
+	 * The runner's image check needs a string that prints on EVERY boot of
+	 * this build, whatever the GPU does. b631's marker serves that purpose
+	 * for b631; this one is b632's, and it is deliberately a DIFFERENT
+	 * string from the descriptor line below, because that line prints only
+	 * when the texture pages were set up.
+	 *
+	 * The distinction is the whole reason this line exists. If the identity
+	 * string were a substring of the descriptor line, then "the image is not
+	 * b632" and "b632 never reached the texture setup" would be the same
+	 * reading -- and a boot that never got there would be reported as a
+	 * wrong image, which is an absence dressed as a cause. That is the trap
+	 * RULES.md names, and it was in the first version of this runner.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b632 M6.2 -- the descriptor's subject is a "
+	    "64x64 RGBA8 page at pitch 256 that encodes its own coordinates; "
+	    "the sampler reads c0.xy, so one draw is one texel and the sweep "
+	    "is across draws, not across pixels\n");
 	IOLog("OP2 GPU8916 F4b-2b: b631 VPC-ORDER -- the varying state is "
 	    "emitted AFTER PC_PRIM_VTX_CNTL and after the SP program state, "
 	    "which is fd3's order; the values, the register set and the call "
@@ -23465,6 +23797,59 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * and would make the packet length differ as well.
 	 */
 	gOP2BandTex = 1U;
+	/*
+	 * b632 -- THE TWO OVERRIDES THIS BOOT ADDS, AND BOTH ARE ONE DRAW LONG.
+	 *
+	 * `gOP2BandProg = 1` names the sampler in the table above. The client's
+	 * own name still selects the program for every other draw -- including
+	 * the sweep -- so the band is the only draw whose fragment stage
+	 * changes, and the arm histograms stay comparable with every earlier
+	 * boot.
+	 *
+	 * `gOP2TexUVN` is the probe. The sequence advances by ONE on every band
+	 * call and cycles 1,2,3,1,2,3, so eight reps of two layers give sixteen
+	 * draws spread over three coordinates -- about five samples each. The
+	 * rep counter is not visible here and is not needed: the verdict reads
+	 * the SET of dwords the band rows carry and matches it against the
+	 * three hypothesis families, so a mis-attributed sample cannot become a
+	 * wrong answer, it can only fail to match.
+	 *
+	 * Both are cleared on both exit paths below, with the tag and the
+	 * varying, for the reason b560 paid for.
+	 */
+	gOP2BandProg = 1U;
+	gOP2TexUVN = 1U + (gOP2TexUVSeq++ % A306_TEX_UV_PROBES);
+	{
+		const uint32_t t = kOp2TexUV[gOP2TexUVN - 1U].texel;
+		const uint32_t *p = kOp2FsProgs[gOP2BandProg].prog;
+
+		/*
+		 * b632 -- THE PROGRAM IS NAMED BY ITS BYTES, NOT BY ITS NAME.
+		 *
+		 * `prog %s` says which table entry was selected; `op 0x.. 0x..`
+		 * says what that entry CONTAINS. The name alone cannot separate
+		 * the sampler from the varying reader -- both have names in the
+		 * same table and the table is a pointer -- so the witness is the
+		 * first two instruction dwords:
+		 *
+		 *   kIr3SamTex   0x00000000 0x20244004   mov r1.x, c0.x
+		 *   kIr3FsVarCol 0x02c00040 0xc7c20000   ldlv r0.xy, l[32]
+		 *
+		 * A boot whose band runs the second one would produce a colour
+		 * from a varying that does not exist, and no texture reading
+		 * would be about the descriptor. This line makes that
+		 * impossible to mistake for a null.
+		 */
+		IOLog("OP2 GPU8916 F4b-2b: b632 BAND %ux%u probe %u uv "
+		    "0x%08x prog %s op 0x%08x 0x%08x -- the FS samples c0.xy, "
+		    "so the band is ONE texel of page C; predict texel (%u,%u) "
+		    "-> 0xff80%02x%02x\n",
+		    (unsigned)w, (unsigned)h, (unsigned)gOP2TexUVN,
+		    (unsigned)kOp2TexUV[gOP2TexUVN - 1U].bits,
+		    kOp2FsProgs[gOP2BandProg].name,
+		    (unsigned)p[0], (unsigned)p[1],
+		    (unsigned)t, (unsigned)t, (unsigned)t, (unsigned)t);
+	}
 	IOLog("OP2 GPU8916 F4b-2b: b623 band %ux%u var %u -- the varying is "
 	    "written to the colour, so the criterion is the CONTENT: every "
 	    "dword must carry R 0x40, and empty is exactly 0xff400000\n",
@@ -23549,6 +23934,8 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		gOP2C3ScissorW = 0U;
 		gOP2BandVar = 0U;      /* b603: and the varying */
 		gOP2BandTex = 0U;      /* b618: and the band's texture state */
+		gOP2BandProg = 0U;     /* b632: and the sampler override */
+		gOP2TexUVN = 0U;       /* b632: and the coordinate */
 		gOP2BlendOn = false;
 		op2_gpu8916_draw_end();
 		IOLog("OP2 GPU8916 F4b-2b: b587 M3 surface %u box %u REFUSED by "
@@ -23564,6 +23951,8 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	gOP2C3ScissorW = 0U;
 	gOP2BandVar = 0U;          /* b603: and the varying */
 	gOP2BandTex = 0U;          /* b618: and the band's texture state */
+	gOP2BandProg = 0U;         /* b632: and the sampler override */
+	gOP2TexUVN = 0U;           /* b632: and the coordinate */
 	gOP2BlendOn = false;       /* b601: the blend goes with it */
 	op2_gpu8916_draw_end();
 	/*
