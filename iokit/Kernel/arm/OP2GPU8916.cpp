@@ -4035,6 +4035,47 @@ static uint32_t gOP2BandProg;
 static uint32_t gOP2TexUVN;
 static uint32_t gOP2TexUVSeq;
 /*
+ * b634 -- THE CLIENT'S OWN SURFACE AS THE BAND'S SUBJECT.
+ *
+ * These five are written by op2_gpu8916_draw_band() from the surface it was
+ * asked to draw, and read by drawPrepare() for the band draw only. Zero phys
+ * means "no surface subject", and the band then keeps page C -- so a boot whose
+ * surface lookup failed measures the known page rather than an address of 0.
+ *
+ * The descriptor is built from THESE, not from constants, for the reason the
+ * A306_TEX_C_* block states: the page and its description must be one set of
+ * numbers. A hard-coded 1242 beside a runtime width would be two.
+ *
+ * THE BLAST RADIUS IS THE BAND. The descriptor is latched per arm (7.106), and
+ * the band is its own ring submission, so a descriptor written for the band's
+ * arm cannot reach the client's draws. That is a CLAIM and this boot witnesses
+ * it: the first non-band draw's dwords are printed once so the two can be
+ * compared in the log rather than assumed.
+ */
+static uint32_t gOP2TexSurfPhys;
+static uint32_t gOP2TexSurfOff;
+static uint32_t gOP2TexSurfW;
+static uint32_t gOP2TexSurfH;
+static uint32_t gOP2TexSurfPitch;
+static bool     gOP2TexSurfSaid;        /* the three CPU-read predictions */
+static bool     gOP2TexOtherSaid;       /* the first non-band descriptor */
+/*
+ * b634 -- THE SEPARATION NEEDS A WITNESS ON THE FAR SIDE OF THE BAND.
+ *
+ * `gOP2TexOtherSaid` fires on the FIRST non-band draw, and the client draws on
+ * every frame, so that line almost always prints BEFORE the band has ever run.
+ * It therefore proves that a non-band draw describes page C, which was already
+ * true in b633 -- it does NOT test the claim this boot rests on, that the
+ * descriptor written for the band's arm cannot reach the client's draws AFTER
+ * it. A witness that fires on the wrong side of the event is the b555 shape: a
+ * trace whose condition never clears reporting on unrelated code.
+ *
+ * So the band's own draw raises a flag, and the first non-band draw after it
+ * prints a SECOND line. That one is the measurement.
+ */
+static bool     gOP2TexBandRan;         /* a band draw has described the surface */
+static bool     gOP2TexAfterSaid;       /* the first non-band draw AFTER it */
+/*
  * The three probes. Each is a value whose product with the page's extent is NOT
  * an integer, so the texel is unambiguous under NEAREST and does not depend on
  * which side of a boundary the TP rounds to -- b565 had to change a 2x2 block
@@ -4075,6 +4116,61 @@ static const struct {
 	{ 0x3f0ccccdU, 35U, 2U },       /* 0.55 -> 35.20 -> 35 ; 2.20 -> 2 */
 	{ 0x3f59999aU, 54U, 3U },       /* 0.85 -> 54.40 -> 54 ; 3.40 -> 3 */
 };
+/*
+ * b634 -- THE SURFACE NEEDS ITS OWN PROBES, AND THE REASON IS A SELF-REFERENCE.
+ *
+ * The table above is tuned for a 64x4 page, where every v lands in rows 0..3.
+ * Applied to the client's 1242x2208 surface it puts probe 1 at row 331 -- and
+ * rows 0..511 of that surface are NOT the client's frame by the time the band
+ * runs. `op2_fb_band_fill` writes the 0xa5a5a5a5 sentinel across the whole
+ * band rectangle BEFORE the draw, and the band's own draw then writes the same
+ * rows. So a CPU read at row 331 returns our sentinel, and the GPU's fetch
+ * would race the draw that is overwriting the very rows it samples.
+ *
+ * That is not a prediction of the client's frame. It is a prediction of our own
+ * fill, and it would make a `surf_sampled` verdict a statement about the
+ * instrument. So the surface gets three probes whose v is above the band:
+ *
+ *   v = 0.40 -> 883.20 -> row  883   x 0.40 -> 496.80 -> col  496
+ *   v = 0.62 -> 1368.96 -> row 1368  x 0.62 -> 770.04 -> col  770
+ *   v = 0.85 -> 1876.80 -> row 1876  x 0.85 -> 1055.70 -> col 1055
+ *
+ * Every product is non-integer, so the texel is unambiguous under NEAREST and
+ * does not depend on which side of a boundary the TP rounds to. All three rows
+ * are below 512, i.e. outside everything this driver writes into the surface.
+ * The tx/ty columns are left 0 on purpose: for this subject they are COMPUTED
+ * from the surface's own extent, and storing them would be a second source of
+ * truth that could drift from the one the read uses.
+ */
+static const struct {
+	uint32_t bits;
+	uint32_t tx;                    /* unused: computed from the extent */
+	uint32_t ty;                    /* unused: computed from the extent */
+} kOp2TexUVSurf[A306_TEX_UV_PROBES] = {
+	{ 0x3ecccccdU, 0U, 0U },        /* 0.40 */
+	{ 0x3f1eb852U, 0U, 0U },        /* 0.62 */
+	{ 0x3f59999aU, 0U, 0U },        /* 0.85 */
+};
+/*
+ * b634 -- WHAT THE CLIENT'S SURFACE HOLDS AT EACH PROBE, READ BY THE CPU.
+ *
+ * The surface's content is not ours, so a colour from it cannot be predicted
+ * from an encoding the way page C's can. What CAN be predicted is the value at
+ * the address the TP must compute -- and the CPU can read exactly that address.
+ * So the prediction is the CPU's own read of the pixel, and the test is
+ * equality: the band must paint what the CPU found.
+ *
+ * This is exact regardless of channel order, because the round trip is
+ * byte0 -> byte0 (b621). If the format were BGRA and the descriptor said RGBA,
+ * both readers would still agree.
+ *
+ * The texel columns are computed at runtime from the surface's OWN width and
+ * height, because those are the numbers the descriptor carries; a table baked
+ * for 1242x2208 would be a second set of numbers that could disagree.
+ */
+static uint32_t gOP2TexSurfPred[A306_TEX_UV_PROBES];
+static uint32_t gOP2TexSurfTX[A306_TEX_UV_PROBES];
+static uint32_t gOP2TexSurfTY[A306_TEX_UV_PROBES];
 /*
  * b575 -- THE DESCRIPTOR PROBE. Written by drawSurface() and read by
  * drawPrepare() through the same one-expression rule the scissor and the mip
@@ -7173,7 +7269,28 @@ OP2GPU8916::drawPrepare(void)
 		 * the same boot rather than a second variable.
 		 */
 		if (gOP2TexUVN != 0U && gOP2TexUVN <= A306_TEX_UV_PROBES) {
-			const uint32_t uv = kOp2TexUV[gOP2TexUVN - 1U].bits;
+			/*
+			 * b634 -- THE COORDINATE AND THE PREDICTION MUST COME
+			 * FROM THE SAME TABLE.
+			 *
+			 * Page C is 64x4 and the client's surface is
+			 * 1242x2208, so one uv value cannot serve both: the
+			 * surface's probes are chosen to sit BELOW the rows the
+			 * band itself writes (see kOp2TexUVSurf), and page C's
+			 * are chosen to hit its four rows. Writing page C's
+			 * 0.15 here while draw_band predicted at the surface's
+			 * 0.40 would make a CORRECT descriptor read as
+			 * `mixed`, which is the worst kind of defect: a
+			 * measurement that is wrong in the direction of a
+			 * finding.
+			 *
+			 * The subject is the same test drawPrepare() uses
+			 * everywhere else -- gOP2TexSurfPhys, nonzero exactly
+			 * on the band's own surface draws.
+			 */
+			const uint32_t uv = (gOP2TexSurfPhys != 0U) ?
+			    kOp2TexUVSurf[gOP2TexUVN - 1U].bits :
+			    kOp2TexUV[gOP2TexUVN - 1U].bits;
 
 			c[0] = uv;                  /* c0.x -> r1.x -> u */
 			c[1] = uv;                  /* c0.y -> r1.y -> v */
@@ -7396,11 +7513,26 @@ OP2GPU8916::drawPrepare(void)
 		 * If page C is absent all three describe page A/B, so the fetch
 		 * can never address past the buffer it was pointed at. On the
 		 * success path the dwords are b632's byte for byte.
+		 *
+		 * b634 -- AND NOW THERE IS A THIRD SUBJECT: the client's own
+		 * surface, for the band's draws only. `surfOk` is the whole of
+		 * the condition and it is checked against the FIELD WIDTHS, not
+		 * against 1242/2208: WIDTH and HEIGHT are 14 bits each
+		 * (a3xx.xml:1724-1725) and PITCH is 18 (a3xx.xml:1733), so a
+		 * surface that did not fit would be silently truncated into a
+		 * plausible-looking descriptor. A mask is not a guard.
 		 */
+		const bool surfOk = (gOP2TexUVN != 0U) &&
+		    (gOP2TexSurfPhys != 0U) &&
+		    (gOP2TexSurfW != 0U) && (gOP2TexSurfW <= 0x3fffU) &&
+		    (gOP2TexSurfH != 0U) && (gOP2TexSurfH <= 0x3fffU) &&
+		    (gOP2TexSurfPitch != 0U) &&
+		    (gOP2TexSurfPitch <= 0x3ffffU);
 		const bool haveC = (gOP2C3TexCPhys != 0U);
 
 		d[0] = A306_TEXCONST0 | gOP2C3DescSwiz;
-		d[1] = haveC ? A306_TEXCONST1 : A306_TEXCONST1_LEGACY;
+		d[1] = surfOk ? ((gOP2TexSurfW << 14) | gOP2TexSurfH) :
+		    (haveC ? A306_TEXCONST1 : A306_TEXCONST1_LEGACY);
 		/*
 		 * b573 -- the selector: INDX names the table slot inside the
 		 * 28-dword block the mip load writes, 0 for page A and 14 for
@@ -7424,7 +7556,8 @@ OP2GPU8916::drawPrepare(void)
 		 * This is the b576 lesson turned into a design rule: do not move
 		 * a field that is latched, and do not need it to move.
 		 */
-		d[2] = (haveC ? A306_TEXCONST2 : A306_TEXCONST2_LEGACY) |
+		d[2] = (surfOk ? ((gOP2TexSurfPitch & 0x3ffffU) << 12) :
+		    (haveC ? A306_TEXCONST2 : A306_TEXCONST2_LEGACY)) |
 		    A306_TEX_MIP_INDX(1U);
 		d[3] = A306_TEXCONST3;
 		/*
@@ -7479,9 +7612,10 @@ OP2GPU8916::drawPrepare(void)
 		 * the magenta page every earlier boot measured -- an old subject
 		 * rather than a null about a new one.
 		 */
-		mb[0] = haveC ? gOP2C3TexCPhys :
+		mb[0] = surfOk ? (gOP2TexSurfPhys + gOP2TexSurfOff) :
+		    (haveC ? gOP2C3TexCPhys :
 		    ((gOP2TexB || gOP2C3TexBPhys == 0U) ?
-		    gOP2C3TexBPhys : gOP2C3TexPhys);
+		    gOP2C3TexBPhys : gOP2C3TexPhys));
 		for (i = 1U; i < A306_MAX_MIP_LEVELS; i++) {
 			m[i] = 0U;
 			mb[i] = 0U;
@@ -7505,9 +7639,17 @@ OP2GPU8916::drawPrepare(void)
 		 * written -- and a witness that prints the intent instead of the
 		 * value is the defect this file's own rules name.
 		 */
-		if (!gOP2TexCSaid) {
+		/*
+		 * b634 -- THIS LINE DESCRIBES PAGE C, SO IT MUST NOT PRINT A
+		 * SURFACE'S NUMBERS. It reads d[1]/d[2]/mb[0], and on a band
+		 * draw those are the client's surface -- so without the
+		 * `!surfOk` guard the line would say "page C 64x4" and then
+		 * print CONST1 for 1242x2208. A witness that labels the wrong
+		 * subject is worse than none: the surface has its own SURF line.
+		 */
+		if (!surfOk && !gOP2TexCSaid) {
 			gOP2TexCSaid = true;
-			IOLog("OP2 GPU8916 F4b-2b: b633 DESCRIPTOR page C 0x%08x "
+			IOLog("OP2 GPU8916 F4b-2b: b634 DESCPAGEC page C 0x%08x "
 			    "%ux%u RGBA8 pitch %u, PITCHALIGN %u; CONST0 "
 			    "0x%08x CONST1 0x%08x CONST2 0x%08x INDX 14 -> "
 			    "mip[0] 0x%08x. uv 0.15/0.55/0.85 -> texel "
@@ -7524,6 +7666,65 @@ OP2GPU8916::drawPrepare(void)
 			    (unsigned)d[1],
 			    (unsigned)d[2],
 			    (unsigned)mb[0]);
+		}
+		/*
+		 * b634 -- THE BLAST-RADIUS WITNESS.
+		 *
+		 * The claim this boot rests on is that a descriptor written for
+		 * the band's arm cannot reach the client's draws, because the
+		 * state is latched per arm (7.106) and the band is its own ring
+		 * submission. That is a CLAIM, so it is witnessed rather than
+		 * assumed: the first draw that is NOT a band draw prints its own
+		 * three dwords. If they describe page C while the band's line
+		 * describes the surface, the separation held; if they match the
+		 * band's line, it did not and no band colour is a reading of the
+		 * surface alone.
+		 */
+		if (surfOk) {
+			/*
+			 * This draw IS the band's: it described the client's
+			 * surface. Everything after it must NOT.
+			 */
+			gOP2TexBandRan = true;
+		}
+		if (!surfOk && !gOP2TexOtherSaid) {
+			gOP2TexOtherSaid = true;
+			IOLog("OP2 GPU8916 F4b-2b: b634 NONBAND descriptor "
+			    "CONST1 0x%08x CONST2 0x%08x mip[0] 0x%08x -- a "
+			    "non-band draw must still describe page C "
+			    "(CONST1 0x%08x CONST2 0x%08x); if these match the "
+			    "band's line the per-arm separation did not hold\n",
+			    (unsigned)d[1], (unsigned)d[2], (unsigned)mb[0],
+			    (unsigned)A306_TEXCONST1,
+			    (unsigned)A306_TEXCONST2);
+		}
+		/*
+		 * b634 -- AND THE LINE THAT ACTUALLY TESTS THE CLAIM.
+		 *
+		 * The one above can only fire before the band has run, because
+		 * the client draws every frame. This one fires on the first
+		 * non-band draw AFTER the band described the client's surface,
+		 * and it is the only evidence that the descriptor written for
+		 * the band's arm did not leak into the client's draws.
+		 *
+		 * It prints the same two dwords as its own expected page C
+		 * constants, so a reader can compare the ACTUAL against the
+		 * EXPECTED on one line rather than across two.
+		 */
+		if (!surfOk && gOP2TexBandRan && !gOP2TexAfterSaid) {
+			gOP2TexAfterSaid = true;
+			IOLog("OP2 GPU8916 F4b-2b: b634 NONBANDAFTER descriptor "
+			    "CONST1 0x%08x CONST2 0x%08x mip[0] 0x%08x -- the "
+			    "first non-band draw AFTER the band's own; it must "
+			    "still describe page C (CONST1 0x%08x CONST2 "
+			    "0x%08x), and a CONST1 of 0x%08x here would mean "
+			    "the band's descriptor reached the client's "
+			    "draws\n",
+			    (unsigned)d[1], (unsigned)d[2], (unsigned)mb[0],
+			    (unsigned)A306_TEXCONST1,
+			    (unsigned)A306_TEXCONST2,
+			    (unsigned)((gOP2TexSurfW << 14) |
+			    gOP2TexSurfH));
 		}
 		if (gOP2TexSaid++ == 0U) {
 			IOLog("OP2 GPU8916 F4b-2b: b561 TEX page 0x%08x, %ux%u "
@@ -21125,6 +21326,16 @@ OP2GPU8916::start(IOService *provider)
 	 * varying set is unchanged.
 	 */
 	/*
+	 * b634 -- THE IDENTITY MARKER FOR THIS BUILD. Own string, own word.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b634 M6.2c SURFSUBJ -- the band's texture "
+	    "subject is the CLIENT'S own surface (1242x2208 at bpr 5120), "
+	    "described from the surface's own geometry and predicted by a CPU "
+	    "read of the pixel the TP must fetch, with the count of reads that "
+	    "actually executed; the client's own draws keep page C, and a "
+	    "NONBANDAFTER line proves the per-arm separation on the far side of "
+	    "the band\n");
+	/*
 	 * b633 -- THE IDENTITY MARKER FOR THIS BUILD.
 	 *
 	 * Same rule as b632's below, and it is the rule that matters: this
@@ -23958,10 +24169,174 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * varying, for the reason b560 paid for.
 	 */
 	gOP2BandProg = 1U;
+	/*
+	 * b634 -- THE BAND'S SUBJECT BECOMES THE CLIENT'S OWN SURFACE.
+	 *
+	 * Everything above this line is b633's. This block is the whole of the
+	 * change: find the surface this draw was asked for, take its physical
+	 * address and geometry, and read the three probe pixels on the CPU so
+	 * the log carries the prediction BEFORE any colour exists.
+	 *
+	 * THE THREE CONDITIONS ARE NOT DECORATION. `contig` because the GPU
+	 * addresses a surface by physical address through an identity map, so a
+	 * scattered surface would be read as garbage at a plausible address;
+	 * `below4g` because the TP has 32-bit addresses; and the bounds check
+	 * on each probe because a pixel past the allocation would be a fault
+	 * this boot did not ask about.
+	 *
+	 * If any of them fails the five globals stay zero, `surfOk` in
+	 * drawPrepare() is false, and the band measures PAGE C -- the known
+	 * subject -- instead of an address of 0. An unusable surface must not
+	 * turn into a null about the descriptor.
+	 */
+	{
+		OP2Surface *s = op2_surface_copy(id);
+		IOPhysicalLength segLen = 0;
+		uint64_t phys = 0;
+
+		gOP2TexSurfPhys = 0U;
+		gOP2TexSurfOff = 0U;
+		gOP2TexSurfW = 0U;
+		gOP2TexSurfH = 0U;
+		gOP2TexSurfPitch = 0U;
+		if (s == NULL) {
+			if (!gOP2TexSurfSaid) {
+				gOP2TexSurfSaid = true;
+				IOLog("OP2 GPU8916 F4b-2b: b634 NOSURF id %u -- no "
+				    "such surface; the band keeps page C and "
+				    "this boot says nothing about the client's "
+				    "frame\n", (unsigned)id);
+			}
+		} else if (s->memory == NULL) {
+			IOLog("OP2 GPU8916 F4b-2b: b634 NOSURF id %u -- surface "
+			    "has no memory descriptor; page C\n",
+			    (unsigned)id);
+		} else {
+			phys = (uint64_t)s->memory->getPhysicalSegment(0,
+			    &segLen);
+			if (phys == 0U ||
+			    phys + (uint64_t)s->allocSize > 0x100000000ULL ||
+			    segLen < (IOPhysicalLength)s->allocSize) {
+				IOLog("OP2 GPU8916 F4b-2b: b634 NOSURF id %u "
+				    "phys 0x%llx seg 0x%llx size %u -- not one "
+				    "run below 4 GB, so the TP cannot address "
+				    "it; page C\n", (unsigned)id, phys,
+				    (uint64_t)segLen, s->allocSize);
+			} else if (s->width == 0U || s->height == 0U ||
+			    s->width > 0x3fffU || s->height > 0x3fffU ||
+			    s->bytesPerRow == 0U ||
+			    s->bytesPerRow > 0x3ffffU) {
+				IOLog("OP2 GPU8916 F4b-2b: b634 NOSURF id %u "
+				    "%ux%u bpr %u -- does not fit the "
+				    "descriptor's fields (W/H 14 bits, PITCH "
+				    "18); page C\n", (unsigned)id,
+				    s->width, s->height, s->bytesPerRow);
+			} else {
+				const uintptr_t kaddr = s->kernelAddress();
+				uint32_t i;
+				/*
+				 * b634 -- HOW MANY PREDICTIONS ARE ACTUALLY
+				 * MEASUREMENTS.
+				 *
+				 * A prediction of 0x00000000 is ambiguous: the
+				 * client's frame may be black there, or the read
+				 * may have been SKIPPED because kaddr was 0 or
+				 * the texel fell outside the allocation. Those are
+				 * "black" and "never got there", and the project's
+				 * rule is that a check must tell them apart. So
+				 * the count of reads that actually executed is
+				 * printed beside the predictions, and the runner
+				 * refuses when it is not 3/3 rather than reading a
+				 * skipped read as a black pixel.
+				 */
+				uint32_t nread = 0U;
+
+				gOP2TexSurfPhys = (uint32_t)phys;
+				gOP2TexSurfOff = s->offset;
+				gOP2TexSurfW = s->width;
+				gOP2TexSurfH = s->height;
+				gOP2TexSurfPitch = s->bytesPerRow;
+				for (i = 0; i < A306_TEX_UV_PROBES; i++) {
+					union { uint32_t u; float f; } c;
+					uint32_t tx, ty;
+					uint64_t off;
+					uint32_t v = 0U;
+
+					c.u = kOp2TexUVSurf[i].bits;
+					tx = (uint32_t)(c.f *
+					    (float)gOP2TexSurfW);
+					ty = (uint32_t)(c.f *
+					    (float)gOP2TexSurfH);
+					off = (uint64_t)gOP2TexSurfOff +
+					    (uint64_t)ty * gOP2TexSurfPitch +
+					    (uint64_t)tx * 4U;
+					if (kaddr != 0U && tx < gOP2TexSurfW &&
+					    ty < gOP2TexSurfH &&
+					    off + 4U <= (uint64_t)s->allocSize) {
+						v = *(const uint32_t *)
+						    (kaddr + (uintptr_t)off);
+						nread++;
+					}
+					gOP2TexSurfTX[i] = tx;
+					gOP2TexSurfTY[i] = ty;
+					gOP2TexSurfPred[i] = v;
+				}
+				if (!gOP2TexSurfSaid) {
+					gOP2TexSurfSaid = true;
+					IOLog("OP2 GPU8916 F4b-2b: b634 SURF "
+					    "id %u 0x%08x+0x%x %ux%u bpr %u "
+					    "seg 0x%llx kaddr 0x%llx read %u/3 "
+					    "-- the subject is the "
+					    "CLIENT'S frame; predict by CPU "
+					    "read: (u 0.40 -> texel %u,%u) "
+					    "0x%08x, (0.62 -> %u,%u) 0x%08x, "
+					    "(0.85 -> %u,%u) 0x%08x\n",
+					    (unsigned)id,
+					    (unsigned)gOP2TexSurfPhys,
+					    (unsigned)gOP2TexSurfOff,
+					    (unsigned)gOP2TexSurfW,
+					    (unsigned)gOP2TexSurfH,
+					    (unsigned)gOP2TexSurfPitch,
+					    (uint64_t)segLen,
+					    (uint64_t)kaddr,
+					    (unsigned)nread,
+					    (unsigned)gOP2TexSurfTX[0],
+					    (unsigned)gOP2TexSurfTY[0],
+					    (unsigned)gOP2TexSurfPred[0],
+					    (unsigned)gOP2TexSurfTX[1],
+					    (unsigned)gOP2TexSurfTY[1],
+					    (unsigned)gOP2TexSurfPred[1],
+					    (unsigned)gOP2TexSurfTX[2],
+					    (unsigned)gOP2TexSurfTY[2],
+					    (unsigned)gOP2TexSurfPred[2]);
+				}
+			}
+		}
+		if (s != NULL) {
+			s->release();
+		}
+	}
 	gOP2TexUVN = 1U + (gOP2TexUVSeq++ % A306_TEX_UV_PROBES);
 	{
-		const uint32_t tx = kOp2TexUV[gOP2TexUVN - 1U].tx;
-		const uint32_t ty = kOp2TexUV[gOP2TexUVN - 1U].ty;
+		/*
+		 * b634 -- THE PREDICTION DEPENDS ON THE SUBJECT. Page C's texels
+		 * are a known encoding, so its prediction is a literal; the
+		 * client's surface is not ours, so its prediction is the CPU's
+		 * own read of the same address (gOP2TexSurfPred). Printing page
+		 * C's texel while the descriptor named the surface would be the
+		 * `sw 32` beside `w 1242` defect with a whole frame behind it.
+		 */
+		const bool surf = (gOP2TexSurfPhys != 0U);
+		const uint32_t tx = surf ?
+		    gOP2TexSurfTX[gOP2TexUVN - 1U] :
+		    kOp2TexUV[gOP2TexUVN - 1U].tx;
+		const uint32_t ty = surf ?
+		    gOP2TexSurfTY[gOP2TexUVN - 1U] :
+		    kOp2TexUV[gOP2TexUVN - 1U].ty;
+		const uint32_t hit = surf ?
+		    gOP2TexSurfPred[gOP2TexUVN - 1U] :
+		    (0xff000000U | (A306_TEX_C_MARK << 16) |
+		    ((ty & 0xffU) << 8) | (tx & 0xffU));
 		const uint32_t *p = kOp2FsProgs[gOP2BandProg].prog;
 
 		/*
@@ -23993,14 +24368,16 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * DESCRIPTOR line, so this one stays short enough that one draw
 		 * is one line.
 		 */
-		IOLog("OP2 GPU8916 F4b-2b: b633 BAND %ux%u probe %u uv "
-		    "0x%08x prog %s op 0x%08x 0x%08x -- one texel of page C; "
-		    "predict texel (%u,%u) -> 0xff80%02x%02x\n",
+		IOLog("OP2 GPU8916 F4b-2b: b634 BAND %ux%u probe %u uv "
+		    "0x%08x prog %s op 0x%08x 0x%08x -- one texel of %s; "
+		    "predict texel (%u,%u) -> 0x%08x\n",
 		    (unsigned)w, (unsigned)h, (unsigned)gOP2TexUVN,
-		    (unsigned)kOp2TexUV[gOP2TexUVN - 1U].bits,
+		    (unsigned)(surf ? kOp2TexUVSurf[gOP2TexUVN - 1U].bits :
+		    kOp2TexUV[gOP2TexUVN - 1U].bits),
 		    kOp2FsProgs[gOP2BandProg].name,
 		    (unsigned)p[0], (unsigned)p[1],
-		    (unsigned)tx, (unsigned)ty, (unsigned)ty, (unsigned)tx);
+		    surf ? "the CLIENT'S surface (CPU read)" : "page C",
+		    (unsigned)tx, (unsigned)ty, (unsigned)hit);
 	}
 	IOLog("OP2 GPU8916 F4b-2b: b623 band %ux%u var %u -- the varying is "
 	    "written to the colour, so the criterion is the CONTENT: every "
@@ -24088,6 +24465,18 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		gOP2BandTex = 0U;      /* b618: and the band's texture state */
 		gOP2BandProg = 0U;     /* b632: and the sampler override */
 		gOP2TexUVN = 0U;       /* b632: and the coordinate */
+		/*
+		 * b634 -- AND THE SURFACE SUBJECT, ON THIS PATH TOO. A phys
+		 * left set would make the NEXT band draw describe the surface
+		 * while this one's stream was refused -- and the draw after
+		 * that would report a colour against a descriptor it never
+		 * used. The b560 shape: a flag with no writer still set.
+		 */
+		gOP2TexSurfPhys = 0U;
+		gOP2TexSurfOff = 0U;
+		gOP2TexSurfW = 0U;
+		gOP2TexSurfH = 0U;
+		gOP2TexSurfPitch = 0U;
 		gOP2BlendOn = false;
 		op2_gpu8916_draw_end();
 		IOLog("OP2 GPU8916 F4b-2b: b587 M3 surface %u box %u REFUSED by "
@@ -24105,6 +24494,12 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	gOP2BandTex = 0U;          /* b618: and the band's texture state */
 	gOP2BandProg = 0U;         /* b632: and the sampler override */
 	gOP2TexUVN = 0U;           /* b632: and the coordinate */
+	/* b634: and the surface subject, for the same reason as above. */
+	gOP2TexSurfPhys = 0U;
+	gOP2TexSurfOff = 0U;
+	gOP2TexSurfW = 0U;
+	gOP2TexSurfH = 0U;
+	gOP2TexSurfPitch = 0U;
 	gOP2BlendOn = false;       /* b601: the blend goes with it */
 	op2_gpu8916_draw_end();
 	/*
