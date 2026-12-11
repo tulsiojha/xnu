@@ -3644,8 +3644,8 @@ static const uint32_t kIr3SamTex[10] = {
  */
 #define A306_FRAGCOORD_V_DIV    512U
 static const uint32_t kIr3FragCoordTex[10] = {
-	0x10080000U, 0x40C00004U,   /* mul.f32 r1.x, r0.x, c2.x              */
-	0x10090001U, 0x40C00005U,   /* mul.f32 r1.y, r0.y, c2.y              */
+	0x10100000U, 0x40C00004U,   /* mul.f32 r1.x, r0.x, c2.x  (b639)      */
+	0x10110001U, 0x40C00005U,   /* mul.f32 r1.y, r0.y, c2.y  (b639)      */
 	0x00000009U, 0xa0c01f00U,   /* sam.f32 r0.xyzw, r1.xy, s#0, t#0      */
 	0x00000000U, 0x03000000U,   /* end                                   */
 	0x00000000U, 0x00000000U,   /* nop -- padding to five, unreachable   */
@@ -5451,6 +5451,48 @@ static const uint32_t kFsConst[16] = {
 	 * one) -- so a sampler in the path shows up as a change in the
 	 * white/black balance, which is a second, independent witness in
 	 * the same direction.
+	 */
+	/*
+	 * b639 -- THE OPERAND INDEX IS OFFSET BY EIGHT, AND TWO BOOTS MEASURED IT.
+	 *
+	 * b638 put 1/1242 and 1/512 into kFsConst[0] and kFsConst[1] on the
+	 * belief that the program's SRC2 0x1008 reached kFsConst[8]. It does
+	 * not. With kFsConst[0..1] = (0.25, 0.5) the band sampled texel
+	 * (16, 2); with (1/1242, 1/512) it sampled texel (0, 0). The UV is
+	 * r0 * kFsConst[0..1] -- the FIRST TWO DWORDS OF THE TABLE, reached
+	 * by operand index 8.
+	 *
+	 * Solving both boots for r0 (u = r0.x * K.x, tx = floor(u * 64)):
+	 *
+	 *   b637  K = (0.25, 0.5)     texel (16,2) -> r0.x in [1.000,1.062)
+	 *                                              r0.y in [1.000,1.500)
+	 *   b638  K = (1/1242,1/512)  texel (0,0)  -> r0.x in [0.000,19.406)
+	 *                                              r0.y in [0.000,128.0)
+	 *   INTERSECTION: r0 = (1.0, 1.0..1.5)
+	 *
+	 * r0 IS (1,1). IT IS NOT THE FRAGMENT POSITION, and it is the same
+	 * constant in both boots, so COORD_MASK's coord 3 (witnessed on the
+	 * band's own ring stream) is not putting the coordinate into r0.
+	 * A constant r0 makes the UV constant, which is exactly what b637
+	 * and b638 both measured: one texel per draw, and the sampled texel
+	 * moved with the scale because r0 did not move at all.
+	 *
+	 * SO THE OPERAND MUST NAME kFsConst[8], WHICH IS INDEX 16.
+	 *   0x10080000 -> 0x10100000   SRC2 0x1008 -> 0x1010 = index 16
+	 *   0x10090001 -> 0x10110001   SRC2 0x1009 -> 0x1011 = index 17
+	 * SRC1 (bits 0:15) and DST (the low byte of the second dword) are
+	 * untouched: 0x0000/0x0001 and 0x04/0x05, i.e. r0.x/r0.y in and
+	 * r1.x/r1.y out. ir3-cat2.xml #instruction-cat2-2src fixes the
+	 * layout: SRC1 low 0 high 15, SRC2 low 16 high 31. The low byte of
+	 * the SECOND dword is DST, NOT a constant index -- reading it as one
+	 * is what b638 did, and it cost a boot to learn.
+	 *
+	 * WHAT b639 WILL AND WILL NOT SETTLE. If r0 is genuinely (1,1) then
+	 * u = 1/1242 and the answer is texel (0,0) again -- the same output
+	 * by a different path, which proves the operand fix and proves r0
+	 * is constant in one boot. If the ramp appears, then r0 DOES carry
+	 * the coordinate and the only fault was the operand offset. Both
+	 * outcomes are decisive; neither is a null.
 	 */
 	0x3e800000U, 0x3f000000U, 0x3f400000U, 0x3f800000U,
 	/*
@@ -21667,10 +21709,10 @@ OP2GPU8916::start(IOService *provider)
 	 * prints conditionally. FRAGCOORD is here and nowhere else in the source,
 	 * so a preflight that greps for it is grepping a compiled literal.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b637 M6.3c STATERESTORE -- the band SAVES the "
-	    "FS page's ten dwords before writing its program and puts those "
-	    "back after the draw, so the restore reproduces the STATE and not "
-	    "an index; RBRC prints only for the band's own width\n");
+	IOLog("OP2 GPU8916 F4b-2b: b639 M6.3e IDX16 -- the constant operand "
+	    "index is offset by 8: SRC2 0x1008 reached kFsConst[0], so the "
+	    "band multiplied r0 by 0.25/0.5 and two boots solve r0 = (1,1); "
+	    "this build names index 16, which is kFsConst[8]\n");
 	/*
 	 * b634 -- THE IDENTITY MARKER FOR THIS BUILD. Own string, own word.
 	 */
