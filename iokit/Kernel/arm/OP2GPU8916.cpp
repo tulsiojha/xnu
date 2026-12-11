@@ -21709,10 +21709,11 @@ OP2GPU8916::start(IOService *provider)
 	 * prints conditionally. FRAGCOORD is here and nowhere else in the source,
 	 * so a preflight that greps for it is grepping a compiled literal.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b639 M6.3e IDX16 -- the constant operand "
-	    "index is offset by 8: SRC2 0x1008 reached kFsConst[0], so the "
-	    "band multiplied r0 by 0.25/0.5 and two boots solve r0 = (1,1); "
-	    "this build names index 16, which is kFsConst[8]\n");
+	IOLog("OP2 GPU8916 F4b-2b: b640 M6.3f HLSQREAD -- the constant index "
+	    "field is 3 bits and spans kFsConst[0..7], so c2 is unreachable "
+	    "from an FS instruction; r0 solves to (1,1) in three boots, so "
+	    "this build READS BACK 0x2201 to see which register the fragment "
+	    "coordinate is actually placed in\n");
 	/*
 	 * b634 -- THE IDENTITY MARKER FOR THIS BUILD. Own string, own word.
 	 */
@@ -23034,6 +23035,46 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 				    ((c0 & (1U << 2)) != 0U))
 				    ? "the pair LANDED"
 				    : "the pair did NOT land");
+			}
+			/*
+			 * b640 -- IS THE FRAGMENT COORDINATE PLACED WHERE THE
+			 * SHADER READS IT?
+			 *
+			 * 7.186 assumed A3XX_HLSQ_CONTROL_1_REG's reset value
+			 * is 0, i.e. FRAGCOORDXYREGID = regid(0,0) = r0, and
+			 * concluded "nothing has to be programmed on that
+			 * side". Three boots now solve r0 = (1,1) -- b637,
+			 * b638, b639 -- and a constant (1,1) is exactly what
+			 * a coordinate placed in a register the shader does
+			 * NOT read would look like.
+			 *
+			 * a3xx.xml 0x2201: FRAGCOORDXYREGID is bits 16:23 and
+			 * FRAGCOORDZWREGID bits 24:31. Reading the register
+			 * back adds no draw code and no call, so it does not
+			 * carry the b603/b606/b607 panic risk that every
+			 * WRITE to this area has carried.
+			 *
+			 * The decode prints the register number AND the
+			 * component separately, because a nonzero field is not
+			 * the finding on its own -- the finding is whether the
+			 * register it names is r0.
+			 */
+			{
+				const uint32_t h1 = op2_rd(gpu,
+				    A3XX_HLSQ_CONTROL_1_REG * 4U);
+				const uint32_t hxy = (h1 >> 16) & 0xffU;
+				const uint32_t hzw = (h1 >> 24) & 0xffU;
+
+				IOLog("OP2 GPU8916 F4b-2b: b640 HLSQ1 0x%08x "
+				    "XYREGID %u -> r%u.%c ZWREGID %u -> r%u.%c "
+				    "-- the shader reads r0.xy, so a register "
+				    "other than r0 means the coordinate is "
+				    "placed where nothing reads it\n",
+				    (unsigned)h1,
+				    (unsigned)hxy, (unsigned)(hxy >> 2),
+				    "xyzw"[hxy & 3U],
+				    (unsigned)hzw, (unsigned)(hzw >> 2),
+				    "xyzw"[hzw & 3U]);
 			}
 		}
 	}
