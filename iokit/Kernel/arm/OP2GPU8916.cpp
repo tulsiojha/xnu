@@ -4200,6 +4200,15 @@ static bool     gOP2BandRestoreSaid;
  * are the same reading.
  */
 static bool     gOP2C3RbrcSaid;
+/*
+ * b637 -- AND ONE FOR THE STREAM THAT DID NOT MATCH. b636's witness fired on a
+ * 64-wide stream while the band is 1242, and the log could not say so: the line
+ * simply claimed to be "the band stream's". The attributable line below only
+ * prints when the width matches; this second one prints the FIRST stream that
+ * did not, so a boot where the band's own stream never arrives still says which
+ * stream the witness saw instead of leaving a false attribution in the log.
+ */
+static bool     gOP2C3RbrcOtherSaid;
 static uint32_t gOP2TexUVN;
 static uint32_t gOP2TexUVSeq;
 /*
@@ -12119,14 +12128,34 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * Gated on gOP2BandProg so it is the BAND's stream and not the
 		 * sweep's: the band is the only caller that sets it.
 		 */
-		if (gOP2BandProg != 0U && !gOP2C3RbrcSaid) {
-			gOP2C3RbrcSaid = true;
-			IOLog("OP2 GPU8916 F4b-2b: b635 RBRC 0x%08x bin %u coord %u "
-			    "-- the band stream's RB_RENDER_CONTROL; coord 0 "
-			    "means COORD_MASK never reached the ring\n",
-			    (unsigned)rbrc,
-			    (unsigned)((rbrc >> 4) & 0xffU),
-			    (unsigned)((rbrc >> 14) & 3U));
+		{
+			const uint32_t rbrcBin = (rbrc >> 4) & 0xffU;
+			const uint32_t bandBin =
+			    (gOP2M3BandW >> 5) & 0xffU;
+
+			if (gOP2BandProg != 0U && gOP2M3BandW != 0U &&
+			    rbrcBin == bandBin && !gOP2C3RbrcSaid) {
+				gOP2C3RbrcSaid = true;
+				IOLog("OP2 GPU8916 F4b-2b: b637 RBRC 0x%08x "
+				    "bin %u coord %u w %u -- the BAND's OWN "
+				    "stream, matched on its width; coord 0 "
+				    "means COORD_MASK never reached it\n",
+				    (unsigned)rbrc, (unsigned)rbrcBin,
+				    (unsigned)((rbrc >> 14) & 3U),
+				    (unsigned)gOP2M3BandW);
+			} else if (gOP2BandProg != 0U &&
+			    gOP2M3BandW != 0U && rbrcBin != bandBin &&
+			    !gOP2C3RbrcOtherSaid) {
+				gOP2C3RbrcOtherSaid = true;
+				IOLog("OP2 GPU8916 F4b-2b: b637 RBRCOTHER "
+				    "0x%08x bin %u w %u -- NOT the band "
+				    "(bin %u w %u), so this value says "
+				    "nothing about the band's enable\n",
+				    (unsigned)rbrc, (unsigned)rbrcBin,
+				    (unsigned)gOP2C3Geom->w,
+				    (unsigned)bandBin,
+				    (unsigned)gOP2M3BandW);
+			}
 		}
 		const uint32_t bufInfo = 8U |
 		    (((gOP2C3Geom->pitch >> 5) & 0x7fffU) << 17);
@@ -21638,10 +21667,10 @@ OP2GPU8916::start(IOService *provider)
 	 * prints conditionally. FRAGCOORD is here and nowhere else in the source,
 	 * so a preflight that greps for it is grepping a compiled literal.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b636 M6.3b PROGWRITE -- the band WRITES the "
-	    "program it names into the FS page the bind declares, flush + "
-	    "cache-invalidate + re-arm, read back before the draw; b635 named "
-	    "fo4 and ran fo1 because it wrote no page\n");
+	IOLog("OP2 GPU8916 F4b-2b: b637 M6.3c STATERESTORE -- the band SAVES the "
+	    "FS page's ten dwords before writing its program and puts those "
+	    "back after the draw, so the restore reproduces the STATE and not "
+	    "an index; RBRC prints only for the band's own width\n");
 	/*
 	 * b634 -- THE IDENTITY MARKER FOR THIS BUILD. Own string, own word.
 	 */
@@ -24409,8 +24438,33 @@ op2_gpu8916_draw_waited(void)
  * colours do that. But without it, "the ramp did not appear" and "the write
  * never happened" are the same reading -- which is exactly b635's failure.
  */
+/*
+ * b637 -- THE RESTORE MUST REPRODUCE A STATE, NOT AN INDEX.
+ *
+ * b636 restored `kOp2FsProgs[gOP2FsProg]` and printed `prog 2` -- fo2,
+ * kIr3MovQuarter, 0x40404040 -- while the page had been bound from the NAME the
+ * shim passed (`b552 DEFERRED BIND ... prog 1 [fo1]`). gOP2FsProg is the
+ * DRIVER's index and is still its default 2 at that point; it does not name
+ * what the page holds. So the restore replaced fo1 with fo2 and every draw
+ * after the band ran the wrong shader -- the exact poisoning the restore was
+ * added to prevent.
+ *
+ * The fix is to read the page before overwriting it and write those ten dwords
+ * back afterwards. A restore that reconstructs its value from a belief about
+ * the state is not a restore; it is a second change wearing the first one's
+ * name.
+ */
 static void
-op2_band_fs_prog(uint32_t idx, uint32_t *first)
+op2_band_fs_save(uint32_t *prev)
+{
+	if (prev == NULL || gOP2ShaderFsVirt == NULL) {
+		return;
+	}
+	memcpy(prev, gOP2ShaderFsVirt, A306_INSTRLEN * 8U);
+}
+
+static void
+op2_band_fs_put(const uint32_t *prog, uint32_t *first)
 {
 	const uint32_t *rb;
 
@@ -24418,10 +24472,10 @@ op2_band_fs_prog(uint32_t idx, uint32_t *first)
 		first[0] = 0U;
 		first[1] = 0U;
 	}
-	if (gOP2ShaderFsVirt == NULL || idx >= (uint32_t)OP2_FS_PROG_COUNT) {
+	if (gOP2ShaderFsVirt == NULL || prog == NULL) {
 		return;
 	}
-	memcpy(gOP2ShaderFsVirt, kOp2FsProgs[idx].prog, A306_INSTRLEN * 8U);
+	memcpy(gOP2ShaderFsVirt, prog, A306_INSTRLEN * 8U);
 	op2_flush_dcache((vm_offset_t)gOP2ShaderFsVirt, PAGE_SIZE);
 	gOP2FsCacheInv = true;
 	gOP2FsRewrite = true;
@@ -24441,6 +24495,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	uint32_t waited;
 	bool locked;
 	uint32_t fsFirst[2] = { 0U, 0U };
+	uint32_t fsPrev[A306_INSTRLEN * 2U] = { 0U };
 
 	if (gOP2GPU8916Instance == NULL) {
 		IOLog("OP2 GPU8916 F4b-2b: b587 M3 surface %u -- the GPU service is "
@@ -24921,20 +24976,22 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * write did not land, and every colour after it is the old program rather
 	 * than a reading of the coordinate.
 	 */
-	op2_band_fs_prog(gOP2BandProg, fsFirst);
+	op2_band_fs_save(fsPrev);
+	op2_band_fs_put(kOp2FsProgs[gOP2BandProg].prog, fsFirst);
 	if (!gOP2BandProgSaid) {
 		gOP2BandProgSaid = true;
-		IOLog("OP2 GPU8916 F4b-2b: b636 PAGE 0x%08x prog %u first "
-		    "0x%08x 0x%08x -- written and flushed BEFORE the draw; "
-		    "prog 1 or 00000000 20244004 here means the write did "
-		    "not land\n",
+		IOLog("OP2 GPU8916 F4b-2b: b637 PAGE 0x%08x prog %u first "
+		    "0x%08x 0x%08x prev 0x%08x 0x%08x -- written and "
+		    "flushed BEFORE the draw; first must be the BAND's op "
+		    "dwords\n",
 		    (unsigned)gOP2ShaderFsPhys, (unsigned)gOP2BandProg,
-		    (unsigned)fsFirst[0], (unsigned)fsFirst[1]);
+		    (unsigned)fsFirst[0], (unsigned)fsFirst[1],
+		    (unsigned)fsPrev[0], (unsigned)fsPrev[1]);
 	}
 	gOP2M3BandW = w;
 	gOP2M3BandH = h;
 	if (!OP2GPU8916::drawSurface(id, box, &d)) {
-		op2_band_fs_prog(gOP2FsProg, NULL);
+		op2_band_fs_put(fsPrev, NULL);
 		gOP2M3BandW = 0U;
 		gOP2M3BandH = 0U;
 		gOP2BandTag = 0U;      /* b599: cleared on the refusal path too */
@@ -24977,15 +25034,15 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	{
 		uint32_t rb[2];
 
-		op2_band_fs_prog(gOP2FsProg, rb);
+		op2_band_fs_put(fsPrev, rb);
 		if (!gOP2BandRestoreSaid) {
 			gOP2BandRestoreSaid = true;
-			IOLog("OP2 GPU8916 F4b-2b: b636 RESTORE prog %u first "
-			    "0x%08x 0x%08x -- the page is back to the "
-			    "declared program before draw_end, so the sweep "
-			    "after this draw is unchanged\n",
-			    (unsigned)gOP2FsProg, (unsigned)rb[0],
-			    (unsigned)rb[1]);
+			IOLog("OP2 GPU8916 F4b-2b: b637 RESTORE first "
+			    "0x%08x 0x%08x saved 0x%08x 0x%08x -- the page "
+			    "holds what it held BEFORE the write; a mismatch "
+			    "means the restore did not reproduce the state\n",
+			    (unsigned)rb[0], (unsigned)rb[1],
+			    (unsigned)fsPrev[0], (unsigned)fsPrev[1]);
 		}
 	}
 	gOP2M3BandW = 0U;
