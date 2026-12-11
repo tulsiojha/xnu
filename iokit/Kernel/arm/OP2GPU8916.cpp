@@ -4183,6 +4183,17 @@ static uint32_t gOP2BandProg;
  */
 static bool     gOP2BandRampSaid;
 /*
+ * b636 -- THE PAGE WRITE AND ITS READBACK, each witnessed once.
+ *
+ * b635 proved that naming a program changes nothing: `gOP2BandProg` is read by
+ * the print and by stateProbe(), never by the draw, which writes no FS page at
+ * all. So the band now writes the page itself, and these two flags are the
+ * one-shot witnesses that the write landed (before the draw) and that the
+ * declared program was put back (after it).
+ */
+static bool     gOP2BandProgSaid;
+static bool     gOP2BandRestoreSaid;
+/*
  * b635 -- the band stream's RB_RENDER_CONTROL, printed once. See the RBRC
  * line in op2_c3_sysmem_stream_d: the COORD_MASK enable is a bit, a bit emits
  * no string, and without this witness "never asked for" and "not reachable"
@@ -21627,12 +21638,10 @@ OP2GPU8916::start(IOService *provider)
 	 * prints conditionally. FRAGCOORD is here and nowhere else in the source,
 	 * so a preflight that greps for it is grepping a compiled literal.
 	 */
-	IOLog("OP2 GPU8916 F4b-2b: b635 M6.3a FRAGCOORD -- the UV comes from the "
-	    "fragment coordinate and NOT from a varying: RB_RENDER_CONTROL."
-	    "COORD_MASK is set to X|Y for the band's stream, and a new FS entry "
-	    "multiplies r0.xy by c2 = (1/1242, 1/512) before sampling page C, so "
-	    "a correct read is a 2-D ramp of page C's texels rather than one "
-	    "texel per draw. The varying stays parked and is not on this path\n");
+	IOLog("OP2 GPU8916 F4b-2b: b636 M6.3b PROGWRITE -- the band WRITES the "
+	    "program it names into the FS page the bind declares, flush + "
+	    "cache-invalidate + re-arm, read back before the draw; b635 named "
+	    "fo4 and ran fo1 because it wrote no page\n");
 	/*
 	 * b634 -- THE IDENTITY MARKER FOR THIS BUILD. Own string, own word.
 	 */
@@ -24371,6 +24380,59 @@ op2_gpu8916_draw_waited(void)
  * below is how many draws blocked on this one: 0 means the sweep was idle,
  * and anything else is the collision that used to be a panic.
  */
+/*
+ * b636 -- WRITE THE PROGRAM THE DRAW NAMES, FLUSH, RE-ARM, AND READ IT BACK.
+ *
+ * §7.186 found that b635's whole change was inert: the BAND line printed
+ * `kOp2FsProgs[gOP2BandProg].prog` -- a table lookup -- while the FS page still
+ * held fo1, because op2_gpu8916_draw_band writes no page. Naming a program is
+ * not running it.
+ *
+ * This is the protocol b558 established and b621 re-measured, in the same order
+ * and with the same three flags the one-shot sampler install uses (:4945):
+ *
+ *   write the page the BIND DECLARES (gOP2ShaderFsVirt, whose physical address
+ *   is what drawInto() puts in the flip bind at :22900)
+ *   flush the dcache, because the GPU reads physical memory
+ *   gOP2FsCacheInv -- the SP caches a program by ADDRESS, so a new payload at
+ *       the same address is not re-fetched without it
+ *   gOP2FsRewrite -- the re-arm
+ *   gOP2FsFlipPending -- the bind that actually LOADS the store, issued by
+ *       drawInto() before this draw's own packets
+ *
+ * NO ADDRESS MOVES. The page stays where it has always been; only its contents
+ * change. That is deliberate: a new address would make this boot differ from
+ * b635 in two ways and neither would be attributable.
+ *
+ * The readback is the precondition, not the measurement. It proves the write
+ * landed in the page the bind names; it cannot prove the GPU executed it. The
+ * colours do that. But without it, "the ramp did not appear" and "the write
+ * never happened" are the same reading -- which is exactly b635's failure.
+ */
+static void
+op2_band_fs_prog(uint32_t idx, uint32_t *first)
+{
+	const uint32_t *rb;
+
+	if (first != NULL) {
+		first[0] = 0U;
+		first[1] = 0U;
+	}
+	if (gOP2ShaderFsVirt == NULL || idx >= (uint32_t)OP2_FS_PROG_COUNT) {
+		return;
+	}
+	memcpy(gOP2ShaderFsVirt, kOp2FsProgs[idx].prog, A306_INSTRLEN * 8U);
+	op2_flush_dcache((vm_offset_t)gOP2ShaderFsVirt, PAGE_SIZE);
+	gOP2FsCacheInv = true;
+	gOP2FsRewrite = true;
+	gOP2FsFlipPending = true;
+	if (first != NULL) {
+		rb = (const uint32_t *)gOP2ShaderFsVirt;
+		first[0] = rb[0];
+		first[1] = rb[1];
+	}
+}
+
 extern "C" int
 op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
     uint32_t tag, uint32_t alpha, uint32_t clipW, uint32_t var)
@@ -24378,6 +24440,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	OP2GPU8916::DrawResult d;
 	uint32_t waited;
 	bool locked;
+	uint32_t fsFirst[2] = { 0U, 0U };
 
 	if (gOP2GPU8916Instance == NULL) {
 		IOLog("OP2 GPU8916 F4b-2b: b587 M3 surface %u -- the GPU service is "
@@ -24844,9 +24907,34 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * reader, and a global that outlives its draw is the b560 shape of
 	 * defect -- a flag with no writer still set.
 	 */
+	/*
+	 * b636 -- THE PAGE IS WRITTEN BEFORE THE DRAW, AND READ BACK.
+	 *
+	 * Everything above this line only NAMES a program. This is the write that
+	 * makes the name true: the named program goes into the FS page the bind
+	 * declares, the cache is invalidated so the SP re-fetches it, and the
+	 * re-arm is left pending for drawInto() to issue as a bind before this
+	 * draw's own packets.
+	 *
+	 * The readback is printed ONCE and it is the precondition §7.186 said the
+	 * last boot lacked: if these two dwords are fo1's (00000000 20244004) the
+	 * write did not land, and every colour after it is the old program rather
+	 * than a reading of the coordinate.
+	 */
+	op2_band_fs_prog(gOP2BandProg, fsFirst);
+	if (!gOP2BandProgSaid) {
+		gOP2BandProgSaid = true;
+		IOLog("OP2 GPU8916 F4b-2b: b636 PAGE 0x%08x prog %u first "
+		    "0x%08x 0x%08x -- written and flushed BEFORE the draw; "
+		    "prog 1 or 00000000 20244004 here means the write did "
+		    "not land\n",
+		    (unsigned)gOP2ShaderFsPhys, (unsigned)gOP2BandProg,
+		    (unsigned)fsFirst[0], (unsigned)fsFirst[1]);
+	}
 	gOP2M3BandW = w;
 	gOP2M3BandH = h;
 	if (!OP2GPU8916::drawSurface(id, box, &d)) {
+		op2_band_fs_prog(gOP2FsProg, NULL);
 		gOP2M3BandW = 0U;
 		gOP2M3BandH = 0U;
 		gOP2BandTag = 0U;      /* b599: cleared on the refusal path too */
@@ -24875,6 +24963,30 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		    "drawSurface -- the reason is the line above this one\n",
 		    (unsigned)id, (unsigned)box);
 		return -2;
+	}
+	/*
+	 * b636 -- AND THE DECLARED PROGRAM GOES BACK BEFORE THE LOCK IS RELEASED.
+	 *
+	 * The write above is one draw long, like the tag, the alpha, the scissor,
+	 * the varying and the texture state. Leaving fo4 in the page would change
+	 * every draw AFTER the band -- the sweep samples c0.xy, and fo4 ignores
+	 * it -- so a boot that fixed the band's shader and broke the sweep's would
+	 * be a worse trade than the one it was fixing. Restoring is a second write
+	 * and a second re-arm; the bind is the same shape that retired 4/4.
+	 */
+	{
+		uint32_t rb[2];
+
+		op2_band_fs_prog(gOP2FsProg, rb);
+		if (!gOP2BandRestoreSaid) {
+			gOP2BandRestoreSaid = true;
+			IOLog("OP2 GPU8916 F4b-2b: b636 RESTORE prog %u first "
+			    "0x%08x 0x%08x -- the page is back to the "
+			    "declared program before draw_end, so the sweep "
+			    "after this draw is unchanged\n",
+			    (unsigned)gOP2FsProg, (unsigned)rb[0],
+			    (unsigned)rb[1]);
+		}
 	}
 	gOP2M3BandW = 0U;
 	gOP2M3BandH = 0U;
