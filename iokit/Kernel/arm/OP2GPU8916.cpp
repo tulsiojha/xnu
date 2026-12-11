@@ -3524,6 +3524,133 @@ static const uint32_t kIr3SamTex[10] = {
 	0x00000000U, 0x00000000U,   /* nop -- padding to five, unreachable   */
 };
 
+/*
+ * b635 -- kIr3FragCoordTex: THE UV COMES FROM THE FRAGMENT COORDINATE, AND
+ * THAT IS NOT A VARYING.
+ *
+ * WHY THIS EXISTS. Every attempt to give the sampler a per-fragment UV has
+ * gone through the VS -> FS linkage, and every one of them parks the pipe
+ * (7.166-171: `fences 3/4`, `busy VPC,SP,HLSQ`, `fault 0`, a WAIT and never a
+ * rejection). b623 closed the producer's registers, b627 the consumer's count,
+ * b628 TOTALVSOUTVAR at 0/1/2, b629 the export register. The invariant left is
+ * a binary: declare anything and it hangs. So the question this program asks is
+ * whether a per-fragment coordinate can be had WITHOUT declaring anything.
+ *
+ * THE REFERENCE SAYS YES, AND IT IS NOT A GUESS. In fd3 the fragment
+ * coordinate is not interpolated at all -- it is placed in a REGISTER and the
+ * fragment shader reads it directly:
+ *
+ *   fd3_program.c:242
+ *     A3XX_HLSQ_CONTROL_1_REG_FRAGCOORDXYREGID(regid(0,0)) |
+ *     A3XX_HLSQ_CONTROL_1_REG_FRAGCOORDZWREGID(regid(0,2))
+ *   fd3_emit.c:507
+ *     val |= COND(fp->frag_coord, A3XX_RB_RENDER_CONTROL_XCOORD |
+ *                                 A3XX_RB_RENDER_CONTROL_YCOORD | ...)
+ *
+ * regid(0,0) is 0, i.e. register 0 component 0 -- so the coordinate lands in
+ * r0.xy and the shader reads r0. A3XX_HLSQ_CONTROL_1_REG is 0x2201 and this
+ * driver has NEVER written it (the only mention in this file is the #define),
+ * so its FRAGCOORDXYREGID is the reset value 0, which is the register the
+ * reference asks for. Nothing has to be programmed on that side.
+ *
+ * THE PROGRAM IS TWO MEASURED INSTRUCTIONS WITH ONE FIELD CHANGED EACH.
+ *
+ * kIr3FsPosTex already contains the multiply, measured:
+ *     0x10000004, 0x40C00004   mul.f32 r1.x, r1.x, c0.x
+ *     0x10010005, 0x40C00005   mul.f32 r1.y, r1.y, c0.y
+ * Decoded against ir3-cat2.xml (#instruction-cat2-2src): SRC1 is bits 0:15,
+ * SRC2 is bits 16:31, DST is bits 32:39 as reg<<2|comp. SRC1 0x0004 is
+ * regid(1,0) = r1.x; SRC2 0x1000 is the constant flag with index 0 = c0.0.
+ * So reading r0.x instead of r1.x is SRC1 0x0004 -> 0x0000, and c2.x instead
+ * of c0.x is SRC2 0x1000 -> 0x1008. Nothing else in the word moves.
+ *
+ * THE COORDINATE IS THE FRAGMENT'S PIXEL POSITION, so it is divided by an
+ * extent before the sampler sees it: c2.x = 1/1242, c2.y = 1/512. Without that
+ * the UV runs to 1241 and CLAMP_TO_EDGE returns the edge texel for every
+ * pixel -- a flat colour, which is indistinguishable from "the coordinate is
+ * not reachable". (kFsConst carries why c2 and not c0 or c1.)
+ *
+ * THE TWO DIVISORS ARE DIFFERENT KINDS OF NUMBER AND THE ASYMMETRY IS THE
+ * POINT. c2.x is the RENDER TARGET's width, 1242, because u has to sweep page
+ * C's 64 texels across the band. c2.y is the BAND's height, 512, and NOT the
+ * surface's 2208, because the fragment coordinate is the pixel's position
+ * inside the region THIS SUBMISSION draws -- rows 0..h-1. Dividing by 2208
+ * would put every row of a 512-row band in texel row 0 and leave the y axis
+ * untested, which would make this boot a one-axis experiment wearing a
+ * two-axis prediction.
+ *
+ * THE PREDICTION, from page C being 64x4 with texel (x,y) = 0xff80yyxx:
+ *
+ *   u = x/1242 -> texel_x = floor(x*64/1242)   x=0 -> 0, x=621 -> 32, x=1241 -> 63
+ *   v = y/512  -> texel_y = floor(y*4/512) = floor(y/128)
+ *
+ * Both are EXACT in float32 where it matters, which is why this is arithmetic
+ * and not a range: 1/1242 rounds to 0x3a5310e7 and 621 times it is exactly
+ * 0.5, i.e. 32.000000 texels; 1/512 is 2^-9 exactly, so y=128 is exactly 1.0
+ * texel. The sampler is NEAREST on both filters (A306_TEXSAMP0), so a UV is
+ * resolved to one texel and never blended from two.
+ *
+ * So a correct read is a 2-D RAMP of page C's texels. The row dump prints
+ * eight rows at r = (h*i)/8 -- 0,64,128,...,448 for a 512-row band -- and
+ * three columns at x = 0, w/2 = 621, w-1 = 1241:
+ *
+ *   rows    0, 64   0xff800000  0xff800020  0xff80003f    texel_y 0
+ *   rows  128,192   0xff800100  0xff800120  0xff80013f    texel_y 1
+ *   rows  256,320   0xff800200  0xff800220  0xff80023f    texel_y 2
+ *   rows  384,448   0xff800300  0xff800320  0xff80033f    texel_y 3
+ *
+ * A constant UV cannot produce that: it produces one dword everywhere, and
+ * that is the refusal. Note the criterion does NOT rest on the middle column,
+ * which sits exactly on the 31/32 texel boundary and may legitimately read
+ * 0xff80001f -- a hardware UV-to-texel rule that rounds ties the other way is
+ * not a defect. The outer two columns are 0.026 and 0.974 texel units from
+ * any boundary, so they are the load-bearing part: 0x..00 at the left and
+ * 0x..3f at the right, in every one of the eight rows.
+ *
+ * AND THE RAMP DOES NOT DEPEND ON WHICH LAYER WROTE THE ROW, which is what
+ * makes it survive the attribution the runner has to do anyway (7.177). Both
+ * band draws start at row 0 and both use the SAME c2.y, so ty is a function of
+ * the absolute row alone: floor(r/128). The 512-row draw paints rows 0..511
+ * with ty 0,0,1,1,2,2,3,3 at the eight sampled rows; the 256-row draw paints
+ * rows 0..255 with ty 0,0,0,0,1,1,1,1 at ITS eight (rows 0,32,...,224). Where
+ * they overlap -- rows 0..255 -- they agree, because 64/128 is 0 in both. So
+ * a row line is checkable without knowing which layer wrote it, which is
+ * exactly what the readout cannot tell us.
+ *
+ * The temptation here is to divide by the BAND's height instead, which would
+ * give a clean 0,0,1,1,2,2,3,3 for either layer. It would also be a lie: the
+ * shader's divisor is a constant in c2, not a property of the draw, and a
+ * prediction that describes a shader this driver does not run is worse than
+ * no prediction.
+ *
+ * FIVE INSTRUCTIONS, TEN DWORDS, exactly like every program in this series,
+ * so A306_INSTRLEN and every offset register stay where they are and the
+ * program is the only variable.
+ */
+/*
+ * b635 -- THE V DIVISOR, NAMED ONCE, BECAUSE IT IS USED IN TWO PLACES AND
+ * THEY MUST AGREE.
+ *
+ * The shader divides by A306_FRAGCOORD_V_DIV (it is c2.y, 0x3b000000 = 2^-9),
+ * and the RAMP line prints the y pattern the shader must produce. A first
+ * version of that print computed the pattern as (row * 4) / h, i.e. from the
+ * BAND's height -- which agrees with the shader only when h is 512. For the
+ * 256-row submission it printed 0,0,1,1,2,2,3,3 while the shader produces
+ * 0,0,0,0,1,1,1,1, so the driver would have published a prediction that its
+ * own GPU contradicts. The fixtures caught it (two_layers) before any flash.
+ *
+ * c2.y MUST EQUAL 1/A306_FRAGCOORD_V_DIV. kFsConst carries the literal; this
+ * is the number it has to mean.
+ */
+#define A306_FRAGCOORD_V_DIV    512U
+static const uint32_t kIr3FragCoordTex[10] = {
+	0x10080000U, 0x40C00004U,   /* mul.f32 r1.x, r0.x, c2.x              */
+	0x10090001U, 0x40C00005U,   /* mul.f32 r1.y, r0.y, c2.y              */
+	0x00000009U, 0xa0c01f00U,   /* sam.f32 r0.xyzw, r1.xy, s#0, t#0      */
+	0x00000000U, 0x03000000U,   /* end                                   */
+	0x00000000U, 0x00000000U,   /* nop -- padding to five, unreachable   */
+};
+
 static const struct op2_fs_prog kOp2FsProgs[] = {
 	{ "ca_uber_fragment_lp0_cp0_fo0", kIr3MovOne,     0xffffffffU },
 	/*
@@ -3597,6 +3724,22 @@ static const struct op2_fs_prog kOp2FsProgs[] = {
 	 * available without re-deriving it. Nothing selects this name this boot.
 	 */
 	{ "ca_uber_fragment_lp0_cp0_fo3", kIr3FsTelltale, 0xffbf8040U },
+	/*
+	 * b635 -- A FIFTH SLOT, AND IT IS NEW RATHER THAN A REPLACEMENT.
+	 *
+	 * fo1 stays the constant-UV sampler, because b633's descriptor result
+	 * rests on it and a boot must not quietly change the meaning of an
+	 * earlier measurement. The band selects THIS entry for one boot, so
+	 * the sweep's fo1 draws keep sampling at c0.xy and the two programs
+	 * are distinguishable in the same log by their first two dwords:
+	 *
+	 *   fo1  kIr3SamTex       0x00000000 0x20244004   mov r1.x, c0.x
+	 *   fo4  kIr3FragCoordTex 0x10080000 0x40C00004   mul r1.x, r0.x, c2.x
+	 *
+	 * `expect` is 0 for the same reason the sampler's is: the output is a
+	 * ramp, not one dword, and the criterion is the ramp.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo4", kIr3FragCoordTex, 0x00000000U },
 };
 #define OP2_FS_PROG_COUNT (sizeof(kOp2FsProgs) / sizeof(kOp2FsProgs[0]))
 /* Which entry drawPrepare() places at the FS offset. 0 is the old behaviour. */
@@ -4032,6 +4175,20 @@ static void    *gOP2TexCVirt;
 static uint32_t gOP2C3TexCPhys;
 static bool     gOP2TexCSaid;
 static uint32_t gOP2BandProg;
+/*
+ * b635 -- the ramp prediction is a property of the PROGRAM, not of the draw,
+ * so it is printed once and the sixteen band draws each name only their own
+ * bytes. Printing the same formula sixteen times would bury the one line that
+ * differs between them.
+ */
+static bool     gOP2BandRampSaid;
+/*
+ * b635 -- the band stream's RB_RENDER_CONTROL, printed once. See the RBRC
+ * line in op2_c3_sysmem_stream_d: the COORD_MASK enable is a bit, a bit emits
+ * no string, and without this witness "never asked for" and "not reachable"
+ * are the same reading.
+ */
+static bool     gOP2C3RbrcSaid;
 static uint32_t gOP2TexUVN;
 static uint32_t gOP2TexUVSeq;
 /*
@@ -4052,6 +4209,29 @@ static uint32_t gOP2TexUVSeq;
  * it: the first non-band draw's dwords are printed once so the two can be
  * compared in the log rather than assumed.
  */
+/*
+ * b635 -- WHICH TEXTURE THE BAND DESCRIBES, AS ONE SWITCH.
+ *
+ * 0 = page C (the known subject, 64x4 at pitch 5120), 1 = the client's own
+ * surface as b634 built it. It is a switch rather than a deletion because
+ * b634's lookup, its CPU read and its SURF line are all still correct and
+ * still worth running -- they simply describe a texture this boot does not
+ * sample. Deleting the path to change the subject would have removed the
+ * witness that says the surface is still reachable.
+ */
+#define A306_BAND_SUBJECT_SURF  0U
+
+/*
+ * b635 -- WHICH TABLE ENTRY THE BAND RUNS, AS A NAME.
+ *
+ * 4 is kIr3FragCoordTex: the UV is derived from the fragment coordinate
+ * instead of from the probe constant. The number is only meaningful together
+ * with kOp2FsProgs[]'s order, so the two places that have to agree -- the
+ * assignment in op2_gpu8916_draw_band() and the prediction in drawPrepare() --
+ * name it here rather than each spelling 4U.
+ */
+#define A306_BAND_PROG_FRAGCOORD 4U
+
 static uint32_t gOP2TexSurfPhys;
 static uint32_t gOP2TexSurfOff;
 static uint32_t gOP2TexSurfW;
@@ -5260,7 +5440,39 @@ static const uint32_t kFsConst[16] = {
 	 * above; the b421 readback (0x80bfffff) already proved entry 1 is
 	 * addressable, so this is a value change, not a probe.
 	 */
-	0x3f800000U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+	/*
+	 * b635 -- c2 IS THE FRAGMENT COORDINATE'S SCALE, AND IT IS A SLOT
+	 * NOTHING ELSE READS.
+	 *
+	 * The sampler clamps to the edge (A306_TEXSAMP0), so a UV above 1.0
+	 * returns the edge texel and a fragment-derived UV would come back
+	 * FLAT -- the same colour for every pixel, which is exactly the
+	 * degenerate answer this boot must not be able to give by accident.
+	 * So the fragment coordinate (0..1241, 0..2207) has to be divided by
+	 * the render target's extent before it is used.
+	 *
+	 * c0 cannot carry that scale: c0.x is 0.25 and is what kIr3SamTex
+	 * and kIr3FsPosTex multiply by, so changing it would move two other
+	 * programs in the same boot. c1.x is 1.0 and is read by the telltale.
+	 * c2 is eight zeros in every build so far and no program indexes it,
+	 * so writing it here cannot change any other program's output -- and
+	 * that is the only reason it is the right slot.
+	 *
+	 *   1/1242 = 0.00080515298759564757 -> 0x3a5310e7
+	 *   1/512  = 0.00195312500000000    -> 0x3b000000   (exact, 2^-9)
+	 *
+	 * c2.x is the render target's width, because u has to sweep page C's
+	 * 64 texels across the band. c2.y is the BAND's height and not the
+	 * surface's, because the fragment coordinate is the pixel's position
+	 * inside the region this submission draws -- rows 0..h-1 -- and using
+	 * 2208 would put every row in texel row 0 and leave the y axis
+	 * untested. At 512 the eight sampled rows land on texel rows
+	 * 0,0,1,1,2,2,3,3, so one boot tests both axes.
+	 *
+	 * Both are computed, not typed: at x = 621 the product is exactly 0.5
+	 * in float32, which is the texel boundary the prediction names.
+	 */
+	0x3f800000U, 0U, 0U, 0U, 0x3a5310e7U, 0x3b000000U, 0U, 0U, 0U, 0U, 0U, 0U,
 };
 
 /*
@@ -7522,7 +7734,26 @@ OP2GPU8916::drawPrepare(void)
 		 * surface that did not fit would be silently truncated into a
 		 * plausible-looking descriptor. A mask is not a guard.
 		 */
-		const bool surfOk = (gOP2TexUVN != 0U) &&
+		/*
+		 * b635 -- THE SUBJECT GOES BACK TO PAGE C, AND THAT IS THE
+		 * POINT RATHER THAN A RETREAT.
+		 *
+		 * b634 put the client's surface behind the sampler and the
+		 * read was degenerate because the surface holds nothing at the
+		 * probe rows (7.183). This boot's variable is the UV SOURCE,
+		 * not the subject, and page C is the only subject whose
+		 * content is known exactly -- so leaving the surface behind
+		 * the sampler would make a flat result mean either "the
+		 * coordinate is unreachable" or "the surface is empty", which
+		 * are two questions and one number.
+		 *
+		 * A306_BAND_SUBJECT_SURF is the switch, and it is 0 here. The
+		 * b634 lookup still runs and still prints its SURF line, so the
+		 * surface path stays witnessed and ready; it simply does not
+		 * describe this boot's texture.
+		 */
+		const bool surfOk = (A306_BAND_SUBJECT_SURF != 0U) &&
+		    (gOP2TexUVN != 0U) &&
 		    (gOP2TexSurfPhys != 0U) &&
 		    (gOP2TexSurfW != 0U) && (gOP2TexSurfW <= 0x3fffU) &&
 		    (gOP2TexSurfH != 0U) && (gOP2TexSurfH <= 0x3fffU) &&
@@ -9306,6 +9537,26 @@ static uint32_t gOP2C3ScissorX = 0U;
  * wrong on its face and the two paths disagreeing is a defect either way.
  */
 #define A306_RBRC_BIN_WIDTH     ((((A306_TGT_PITCH) / 4U) >> 5) << 4)
+/*
+ * b635 -- RB_RENDER_CONTROL.COORD_MASK, THE HALF OF THE FRAGMENT COORDINATE
+ * THAT HAS TO BE ASKED FOR.
+ *
+ * a3xx.xml:869 puts COORD_MASK at bits 14:17 of 0x20c1, four one-bit fields
+ * that fd3 sets together when the fragment shader reads gl_FragCoord
+ * (fd3_emit.c:507). This driver has always written the register with
+ * BIN_WIDTH only, so the field has been 0 in every boot so far and the
+ * hardware has never placed the coordinate in r0. Setting X|Y is what makes
+ * kIr3FragCoordTex's source register hold anything at all.
+ *
+ * X|Y and NOT Z|W: the program reads r0.xy only. Z and W would also require
+ * GRAS_CL_CLIP_CNTL.ZCOORD/WCOORD (a3xx.xml:795-796, fd3_emit.c:576), and
+ * asking for two more coordinates the shader never reads would widen the
+ * change without widening the question.
+ *
+ * 0x4000 is XCOORD, 0x8000 is YCOORD -- the enum is shifted by the field's
+ * low bit, so the pair is 0xc000.
+ */
+#define A306_RBRC_COORD_XY      0x0000c000U
 /*
  * b346 -- how many points the one draw asks for.
  *
@@ -11822,7 +12073,50 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * confusing them has never cost anything before now. At 480 px
 		 * and 1920 B they pack to 15 and 60.
 		 */
-		const uint32_t rbrc = ((gOP2C3Geom->w >> 5) & 0xffU) << 4;
+		/*
+		 * b635 -- AND THE FRAGMENT COORDINATE IS ASKED FOR HERE.
+		 *
+		 * COORD_MASK has been 0 in every boot so far, so the hardware
+		 * has never placed the coordinate in r0 and a program reading
+		 * r0.xy would have read the output register's initial value --
+		 * a constant, which is exactly the degenerate colour that
+		 * would be indistinguishable from "the coordinate is not
+		 * reachable". This is the enable, and it is one OR: BIN_WIDTH
+		 * is untouched, so a boot that differs from b634 differs in
+		 * this bit and in the program, and in nothing else.
+		 */
+		const uint32_t rbrc = (((gOP2C3Geom->w >> 5) & 0xffU) << 4) |
+		    A306_RBRC_COORD_XY;
+		/*
+		 * b635 -- AND THE ENABLE IS WITNESSED, BECAUSE A BIT EMITS NO
+		 * STRING.
+		 *
+		 * COORD_MASK is a #define, so a preflight that greps the image
+		 * cannot tell a boot that sets it from one that does not -- and
+		 * the two are indistinguishable in the colour as well, because
+		 * "the coordinate was never asked for" and "the coordinate is
+		 * not reachable" both give one dword per band. That is exactly
+		 * the ambiguity this project keeps paying for. So the value
+		 * the band's stream actually carries is printed once.
+		 *
+		 * It is arithmetic, not a guess: for w = 1242,
+		 * (1242 >> 5) & 0xff = 38, 38 << 4 = 0x260, and X|Y adds
+		 * 0xc000 -- so 0x0000c260 is the reading that says the enable
+		 * reached the ring, and 0x00000260 is the reading that says it
+		 * did not.
+		 *
+		 * Gated on gOP2BandProg so it is the BAND's stream and not the
+		 * sweep's: the band is the only caller that sets it.
+		 */
+		if (gOP2BandProg != 0U && !gOP2C3RbrcSaid) {
+			gOP2C3RbrcSaid = true;
+			IOLog("OP2 GPU8916 F4b-2b: b635 RBRC 0x%08x bin %u coord %u "
+			    "-- the band stream's RB_RENDER_CONTROL; coord 0 "
+			    "means COORD_MASK never reached the ring\n",
+			    (unsigned)rbrc,
+			    (unsigned)((rbrc >> 4) & 0xffU),
+			    (unsigned)((rbrc >> 14) & 3U));
+		}
 		const uint32_t bufInfo = 8U |
 		    (((gOP2C3Geom->pitch >> 5) & 0x7fffU) << 17);
 		const uint32_t mrtBase = A306_BUF_BASE(tgtPhys);
@@ -21326,6 +21620,20 @@ OP2GPU8916::start(IOService *provider)
 	 * varying set is unchanged.
 	 */
 	/*
+	 * b635 -- THE IDENTITY MARKER FOR THIS BUILD. Own string, own word.
+	 *
+	 * Same rule as b633's below: it must print on EVERY boot of this image,
+	 * whatever the GPU does, and it must not be a substring of any line that
+	 * prints conditionally. FRAGCOORD is here and nowhere else in the source,
+	 * so a preflight that greps for it is grepping a compiled literal.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b635 M6.3a FRAGCOORD -- the UV comes from the "
+	    "fragment coordinate and NOT from a varying: RB_RENDER_CONTROL."
+	    "COORD_MASK is set to X|Y for the band's stream, and a new FS entry "
+	    "multiplies r0.xy by c2 = (1/1242, 1/512) before sampling page C, so "
+	    "a correct read is a 2-D ramp of page C's texels rather than one "
+	    "texel per draw. The varying stays parked and is not on this path\n");
+	/*
 	 * b634 -- THE IDENTITY MARKER FOR THIS BUILD. Own string, own word.
 	 */
 	IOLog("OP2 GPU8916 F4b-2b: b634 M6.2c SURFSUBJ -- the band's texture "
@@ -24168,7 +24476,20 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * Both are cleared on both exit paths below, with the tag and the
 	 * varying, for the reason b560 paid for.
 	 */
-	gOP2BandProg = 1U;
+	/*
+	 * b635 -- THE BAND RUNS THE FRAGMENT-COORDINATE SAMPLER.
+	 *
+	 * Entry 4 is kIr3FragCoordTex. fo1 keeps the constant-UV sampler so
+	 * b633's descriptor result keeps its meaning, and the two are told
+	 * apart in the log by their first instruction dwords
+	 * (0x10080000 0x40C00004 versus 0x00000000 0x20244004).
+	 *
+	 * The probe cycle below is NOT used by this program -- it reads the
+	 * fragment coordinate, not c0.xy -- but the counter still runs,
+	 * because the row dump's attribution is keyed to it and changing the
+	 * counter would change the shape of a line other readers parse.
+	 */
+	gOP2BandProg = A306_BAND_PROG_FRAGCOORD;
 	/*
 	 * b634 -- THE BAND'S SUBJECT BECOMES THE CLIENT'S OWN SURFACE.
 	 *
@@ -24367,17 +24688,88 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * The three prediction families are printed once, in the
 		 * DESCRIPTOR line, so this one stays short enough that one draw
 		 * is one line.
+		 *
+		 * b635 -- AND WHEN THE UV IS NOT THE PROBE, THE LINE SAYS SO.
+		 *
+		 * With kIr3FragCoordTex selected, `probe` names nothing the
+		 * shader reads: the UV is the fragment's own position scaled by
+		 * c2. Printing "predict texel (tx,ty) -> hit" here would be the
+		 * `sw 32` beside `w 1242` defect with a whole ramp behind it --
+		 * a line that is arithmetically self-consistent and describes a
+		 * draw that is not the one being made. So this branch prints no
+		 * texel at all, and the RAMP line carries the prediction the
+		 * runner actually applies.
+		 *
+		 * The RAMP line is printed ONCE because the ramp is a property
+		 * of the program and the divisors, not of the draw: every band
+		 * draw writes rows starting at 0 with the same width, so all
+		 * sixteen share one prediction. Printing it sixteen times would
+		 * bury the per-draw witness (`op 0x.. 0x..`), which is the one
+		 * field that has to be checked sixteen times.
+		 *
+		 * IT IS DELIBERATELY TERSE AND THAT IS NOT STYLE. IOLog truncates
+		 * a record at 255 characters -- measured, not assumed: b634's
+		 * DESCPAGEC line stops at exactly 255 -- so a prediction that
+		 * carries its reasoning would have the REASONING cut and the
+		 * NUMBERS kept only if they come first. A first draft of this
+		 * line put the y pattern at character 275, where the console
+		 * would never have printed it, and the runner would have refused
+		 * with no_ramp on a perfectly good boot. The prose lives here;
+		 * the numbers live in the log.
 		 */
-		IOLog("OP2 GPU8916 F4b-2b: b634 BAND %ux%u probe %u uv "
-		    "0x%08x prog %s op 0x%08x 0x%08x -- one texel of %s; "
-		    "predict texel (%u,%u) -> 0x%08x\n",
-		    (unsigned)w, (unsigned)h, (unsigned)gOP2TexUVN,
-		    (unsigned)(surf ? kOp2TexUVSurf[gOP2TexUVN - 1U].bits :
-		    kOp2TexUV[gOP2TexUVN - 1U].bits),
-		    kOp2FsProgs[gOP2BandProg].name,
-		    (unsigned)p[0], (unsigned)p[1],
-		    surf ? "the CLIENT'S surface (CPU read)" : "page C",
-		    (unsigned)tx, (unsigned)ty, (unsigned)hit);
+		if (gOP2BandProg == A306_BAND_PROG_FRAGCOORD) {
+			if (!gOP2BandRampSaid && w != 0U && h != 0U) {
+				const uint32_t xm = w / 2U;
+				const uint32_t t0 = 0U;
+				const uint32_t tm =
+				    (xm * A306_TEX_C_W) / w;
+				const uint32_t tl =
+				    ((w - 1U) * A306_TEX_C_W) / w;
+				char tytxt[9];
+				uint32_t i;
+
+				for (i = 0; i < 8U; i++) {
+					const uint32_t r = (h * i) / 8U;
+					const uint32_t tyv =
+					    (r * A306_TEX_C_H) /
+					    A306_FRAGCOORD_V_DIV;
+
+					tytxt[i] = (char)('0' + (tyv & 7U));
+				}
+				tytxt[8] = '\0';
+				gOP2BandRampSaid = true;
+				IOLog("OP2 GPU8916 F4b-2b: b635 RAMP %ux%u prog %s "
+				    "op 0x%08x 0x%08x tx %u/%u/%u at x "
+				    "0/%u/%u ty %s dword 0xff80<ty><tx>\n",
+				    (unsigned)w, (unsigned)h,
+				    kOp2FsProgs[gOP2BandProg].name,
+				    (unsigned)p[0], (unsigned)p[1],
+				    (unsigned)t0, (unsigned)tm, (unsigned)tl,
+				    (unsigned)xm, (unsigned)(w - 1U),
+				    tytxt);
+			}
+			IOLog("OP2 GPU8916 F4b-2b: b635 BAND %ux%u probe %u "
+			    "prog %s op 0x%08x 0x%08x -- the UV is the "
+			    "FRAGMENT COORDINATE, not probe %u; the RAMP "
+			    "line is the prediction for every row this "
+			    "draw writes\n",
+			    (unsigned)w, (unsigned)h, (unsigned)gOP2TexUVN,
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)p[0], (unsigned)p[1],
+			    (unsigned)gOP2TexUVN);
+		} else {
+			IOLog("OP2 GPU8916 F4b-2b: b634 BAND %ux%u probe %u uv "
+			    "0x%08x prog %s op 0x%08x 0x%08x -- one texel of "
+			    "%s; predict texel (%u,%u) -> 0x%08x\n",
+			    (unsigned)w, (unsigned)h, (unsigned)gOP2TexUVN,
+			    (unsigned)(surf ?
+			    kOp2TexUVSurf[gOP2TexUVN - 1U].bits :
+			    kOp2TexUV[gOP2TexUVN - 1U].bits),
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)p[0], (unsigned)p[1],
+			    surf ? "the CLIENT'S surface (CPU read)" : "page C",
+			    (unsigned)tx, (unsigned)ty, (unsigned)hit);
+		}
 	}
 	IOLog("OP2 GPU8916 F4b-2b: b623 band %ux%u var %u -- the varying is "
 	    "written to the colour, so the criterion is the CONTENT: every "
