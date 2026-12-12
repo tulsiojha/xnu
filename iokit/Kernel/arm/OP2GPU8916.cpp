@@ -9680,7 +9680,35 @@ static uint32_t gOP2C3ScissorX = 0U;
  * 0x4000 is XCOORD, 0x8000 is YCOORD -- the enum is shifted by the field's
  * low bit, so the pair is 0xc000.
  */
-#define A306_RBRC_COORD_XY      0x0000c000U
+/*
+ * b642 -- THE MASK HAS TO BE COMPLETE, AND X|Y IS NOT.
+ *
+ * b635 set only XCOORD|YCOORD here, reasoning that "the program reads r0.xy
+ * only", and b641 falsified it: with XYREGID correctly at r0 and the register
+ * read back as LANDED, the band still sampled one texel, and the arithmetic
+ * put r0.x below 19.4 at a column where a delivered coordinate would be 1241.
+ *
+ * fd3_emit.c:507 settles it. When the fragment shader reads gl_FragCoord, fd3
+ * ORs ALL FOUR bits:
+ *
+ *     A3XX_RB_RENDER_CONTROL_XCOORD | _YCOORD | _ZCOORD | _WCOORD
+ *
+ * not the pair. COORD_MASK is bits 14:17 (a3xx.xml:869), so with the enum
+ * shifted by the field's low bit the four are 0x4000, 0x8000, 0x10000 and
+ * 0x20000: the complete value is 0x3c000, and 0xc000 is a PARTIAL mask that
+ * no working driver ever writes. A partial mask being treated as "no
+ * coordinate" is exactly what b641 measured.
+ *
+ * Z and W are asked for even though the program reads only r0.xy, because the
+ * mask is the hardware's switch for producing the coordinate at all, not a
+ * per-component request we get to trim. fd3 does not trim it either.
+ *
+ * fd3 additionally sets GRAS_CL_CLIP_CNTL.ZCOORD|WCOORD (bits 23/24,
+ * fd3_emit.c:576) under the same condition. That is deliberately NOT in this
+ * boot: it is a second register and this boot must move one variable. If the
+ * complete mask alone does not deliver the coordinate, that is b643.
+ */
+#define A306_RBRC_COORD_XYZW    0x0003c000U
 /*
  * b346 -- how many points the one draw asks for.
  *
@@ -12210,7 +12238,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * this bit and in the program, and in nothing else.
 		 */
 		const uint32_t rbrc = (((gOP2C3Geom->w >> 5) & 0xffU) << 4) |
-		    A306_RBRC_COORD_XY;
+		    A306_RBRC_COORD_XYZW;
 		/*
 		 * b635 -- AND THE ENABLE IS WITNESSED, BECAUSE A BIT EMITS NO
 		 * STRING.
@@ -12245,7 +12273,17 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 				    "stream, matched on its width; coord 0 "
 				    "means COORD_MASK never reached it\n",
 				    (unsigned)rbrc, (unsigned)rbrcBin,
-				    (unsigned)((rbrc >> 14) & 3U),
+				    /*
+				     * b642: COORD_MASK is FOUR bits (14:17), so
+				     * the mask must be 0xf. It was 3U, i.e. two
+				     * bits, and b642's register read 0x0003c260
+				     * -- a complete mask -- while this line said
+				     * "coord 3". A decode narrower than its
+				     * field reports a partial value as the
+				     * whole one, which is the same defect as a
+				     * packed register read as one field.
+				     */
+				    (unsigned)((rbrc >> 14) & 0xfU),
 				    (unsigned)gOP2M3BandW);
 			} else if (gOP2BandProg != 0U &&
 			    gOP2M3BandW != 0U && rbrcBin != bandBin &&
@@ -21792,6 +21830,19 @@ OP2GPU8916::start(IOService *provider)
 	    "ZWREGID 2 -> r0.zw) instead of r15.w (63/63), so the r0.xy the "
 	    "FS already multiplies by c2 is the interpolated position and "
 	    "the band must become a ramp\n");
+	/*
+	 * b642 -- THE IDENTITY MARKER FOR THIS BUILD.
+	 *
+	 * Own word (MASKFULL). Unconditional, and not a substring of the RBRC
+	 * line, because that line is conditional: if it never printed, "wrong
+	 * image" and "the boot never reached the band" would read the same.
+	 * b641's and b640's markers are retained -- their code is still in the
+	 * tree -- so identity rests on this string plus the sha256 gate.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b642 M6.3h MASKFULL -- RB_RENDER_CONTROL "
+	    "COORD_MASK is now X|Y|Z|W (0x3c000) instead of X|Y (0xc000), "
+	    "which is what fd3 writes when the FS reads gl_FragCoord; the "
+	    "partial mask was the only field still differing from fd3\n");
 	/*
 	 * b634 -- THE IDENTITY MARKER FOR THIS BUILD. Own string, own word.
 	 */
