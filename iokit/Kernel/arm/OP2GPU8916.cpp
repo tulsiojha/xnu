@@ -2657,7 +2657,38 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * arrives, the flush was SPCONSTFULLUPDATE and the constant path is closed.
  */
 #define A306_HLSQ0_KICK  ((1U << 4) | (1U << 6) | (1U << 9))
-#define A306_HLSQ1  ((1U << 8) | (63U << 16) | (63U << 24))
+/*
+ * b641 -- THE FRAGMENT COORDINATE WAS BEING PLACED IN r15.w.
+ *
+ * This is NOT a reset value. Every site below writes it into 0x2201 as
+ * HLSQ_CONTROL_1 in the draw's own stream (op2_c3_type0 from
+ * A3XX_HLSQ_CONTROL_0_REG, four consecutive registers), so 0x2201 has
+ * carried 63/63 on every boot this driver has ever made:
+ *
+ *     XYREGID 63 = regid(15,3) = r15.w
+ *     ZWREGID 63 = regid(15,3) = r15.w
+ *
+ * The shader reads r0.xy -- kIr3FragCoordTex is "mul r1.x, r0.x, c2.x" --
+ * so the rasteriser's coordinate was written to a register nothing reads.
+ * That is exactly the r0 = (1,1) that b637, b638 and b639 all solved for,
+ * and it is why the multiply reached the sampler yet every fragment read
+ * the same texel. 7.186 concluded "its reset value is 0, so nothing has to
+ * be programmed on that side"; the premise was wrong for a reason that is
+ * OURS and not the hardware's -- we were programming it, to 63.
+ *
+ * a3xx.xml 0x2201: FRAGCOORDXYREGID is bits 16:23 and FRAGCOORDZWREGID bits
+ * 24:31, both type a3xx_regid (r*4 + c). fd3_program.c:242 passes
+ * regid(0,0) and regid(0,2), i.e. 0 and 2:
+ *
+ *     XYREGID 0 = r0.x, r0.y
+ *     ZWREGID 2 = r0.z, r0.w
+ *
+ * The low 16 bits are VSTHREADSIZE (6:7) and VSSUPERTHREADENABLE (8); both
+ * keep their previous values, so this is the ONLY field that changes and
+ * the change is by VALUE in a packet the stream already emits -- not new
+ * code, which is what 7.149 says the panics here are about.
+ */
+#define A306_HLSQ1  ((1U << 8) | (0U << 16) | (2U << 24))
 #define A306_HLSQ2  ((63U << 2) | (31U << 26))
 #define A306_HLSQ3  (63U | (63U << 8) | (63U << 16) | (63U << 24))
 #define A306_INSTRLEN   5U      /* instructions in kIr3CopyConst          */
@@ -5494,7 +5525,38 @@ static const uint32_t kFsConst[16] = {
 	 * the coordinate and the only fault was the operand offset. Both
 	 * outcomes are decisive; neither is a null.
 	 */
-	0x3e800000U, 0x3f000000U, 0x3f400000U, 0x3f800000U,
+	/*
+	 * b641 -- THE SCALE GOES WHERE THE INSTRUCTION CAN ACTUALLY REACH IT.
+	 *
+	 * b639 proved the constant-index field is 3 bits, so SRC2 0x1010 does
+	 * not name kFsConst[16] -- it wraps to index 0. The fragcoord program
+	 * therefore multiplies by kFsConst[0..1], i.e. c0.xy, and those two
+	 * dwords ARE the UV scale whether or not the source says c2.
+	 *
+	 * That makes this change MANDATORY for b641, not optional polish. With
+	 * 0.25/0.5 still here and the real pixel coordinate now in r0, the UV
+	 * would be x*0.25 (up to 310) and y*0.5 (up to 256); the sampler
+	 * clamps to the edge, so every fragment would read texel (63,3) and
+	 * the band would come out UNIFORM. The runner would then report `flat`
+	 * -- "the coordinate is not reachable this way" -- which is precisely
+	 * the false negative this boot exists to avoid. A clamp and a constant
+	 * r0 are indistinguishable from the output alone; the difference is
+	 * only visible if the scale is right.
+	 *
+	 * These are b638's two literals, unchanged: 1/1242 = 0x3a5310e7 and
+	 * 1/512 = 0x3b000000. 621 of the former is 0.5000000053, which is the
+	 * texel boundary the runner already tolerates either side of.
+	 *
+	 * WHAT THIS MOVES ASIDE. kIr3SamTex (fo1) also reads c0.x/c0.y, so its
+	 * one-texel prediction becomes (0,0) instead of (16,2). Nothing in this
+	 * boot is measured from fo1 -- the client's draws are dropped in
+	 * userland (7.183) -- but the shift is stated here rather than left to
+	 * be discovered from a changed line in the log.
+	 *
+	 * c0.z (0.75) and c0.w (1.0) are UNTOUCHED: c0.z is the only field
+	 * that reaches a colour channel, and M4's colour result rests on it.
+	 */
+	0x3a5310e7U, 0x3b000000U, 0x3f400000U, 0x3f800000U,
 	/*
 	 * b421: c1.x was 0, and a zero read is indistinguishable from an
 	 * empty constant file -- the same reason b387 replaced (1,0,0,1)
@@ -21715,6 +21777,22 @@ OP2GPU8916::start(IOService *provider)
 	    "this build READS BACK 0x2201 to see which register the fragment "
 	    "coordinate is actually placed in\n");
 	/*
+	 * b641 -- THE IDENTITY MARKER FOR THIS BUILD.
+	 *
+	 * Own word (XYREG), printed unconditionally. It cannot be a substring
+	 * of the HLSQ1 line below, because that line is CONDITIONAL: if it
+	 * never printed, "wrong image" and "the boot never reached the draw"
+	 * would be the same reading. b640's marker is deliberately retained --
+	 * the readback code it introduced is still in the tree and still
+	 * correct -- so identity rests on this string plus the sha256 gate,
+	 * exactly as b633's marker is retained under later builds.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b641 M6.3g XYREG -- HLSQ_CONTROL_1 now "
+	    "places the fragment coordinate in r0 (XYREGID 0 -> r0.xy, "
+	    "ZWREGID 2 -> r0.zw) instead of r15.w (63/63), so the r0.xy the "
+	    "FS already multiplies by c2 is the interpolated position and "
+	    "the band must become a ramp\n");
+	/*
 	 * b634 -- THE IDENTITY MARKER FOR THIS BUILD. Own string, own word.
 	 */
 	IOLog("OP2 GPU8916 F4b-2b: b634 M6.2c SURFSUBJ -- the band's texture "
@@ -23064,17 +23142,23 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 				    A3XX_HLSQ_CONTROL_1_REG * 4U);
 				const uint32_t hxy = (h1 >> 16) & 0xffU;
 				const uint32_t hzw = (h1 >> 24) & 0xffU;
+				/*
+				 * b641: the expectation is now stated IN THE LOG,
+				 * not assumed by a runner. 0 is regid(0,0) and 2
+				 * is regid(0,2) -- fd3_program.c:242's own pair,
+				 * and the register the FS actually reads.
+				 */
+				const char *hok = (hxy == 0U && hzw == 2U) ?
+				    "LANDED" : "NOT LANDED";
 
 				IOLog("OP2 GPU8916 F4b-2b: b640 HLSQ1 0x%08x "
-				    "XYREGID %u -> r%u.%c ZWREGID %u -> r%u.%c "
-				    "-- the shader reads r0.xy, so a register "
-				    "other than r0 means the coordinate is "
-				    "placed where nothing reads it\n",
+				    "XY %u->r%u.%c ZW %u->r%u.%c "
+				    "want XY 0->r0.x ZW 2->r0.z %s\n",
 				    (unsigned)h1,
 				    (unsigned)hxy, (unsigned)(hxy >> 2),
 				    "xyzw"[hxy & 3U],
 				    (unsigned)hzw, (unsigned)(hzw >> 2),
-				    "xyzw"[hzw & 3U]);
+				    "xyzw"[hzw & 3U], hok);
 			}
 		}
 	}
