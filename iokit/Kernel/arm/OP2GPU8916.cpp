@@ -23920,14 +23920,21 @@ op2_draw_need(uint32_t box)
  * Every attribution failure in this series (b673, b674, b676 run 1, b677) came
  * from deciding WHICH program a measured dword belonged to by its POSITION in
  * the log. A dword's A byte is written by the program itself, so it identifies
- * the program without any ordering at all -- provided no two programs can write
- * the same byte. This table is the set of bytes that identify a program, and
- * `tools/ir3.py`'s PROGS is the same table in the place the literals are
- * generated: `tools/ir3.py check` fails if the driver's arrays stop producing
- * these markers, and `markers` fails if two entries collide.
+ * the program without any ordering at all. This table is the set of bytes that
+ * identify a program, and `tools/ir3.py`'s PROGS is the same table in the place
+ * the literals are generated: `tools/ir3.py check` fails if the driver's arrays
+ * stop producing these markers.
+ *
+ * THE A BYTE ALONE IS NOT UNIQUE, AND b678 MEASURED IT. fo2 is
+ * `kIr3MovQuarter` -- 0.25 in all four channels -- so it writes 0x40404040,
+ * which carries A = 0x40, fo6's marker. The b678 capture shows the client's own
+ * quad doing exactly that (`mark 1` on a 0x40404040 histogram). So a subject is
+ * the PAIR (A byte, dword not in that program's forge list), and the forge list
+ * lives in tools/ir3.py beside the marker rather than in any reader's memory.
+ * This is the same exclusion b675's harness had to apply to the fo6 family.
  *
  * 0x80 is fo9's marker and also A306_TEX_C_MARK's channel value -- but page C
- * writes it into R with A = 0xff, so the A byte still separates them.
+ * writes it into R with A = 0xff, so the A byte still separates those two.
  */
 static const uint32_t kOp2DiagMarkers[] = {
 	0x40U,   /* fo6  -- r1,r2,r3, the reference scan          */
