@@ -4,11 +4,19 @@
  * Stage A (done on silicon): power the GPU's domain, turn its clocks on, read
  * the identification registers.
  *
- * Stage B (this build): verify the ME is halted, program VBIF/RBBM/CP from
+ * Stage B (done on silicon): verify the ME is halted, program VBIF/RBBM/CP from
  * mainline a3xx_hw_init()'s a306 branches, load both CP microcodes, and verify
  * the load by reading the micro-engine's RAM back. The ME is deliberately left
  * halted -- see the file-header note in the .cpp; unhalting it without an
  * IOMMU and a ringbuffer makes it fetch opcodes from address 0.
+ *
+ * NOTE ON "THIS BUILD". Earlier revisions of this header described Stage B as
+ * "this build". That is no longer true and had become misleading: the driver
+ * now submits draws through a ring with completion fences, and writes IR3
+ * fragment programs into a page a bind names. What is NOT established is
+ * per-fragment coordinate delivery -- see the host repository's docs/08 for the
+ * current stage table. Do not read a stage being described here as that stage
+ * being the furthest one reached.
  *
  * The soft reset that a3xx_recover() performs is NOT done here: silicon showed
  * it kills the boot at that exact instruction, and it was never needed -- the
