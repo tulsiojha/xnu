@@ -198,6 +198,12 @@ public:
 	 */
 	bool drawPrepare(void);
 
+	/* b663: collapse and restore the oxili power domain, then re-establish the
+	 * ring -- the "re-init" b555 named as the only route left past the
+	 * per-boot FS program latch. Public because the one-shot probe that calls
+	 * it is a free function. */
+	bool reinitProbe(void);
+
 private:
 	volatile uint32_t *fGCC;      /* 0x01859000: the oxili page of GCC */
 	volatile uint32_t *fBimc;     /* 0x01831000: GCC BIMC/AXI page     */

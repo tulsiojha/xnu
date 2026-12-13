@@ -168,6 +168,20 @@ extern "C" int op2_gpu8916_draw_into(uint32_t id, uint32_t box);
  */
 extern "C" int op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w,
     uint32_t h, uint32_t tag, uint32_t alpha, uint32_t clipW, uint32_t var);
+/*
+ * b652 -- the client's latched quad, drawn from HERE because this is where a
+ * real destination exists. b651 measured the gap: the client submits 3952 log
+ * lines before this boot's first present, so a draw at submit time had no
+ * target. `op2_fb_last_shown_id`'s only writer is this file's present().
+ */
+extern "C" bool op2_gpu8916_client_quad_draw(uint32_t id);
+extern "C" uint32_t op2_gpu8916_client_quad_pending(void);
+/* b663: one-shot GDSC collapse/restore + ring re-establish, past the per-boot
+ * FS program latch. Returns 1 done, 0 already done, -1 refused/failed. */
+extern "C" int op2_gpu8916_reinit_probe(void);
+static uint32_t op2_fb_client_quad_n;   /* 0 = not yet drawn, 1 = done */
+/* b655: 0 = the "not armed" line has not been printed yet, 1 = printed once. */
+static uint32_t op2_fb_client_quad_wait;
 static uint32_t op2_fb_gputest_at;      /* vsync tick to draw at; 0 = off */
 static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
 /* b589: rows of the band, and the last band draw's own numbers. */
@@ -410,6 +424,31 @@ static uint32_t op2_fb_gputest_n;       /* band draws made so far this boot */
 #define OP2_FB_GPU_PERIOD 1800U
 #define OP2_FB_GPU_REPS      8U
 /*
+ * b666 -- HOW MANY REPS THE CLIENT-QUAD WITNESS WAITS FOR, AND WHY IT IS NOT
+ * OP2_FB_GPU_REPS.
+ *
+ * The witness below was gated on `op2_fb_gputest_n >= OP2_FB_GPU_REPS` (8).
+ * The rep loop fires rep k at vsync `op2_fb_gputest_at + k * OP2_FB_GPU_PERIOD`,
+ * so rep 8 needs 1810 + 7*1800 = 14,410 vsync ticks. b665's capture reached
+ * `b592 rep 1 of 8` at vsync 2037 and never saw a second rep -- the boot simply
+ * does not run long enough. So the gate was unreachable, and the way it failed
+ * was silent: the outer `if` was never entered, so there was neither a
+ * `b652 CLIENT QUAD ->` line nor a `b655 client quad NOT ARMED` line. An absent
+ * draw and a draw that was never asked for looked identical, which is the exact
+ * defect class this project keeps paying for.
+ *
+ * The fix is to stop using the rep COUNT as the readiness signal. What the
+ * witness actually needs is "the GPU band has drawn at least once, so there is
+ * a target and the pipe is known to be alive" -- one rep is enough for that.
+ * Tying it to all 8 made a capture-length assumption into a correctness
+ * condition.
+ *
+ * The rep loop is left at 8 on purpose: it is a capture-robustness device (a
+ * capture that starts late should still see one), and lowering it would trade
+ * one measurement for another. Only the WITNESS's precondition changes.
+ */
+#define OP2_FB_CLIENT_QUAD_AFTER 1U
+/*
  * b595 -- THE OTHER CLOCK, SO THE TWO CAN BE COMPARED ON ONE LINE.
  *
  * §7.126 left this open rather than smoothed: rep 8 fired at vsync 14410 and
@@ -568,6 +607,30 @@ static uint64_t op2_fb_notify_sent = 0;  /* vsync callbacks actually posted */
 static uint64_t op2_fb_notify_skip = 0;  /* dropped: no port or no fFunc */
 static uint32_t op2_fb_last_target = 0;  /* last target_id present() resolved */
 static uint32_t op2_fb_last_shown_id = 0;/* last surface id actually copied */
+
+/*
+ * b651 -- THE DESTINATION, ASKED FOR RATHER THAN GUESSED.
+ *
+ * The client's draw arrives as OP2_KMD_SUB_QUAD with `surface_id` zero: the
+ * plugin that is on the device was built before this draw existed, and the
+ * submit struct is fixed at 380 bytes so it cannot be given a new field without
+ * a system flash. So the kernel needs its own answer to "which surface is the
+ * client's".
+ *
+ * It is this one. `op2_fb_last_shown_id` is the surface present() actually
+ * copied to the panel -- set at exactly one place, inside the copy path, and
+ * non-zero only once a real present has happened. That is the same surface the
+ * band draws into, and it is the client's render surface, not the panel buffer.
+ *
+ * Returning 0 is a legitimate answer and the caller must treat it as a refusal:
+ * before the first present there is no such surface, and a draw into surface 0
+ * would either fail or, worse, hit whatever id 0 resolves to.
+ */
+extern "C" uint32_t
+op2_fb_band_target(void)
+{
+	return op2_fb_last_shown_id;
+}
 /*
  * The surface ASCII dump lives far below present() (it needs the ASCII ramp
  * helpers), so declare it here. Present() is the only caller: that is the one
@@ -606,6 +669,9 @@ static void op2_fb_band_fill(OP2Surface *s, uint32_t w, uint32_t h,
     uint32_t v);
 static void op2_fb_band_probe(OP2Surface *s, uint32_t w, uint32_t h,
     uint32_t sent);
+/* b662: the CPU-painted colour bars, forward-declared for the same reason. */
+static bool op2_fb_cpu_bars(OP2Surface *s, uint32_t rows);
+static uint64_t op2_fb_bars_drawn;      /* presents painted, for the log */
 
 /*
  * b512: the panel is the only instrument that reads the SCANOUT path, and the
@@ -1869,6 +1935,39 @@ AppleCLCD::start(IOService *provider)
 		uint32_t gt = 0;
 		PE_parse_boot_argn("op2gt", &gt, sizeof(gt));
 		op2_fb_gputest_at = (gt != 0) ? 1810U : 0U;
+		/*
+		 * b666 -- THE BUILD SAYS WHICH BUILD IT IS.
+		 *
+		 * The gate's constant is the only thing b666 changed, and it has
+		 * no other visible effect, so a boot that omits this line cannot
+		 * be distinguished from a b665 image -- and b665's capture looks
+		 * plausible while measuring the old gate. b655 lost a cycle to
+		 * exactly this shape (an old plugin bundle still on the device
+		 * while the log looked healthy), so the value is printed by the
+		 * image that is running rather than asserted by the verdict.
+		 */
+		IOLog("OP2 FB: b666 gate: the client-quad witness waits for "
+		    "rep >= %u (b665 and earlier: %u), rep period %u ticks\n",
+		    (unsigned)OP2_FB_CLIENT_QUAD_AFTER, (unsigned)OP2_FB_GPU_REPS,
+		    (unsigned)OP2_FB_GPU_PERIOD);
+		IOLog("OP2 FB: b667: a draw whose control does not retire now "
+		    "returns FALSE, so the client-quad one-shot stays armed and "
+		    "retries instead of spending itself on an empty draw\n");
+		IOLog("OP2 FB: b668: a failed client-quad attempt keeps the "
+		    "geometry and retries, bounded at 3 attempts so it cannot "
+		    "become a per-present wedge loop\n");
+		IOLog("OP2 FB: b669: the control draw now builds with kGeom64 "
+		    "and the surface draw with the client's rectangle -- one "
+		    "global was serving both\n");
+		IOLog("OP2 FB: b670: the re-init probe is OFF unless op2reinit=1 "
+		    "-- b664 answered it, and its reset was costing the first "
+		    "draw of every boot\n");
+		IOLog("OP2 FB: b671: the client's quad now writes fo3 "
+		    "(0xffbf8040) into the page drawPrepare owns AND fo2 "
+		    "(0x40404040) into the band's private page, which its bind "
+		    "names -- three different dwords, so the histogram says "
+		    "which page the SP read. The quad also gets its own "
+		    "histogram now; the first-ten-draws gate excluded it\n");
 		if (op2_fb_gputest_at != 0) {
 			IOLog("OP2 FB: b592 M3 armed: %u GPU draws into the "
 			    "scanout, first at vsync %u, then every %u ticks\n",
@@ -2372,6 +2471,17 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	 * the draw. Here the sentinel is written by this block, once, on the
 	 * path that also makes the draw.
 	 */
+	/*
+	 * b657 -- THE b656 DEFERRAL IS REVERTED. It was built to make the
+	 * client's quad the boot's first draw, and b656 measured that it cannot
+	 * be: the quad reported `seq 242->244`, because the client does not
+	 * submit until ~240 draws into the boot. The deferral therefore bought
+	 * nothing, and it moved the quad from draw 9 to draw 242, which changed
+	 * its geometry as a side effect (a zero-geometry early quad became a
+	 * real 1242x2208 one). b657 is a different experiment -- the band's own
+	 * program selection -- so the ordering goes back to the baseline and the
+	 * only variable that moves is gOP2BandDeclared.
+	 */
 	if (op2_fb_gputest_at != 0 && op2_fb_gputest_n < OP2_FB_GPU_REPS &&
 	    fb->fSurface != NULL && op2_fb_last_shown_id != 0 &&
 	    count >= (uint64_t)op2_fb_gputest_at +
@@ -2418,6 +2528,46 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		op2_fb_band_id = op2_fb_last_shown_id;
 		wrote = op2_gpu8916_draw_band(op2_fb_last_shown_id, 64, bw, bh,
 		    0U, 0U, 0U, 0U);
+		/*
+		 * b663 -- THE RE-INIT PROBE, ONE-SHOT, AFTER A DRAW HAS RETIRED.
+		 *
+		 * Placed here and not inside drawPrepare() for the reason b658/b659
+		 * measured: a ring reset in front of a stream that is about to be
+		 * built wedges that submission. Here the draw above has completed
+		 * (`fences 4/4`), the ring is empty and the CP is idle -- which is
+		 * the context b533's wrap-path reprogram works in.
+		 *
+		 * It collapses and restores the oxili power domain and forces the
+		 * page to fo3, so the NEXT draw's `first` dword names the program
+		 * that actually executed after the re-init.
+		 *
+		 * b670 -- OFF BY DEFAULT, BECAUSE IT HAS BEEN PAID FOR.
+		 *
+		 * b663 asked whether a re-init reloads the SP's program and b664
+		 * proved the collapse is a REAL reset (state cleared, block back
+		 * writable), so the answer is recorded: it does not. Leaving the
+		 * probe in every boot now costs something measurable -- b669 put
+		 * all three client-quad attempts within 128 lines of this call and
+		 * every one wedged (`fences 0/4`, `rbbm busy HI`, CP_WAIT_FOR_IDLE),
+		 * while the same control draw retires 4/4 everywhere else in the
+		 * boot. The first draw after a domain reset is the casualty.
+		 *
+		 * So it runs only when asked: `op2reinit=1`. A diagnostic that has
+		 * answered its question should not keep taking a payment out of
+		 * every boot, and deleting it would throw away the ability to ask
+		 * again on a later build.
+		 */
+		{
+			static int reinitAsked = -1;
+			if (reinitAsked < 0) {
+				uint32_t rq = 0;
+				PE_parse_boot_argn("op2reinit", &rq, sizeof(rq));
+				reinitAsked = (rq != 0) ? 1 : 0;
+			}
+			if (reinitAsked != 0) {
+				(void)op2_gpu8916_reinit_probe();
+			}
+		}
 		/*
 		 * b597 -- THE SECOND LAYER. Same target, same x, same width, HALF
 		 * the height. It is drawn second, so it lands on top of the first
@@ -2503,6 +2653,133 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		    (unsigned)op2_fb_last_shown_id);
 	}
 
+	/*
+	 * b652 -- THE CLIENT'S QUAD, DRAWN ONCE, AFTER THE BAND'S REPS ARE DONE.
+	 *
+	 * Placed here rather than at submit time because b651 measured that the
+	 * submit precedes the first present by 3952 log lines, and rather than
+	 * beside the band's draws because a full-screen quad drawn in the same
+	 * rep would cover the band's sentinel rectangle and change what
+	 * `op2_fb_band_probe` classifies -- b590's 40 readings would then be
+	 * readings of this draw.
+	 *
+	 * Two numbers, and they answer different questions:
+	 *
+	 *   `changed` from drawSurface()  is over a 64x64 window (box is capped
+	 *                                 at A306_DRAW_BOX_MAX), so it says
+	 *                                 "fragments were produced"
+	 *   the nz delta over the WHOLE   is the EXTENT witness: a quad covering
+	 *   surface, sampled at stride 8  1242x2208 must move nearly every
+	 *                                 sample, and a 64x64 corner must not
+	 *
+	 * `op2_fb_band_fill` covers the top 64 rows at the surface's own pitch,
+	 * which is exactly the window drawSurface() compares, so `changed` is a
+	 * count of dwords THIS submission wrote and nothing else (b515's rule).
+	 */
+	if (op2_fb_gputest_at != 0 &&
+	    op2_fb_gputest_n >= OP2_FB_CLIENT_QUAD_AFTER &&
+	    op2_fb_client_quad_n == 0 && op2_fb_last_shown_id != 0 &&
+	    fb->fSurface != NULL) {
+		OP2Surface *ctgt = op2_surface_copy(op2_fb_last_shown_id);
+
+		/*
+		 * b655 -- THE ONE-SHOT IS ARMED ON A LATCH, NOT ON A PRESENT.
+		 *
+		 * b654 spent its whole boot here. The guard above was satisfied
+		 * by a present that arrived 3,046 lines BEFORE the client's
+		 * submit, so `op2_gpu8916_client_quad_draw()` refused on an
+		 * empty latch -- correctly -- and this line marked the one-shot
+		 * done anyway. The draw had one chance and the chance was
+		 * spent on nothing. The witness printed `nz 0 -> 0`, which
+		 * reads exactly like "the quad wrote nothing", and no
+		 * `b652 CLIENT QUAD ->` line exists anywhere in that capture.
+		 *
+		 * So the flag is set from the DRAW's own return value, and a
+		 * present with no geometry leaves it at 0 for the next one.
+		 * The `not armed` line is not decoration: without it the
+		 * absence of the draw would be indistinguishable from the
+		 * draw never having been asked for, which is the defect this
+		 * whole block is being repaired for.
+		 */
+		if (ctgt != NULL && op2_gpu8916_client_quad_pending() == 0U) {
+			if (op2_fb_client_quad_wait == 0) {
+				op2_fb_client_quad_wait = 1;
+				IOLog("OP2 FB: b655 client quad NOT ARMED at "
+				    "this present -- no client geometry has "
+				    "arrived yet, so nothing is drawn and the "
+				    "one-shot stays armed. This is the b654 "
+				    "case, recorded instead of swallowed; the "
+				    "draw will be taken at the first present "
+				    "after the client submits\n");
+			}
+			ctgt->release();
+			ctgt = NULL;
+		}
+		if (ctgt != NULL) {
+			uint32_t cw = ctgt->width;
+			uint32_t ch = ctgt->height;
+			uint32_t nz0, nz1, ctot, drew;
+
+			/*
+			 * b653 -- BLANK THE WHOLE SURFACE, NOT THE TOP 64 ROWS.
+			 *
+			 * b652 filled 64 rows with 0xa5a5a5a5 and read `nz` before
+			 * and after. That instrument cannot work: `nz` counts
+			 * NONZERO samples and the sentinel is nonzero, so on a
+			 * surface that is already full (43056/43056) the reading
+			 * is saturated and the delta is 0 whether the draw
+			 * covered the screen or wrote nothing at all. b652
+			 * reported `delta 0` and it meant nothing.
+			 *
+			 * Zero is a value this draw cannot produce: its program
+			 * writes 0xff800000. So filling with 0 makes `nz` after
+			 * the draw a count of exactly the samples the quad wrote
+			 * -- full screen ~43056, a 64x64 corner at most 64. The
+			 * two worlds are then distinguishable by one number, which
+			 * is the only reason to take the reading.
+			 *
+			 * It costs one 11 MB fill and it blanks the panel for the
+			 * length of one present, which is why it is a one-shot on
+			 * a measurement boot and not part of any normal path.
+			 */
+			/*
+			 * The ORDER is the instrument: fill first, THEN sample.
+			 * b652 sampled before the fill, so its `before` was the
+			 * saturated pre-existing surface and the delta carried no
+			 * information about the draw even in principle. Sampling
+			 * after the fill makes nz0 a positive control (it must
+			 * read ~0, which proves the fill landed) and nz1 the
+			 * count of samples the quad wrote.
+			 */
+			ctot = op2_fb_sample_total(ctgt);
+			op2_fb_band_fill(ctgt, cw, ch, 0U);
+			nz0 = op2_fb_sample_nz(ctgt, 0x7fffffffu);
+			drew = op2_gpu8916_client_quad_draw(op2_fb_last_shown_id)
+			    ? 1U : 0U;
+			nz1 = op2_fb_sample_nz(ctgt, 0x7fffffffu);
+			/*
+			 * b655 -- THE FLAG FOLLOWS THE DRAW, NOT THE PRESENT.
+			 * If the draw refused, the latch is still armed and
+			 * the next present gets the chance this one did not
+			 * take. b654 set this unconditionally and lost the
+			 * only draw the boot had.
+			 */
+			if (drew != 0U) {
+				op2_fb_client_quad_n = 1;
+			}
+			IOLog("OP2 FB: b653 client quad into surface %u "
+			    "(%ux%u bpr %u) -- extent witness nz %u -> %u of "
+			    "%u (delta %d) after a ZERO fill, drew %u; nz0 "
+			    "must read near 0 (that is the fill's own "
+			    "control) and nz1 is the area the quad wrote. "
+			    "The panel should be red over the same area\n",
+			    (unsigned)op2_fb_last_shown_id, cw, ch,
+			    (unsigned)ctgt->bytesPerRow, nz0, nz1, ctot,
+			    (int)nz1 - (int)nz0, (unsigned)drew);
+			ctgt->release();
+		}
+	}
+
 	IOLockLock(fb->fLock);
 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
 		IOMobileFramebufferUserClient *client =
@@ -2529,6 +2806,39 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		uint64_t idle = now - op2_fb_last_swap_abs;
 		if (op2_fb_last_swap_abs != 0 && idle > (5ULL * 19200000ULL)) {
 			fb->presentClientScan(idle);
+		}
+	}
+
+	/*
+	 * b662 -- THE CPU PAINTS LAST, SO THE PANEL IS THE CPU'S ANSWER.
+	 *
+	 * Deliberately the final write in this callback: the GPU band block above
+	 * has already drawn, and presentClientScan() above has already copied, so
+	 * whatever lands here is what the pipe scans out until the next vsync.
+	 * A red panel after this boot means the GPU is still the last writer (and
+	 * the paint did not reach the panel); eight colour bars mean the CPU owns
+	 * the display.
+	 *
+	 * Rows 0..511 only, i.e. the top quarter of the 2208-row panel: enough to
+	 * be unmistakable, and 2.5 MB per present rather than the whole surface.
+	 * Gated on the panel being up (op2_fb_last_shown_id != 0) for the same
+	 * reason the band gate is -- before a surface has been shown there is no
+	 * panel to paint.
+	 */
+	if (fb->fSurface != NULL && op2_fb_last_shown_id != 0) {
+		if (op2_fb_cpu_bars(fb->fSurface, 512U)) {
+			op2_fb_bars_drawn++;
+			if (op2_fb_bars_drawn == 1U || (op2_fb_bars_drawn % 600U) == 0U) {
+				IOLog("OP2 FB: b662 CPU BARS painted %llu time(s) "
+				    "-- 8 columns x rows 0..511 of %ux%u at bpr "
+				    "%u, in %s. A RED panel means the GPU is "
+				    "still the last writer; EIGHT BARS means the "
+				    "CPU owns the display\n",
+				    op2_fb_bars_drawn, fb->fWidth, fb->fHeight,
+				    fb->fRowBytes,
+				    fb->fPhys != 0 ? "scanout" : "HEAP (not "
+				    "displayed)");
+			}
 		}
 	}
 }
@@ -2875,6 +3185,83 @@ op2_fb_band_fill(OP2Surface *s, uint32_t w, uint32_t h, uint32_t v)
 	op2_civac((vm_offset_t)base, (vm_size_t)((uint64_t)h * s->bytesPerRow));
 	IOLog("OP2 FB: b590 sentinel 0x%08x into rows 0..%u of %u columns, "
 	    "bpr %u\n", v, h - 1U, w, s->bytesPerRow);
+}
+
+/*
+ * b662 -- CAN THE CPU PAINT THE PANEL? THE ONE DISPLAY PATH THAT DOES NOT
+ * GO THROUGH THE GPU.
+ *
+ * b554/b555 closed the FS program question structurally: the SP takes its
+ * program ONCE PER BOOT and "the address does not reach the SP" -- three
+ * addresses, no dword moved. Every boot from b643 to b661 moved a variable on
+ * the writer's side of a latch that is a property of the part. So the GPU can
+ * keep drawing its own uniform band forever and no register will change it.
+ *
+ * But the display does not need the GPU at all. `fSurface` is created with
+ * op2_surface_create_physical(fPhys, ...) -- LK's framebuffer, the memory the
+ * pipe actually scans out -- and op2_fb_band_fill() has been writing into it
+ * from the CPU since b590. What has NEVER been established is whether a
+ * CPU-only write is VISIBLE: every previous CPU write was immediately
+ * overwritten by the GPU's own draw, and every read-back went through a
+ * civac that cannot tell "the panel shows this" from "RAM holds this".
+ *
+ * So this paints a pattern the GPU never produces, at the END of the vsync
+ * handler, so that nothing in this callback can overwrite it afterwards.
+ * Eight bars of distinct saturated colour across the full width:
+ *
+ *   red, green, blue, white, yellow, cyan, magenta, black
+ *
+ * A red panel means the GPU is still the last writer. Eight bars means the
+ * CPU owns the display, and then the console is glyph blitting and nothing
+ * else -- M4's display half solved without the shader pipeline.
+ *
+ * Format is BGRA in memory: the marker 0xff800000 is A=ff, B=00, G=00, R=80,
+ * so R is bits 16:23, G 8:15, B 0:7, A 24:31.
+ */
+static const uint32_t op2_fb_bars[8] = {
+	0xffff0000U,    /* red     */
+	0xff00ff00U,    /* green   */
+	0xff0000ffU,    /* blue    */
+	0xffffffffU,    /* white   */
+	0xffffff00U,    /* yellow  */
+	0xff00ffffU,    /* cyan    */
+	0xffff00ffU,    /* magenta */
+	0xff000000U,    /* black   */
+};
+
+static bool
+op2_fb_cpu_bars(OP2Surface *s, uint32_t rows)
+{
+	uintptr_t base;
+	uint32_t y, x, bar;
+
+	if (s == NULL || s->memory == NULL || s->bytesPerRow == 0U ||
+	    s->width == 0U || rows == 0U) {
+		return false;
+	}
+	if (rows > s->height) {
+		rows = s->height;
+	}
+	if ((uint64_t)s->offset + (uint64_t)rows * s->bytesPerRow >
+	    s->memory->getLength()) {
+		return false;
+	}
+	base = s->kernelAddress() + s->offset;
+	for (y = 0; y < rows; y++) {
+		uint32_t *row = (uint32_t *)(base + (uint64_t)y * s->bytesPerRow);
+
+		for (x = 0; x < s->width; x++) {
+			/* Eight equal columns; a division would be slower than a
+			 * shift here and this runs per pixel. */
+			bar = (x * 8U) / s->width;
+			if (bar > 7U) {
+				bar = 7U;
+			}
+			row[x] = op2_fb_bars[bar];
+		}
+	}
+	op2_civac((vm_offset_t)base, (vm_size_t)((uint64_t)rows * s->bytesPerRow));
+	return true;
 }
 
 /* What the draw did to the sentinel, over the same rectangle. */

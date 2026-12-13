@@ -86,6 +86,14 @@ extern "C" int op2_c3_fs_declare(const char *name);
  */
 extern "C" bool op2_gpu8916_draw_begin(void);
 extern "C" void op2_gpu8916_draw_end(void);
+/*
+ * b651 -- M6.3's two new couplings, both declared where a reader will look for
+ * the draw's other dependencies. `op2_gpu8916_client_quad` sets one draw's
+ * geometry; `op2_fb_band_target` names the surface the compositor actually
+ * shows, because the submission cannot carry an id (see its own comment).
+ */
+extern "C" void op2_gpu8916_client_quad(float w, float h);
+extern "C" uint32_t op2_fb_band_target(void);
 
 OSDefineMetaClassAndStructors(OP2AGXUserClient, IOUserClient);
 
@@ -282,10 +290,225 @@ op2_kmd_submit(IOExternalMethodArguments *args)
 		goto done;
 	}
 
+	/*
+	 * b650 -- M6.3: THE CLIENT'S GEOMETRY, CARRIED AND RECORDED, NOT DRAWN.
+	 *
+	 * The client's quad has never been submitted. b649 recorded its SHAPE --
+	 * 4 vertices, stride 64, position float4 at offset 0, indices 0 1 2 2 3 0,
+	 * viewport 1242x2208 -- but not its VALUES, because the plugin's float log
+	 * truncates at eight floats and vertex 0 alone fills them.
+	 *
+	 * This branch answers exactly one question: do the client's bytes survive
+	 * the trip. It draws nothing, so a wrong colour cannot be blamed on the
+	 * transport and a correct transport cannot be claimed from a colour. Every
+	 * vertex is logged as raw dwords -- hex, not %f, because the kernel has no
+	 * FP and a float format here would be a second assumption -- so the host
+	 * decodes the numbers the client actually wrote.
+	 *
+	 * `out.vGot`/`out.iGot` are the readback of that question from the kernel's
+	 * side. If the plugin says it sent 256 and these say 0, the wire is the
+	 * defect; if both say 256, the wire is proven and anything wrong later is
+	 * the stream.
+	 */
+	if (in.kind == OP2_KMD_SUB_QUAD) {
+		uint8_t  vbuf[OP2_KMD_VMAX_BYTES];
+		uint8_t  ibuf[OP2_KMD_IMAX_BYTES];
+		uint32_t vb = in.vBytes;
+		uint32_t ib = in.iBytes;
+		uint32_t stride = in.vStride;
+		uint32_t v;
+
+		if (vb > OP2_KMD_VMAX_BYTES) {
+			vb = OP2_KMD_VMAX_BYTES;
+		}
+		if (ib > OP2_KMD_IMAX_BYTES) {
+			ib = OP2_KMD_IMAX_BYTES;
+		}
+		if (stride > OP2_KMD_VMAX_STRIDE) {
+			stride = OP2_KMD_VMAX_STRIDE;
+		}
+		memset(vbuf, 0, sizeof(vbuf));
+		memset(ibuf, 0, sizeof(ibuf));
+		if (vb != 0U) {
+			memcpy(vbuf, in.vData, vb);
+		}
+		if (ib != 0U) {
+			memcpy(ibuf, in.iData, ib);
+		}
+		out.vGot   = vb;
+		out.iGot   = ib;
+		out.ok     = 1u;
+		out.status = 0u;
+		ok = true;
+
+		IOLog("OP2 KMD: b650 QUAD -- client geometry arrived: vCount %u "
+		    "vStride %u vBytes %u (clamped %u) iCount %u iBytes %u "
+		    "(clamped %u); stride 0 or bytes short of a whole vertex "
+		    "prints fewer than four\n",
+		    (unsigned)in.vCount, (unsigned)in.vStride,
+		    (unsigned)in.vBytes, (unsigned)vb,
+		    (unsigned)in.iCount, (unsigned)in.iBytes, (unsigned)ib);
+		for (v = 0; v < OP2_KMD_VMAX_VERTS; v++) {
+			uint32_t w[16];
+			uint32_t n = stride / 4U;
+
+			if (stride == 0U || (v + 1U) * stride > vb) {
+				break;
+			}
+			if (n > 16U) {
+				n = 16U;
+			}
+			memcpy(w, vbuf + v * stride, n * 4U);
+			IOLog("OP2 KMD: b650 QUAD v%u %08x %08x %08x %08x %08x "
+			    "%08x %08x %08x\n", (unsigned)v,
+			    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+			if (n > 8U) {
+				IOLog("OP2 KMD: b650 QUAD v%u %08x %08x %08x "
+				    "%08x %08x %08x %08x %08x\n", (unsigned)v,
+				    w[8], w[9], w[10], w[11],
+				    w[12], w[13], w[14], w[15]);
+			}
+		}
+		{
+			uint16_t ix[6];
+
+			memcpy(ix, ibuf, ib < sizeof(ix) ? ib : sizeof(ix));
+			IOLog("OP2 KMD: b650 QUAD indices %u %u %u %u %u %u\n",
+			    (unsigned)ix[0], (unsigned)ix[1], (unsigned)ix[2],
+			    (unsigned)ix[3], (unsigned)ix[4], (unsigned)ix[5]);
+		}
+
+		/*
+		 * b651 -- AND NOW DRAW IT.
+		 *
+		 * The extent is taken from the vertices themselves, not assumed
+		 * from the viewport: if the client's quad were smaller than the
+		 * viewport, drawing the viewport would be a claim about the
+		 * client that this boot has not measured. `min` is carried
+		 * because the geometry writer has no origin offset -- a quad
+		 * that does not start at (0,0) cannot be expressed by it, and
+		 * that limitation has to be visible rather than silently
+		 * producing a shifted rectangle.
+		 *
+		 * The measurement window stays 64x64, as the band's does. The
+		 * geometry covers the viewport, so `outside` will be 1 BY
+		 * CONSTRUCTION here; it is the proof the draw wrote beyond the
+		 * window, not a fault.
+		 */
+		{
+			OP2GPU8916::DrawResult d;
+			float fx[OP2_KMD_VMAX_VERTS], fy[OP2_KMD_VMAX_VERTS];
+			float x0 = 0.0f, y0 = 0.0f, w = 0.0f, h = 0.0f;
+			uint32_t tgt;
+			uint32_t nv = 0U;
+			uint32_t bits[4];
+
+			for (v = 0; v < OP2_KMD_VMAX_VERTS; v++) {
+				float p[2];
+
+				if (stride < 8U || (v + 1U) * stride > vb) {
+					break;
+				}
+				memcpy(p, vbuf + v * stride, sizeof(p));
+				fx[v] = p[0];
+				fy[v] = p[1];
+				nv++;
+			}
+			if (nv != 0U) {
+				x0 = fx[0];
+				y0 = fy[0];
+				w = fx[0];
+				h = fy[0];
+				for (v = 1U; v < nv; v++) {
+					if (fx[v] < x0) x0 = fx[v];
+					if (fy[v] < y0) y0 = fy[v];
+					if (fx[v] > w)  w  = fx[v];
+					if (fy[v] > h)  h  = fy[v];
+				}
+				w -= x0;
+				h -= y0;
+			}
+			/*
+			 * Bits, not decimals: the kernel has no FP, so a %f here
+			 * would be a second assumption. The host decodes.
+			 */
+			memcpy(&bits[0], &x0, 4);
+			memcpy(&bits[1], &y0, 4);
+			memcpy(&bits[2], &w, 4);
+			memcpy(&bits[3], &h, 4);
+			IOLog("OP2 KMD: b651 QUAD extent x0 0x%08x y0 0x%08x "
+			    "w 0x%08x h 0x%08x (float bits) from %u verts\n",
+			    bits[0], bits[1], bits[2], bits[3], (unsigned)nv);
+
+			/*
+			 * b652 -- LATCH BEFORE THE CHECK, NOT AFTER IT.
+			 *
+			 * b651 latched, checked the target, and cleared on the
+			 * refusal path, so the rectangle measured above was
+			 * thrown away because the DESTINATION was not ready. That
+			 * conflates "the geometry is wrong" with "it is too
+			 * early", and b651 measured the second: the client
+			 * submits 3952 lines before this boot's first present.
+			 *
+			 * So the latch survives the refusal and the draw happens
+			 * at the present site (op2_gpu8916_client_quad_draw).
+			 */
+			op2_gpu8916_client_quad(w, h);
+
+			tgt = op2_fb_band_target();
+			if (tgt == 0U) {
+				IOLog("OP2 KMD: b652 QUAD -- NO DRAW YET: nothing "
+				    "has been presented, so there is no surface "
+				    "to draw into. The extent above is LATCHED, "
+				    "not discarded -- it will be drawn at the "
+				    "first present\n");
+				goto done;
+			}
+			if (nv < 3U || w <= 0.0f || h <= 0.0f) {
+				/* No area: disarm, or the present site draws a
+				 * degenerate quad every boot. */
+				op2_gpu8916_client_quad(0.0f, 0.0f);
+				IOLog("OP2 KMD: b652 QUAD -- NO DRAW: %u vertices "
+				    "give no area\n", (unsigned)nv);
+				goto done;
+			}
+
+			locked = op2_gpu8916_draw_begin();
+			memset(&d, 0, sizeof(d));
+			ok = OP2GPU8916::drawSurface(tgt, 64U, &d);
+			/* One draw: cleared on both paths, the b560 reason. */
+			op2_gpu8916_client_quad(0.0f, 0.0f);
+
+			out.ok       = ok ? 1u : 0u;
+			out.landed   = d.landed;
+			out.changed  = d.changed;
+			out.total    = d.total;
+			out.first    = d.first;
+			out.outside  = d.outside;
+			out.minRow   = d.minRow;
+			out.maxRow   = d.maxRow;
+			out.minCol   = d.minCol;
+			out.maxCol   = d.maxCol;
+			out.tailWait = d.tailWait;
+			out.tailZpass = d.tailZpass;
+			out.tailFlush = d.tailFlush;
+			IOLog("OP2 KMD: b651 QUAD -> surface %u fences %u/4 "
+			    "changed %u/%u first 0x%08x outside %u "
+			    "r%u-%u c%u-%u tail %u/%u/%u\n",
+			    (unsigned)tgt, (unsigned)d.landed,
+			    (unsigned)d.changed, (unsigned)d.total,
+			    (unsigned)d.first, (unsigned)d.outside,
+			    (unsigned)d.minRow, (unsigned)d.maxRow,
+			    (unsigned)d.minCol, (unsigned)d.maxCol,
+			    (unsigned)d.tailWait, (unsigned)d.tailZpass,
+			    (unsigned)d.tailFlush);
+		}
+		goto done;
+	}
+
 	if (in.kind == OP2_KMD_SUB_DRAW || in.kind == OP2_KMD_SUB_SHADED) {
 		OP2GPU8916::DrawResult d;
 		int fsIdx = 0;
-
 		/*
 		 * b588 -- the name and the draw are one critical section.
 		 */

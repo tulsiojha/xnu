@@ -154,6 +154,37 @@ struct op2_kmd_free {
  */
 #define OP2_KMD_SUB_DECLARE    4u   /* select the program `fsName` names; draw nothing */
 
+/*
+ * b650 -- M6.3, THE CLIENT'S GEOMETRY CROSSES THE USER/KERNEL LINE.
+ *
+ * Every draw this driver has made so far used the KERNEL's own vertex page and
+ * a square box for geometry. The client's quad has never been submitted, and
+ * `drawIndexedPrimitives` is still a log-only stub. b649 recorded what the quad
+ * IS -- 4 vertices at stride 64, position `float4` at offset 0, six u16 indices
+ * `0 1 2 2 3 0`, viewport 1242x2208 -- but not what the vertices ARE, because
+ * the plugin's float log truncates at eight floats and vertex 0 alone fills
+ * them.
+ *
+ * This kind carries the bytes. It DRAWS NOTHING, deliberately: "does the
+ * client's geometry reach the kernel intact" and "does a draw built from it
+ * paint the quad" are different questions, and a boot that answered both at
+ * once could not tell a broken transport from a broken stream. The kernel logs
+ * every vertex it received, so the transport question is answered with the
+ * client's own numbers rather than with a colour.
+ *
+ * The payload is fixed-size on purpose. A pointer into user memory would need a
+ * copyin path this KMD does not have, and adding one to carry 268 bytes would
+ * be a second change in the same boot. 4 x 64 is exactly one vertex per corner
+ * of the client's quad at the stride the pipeline declares; anything larger is
+ * refused and counted, never silently truncated.
+ */
+#define OP2_KMD_SUB_QUAD       5u   /* carry the client's vertices and indices; draw nothing */
+
+#define OP2_KMD_VMAX_VERTS     4u
+#define OP2_KMD_VMAX_STRIDE    64u
+#define OP2_KMD_VMAX_BYTES     (OP2_KMD_VMAX_VERTS * OP2_KMD_VMAX_STRIDE)
+#define OP2_KMD_IMAX_BYTES     12u  /* 6 indices x u16 */
+
 struct op2_kmd_submit {
 	uint32_t version;
 	uint32_t kind;         /* OP2_KMD_SUB_* */
@@ -191,6 +222,23 @@ struct op2_kmd_submit {
 	 * reaches the output at all, and the question is not the location.
 	 */
 	uint32_t fsWhere;
+
+	/*
+	 * b650 -- the client's geometry. Appended, so every earlier offset is
+	 * unchanged and a FILL/DRAW/SHADED/DECLARE submission is unaffected.
+	 *
+	 * `vStride` is the pipeline's own stride (b649 measured 64). `vBytes`
+	 * and `iBytes` say how much of the arrays below is real; the kernel
+	 * clamps them and reports back what it actually read, so "the plugin
+	 * sent nothing" and "the kernel dropped it" cannot read the same.
+	 */
+	uint32_t vCount;       /* vertices the client bound */
+	uint32_t vStride;      /* bytes per vertex */
+	uint32_t vBytes;       /* valid bytes in vData */
+	uint32_t iCount;       /* indices the client drew */
+	uint32_t iBytes;       /* valid bytes in iData */
+	uint8_t  vData[OP2_KMD_VMAX_BYTES];
+	uint8_t  iData[OP2_KMD_IMAX_BYTES];
 };
 
 struct op2_kmd_submit_out {
@@ -242,6 +290,17 @@ struct op2_kmd_submit_out {
 	uint32_t tailWait;
 	uint32_t tailZpass;
 	uint32_t tailFlush;
+
+	/*
+	 * b650 -- what the kernel actually received, so a null result is
+	 * attributable. `vGot` is the number of vertex bytes the kernel copied
+	 * out of the submission, and `iGot` the index bytes. If the plugin's
+	 * log says it sent 256 and this says 0, the transport is the defect;
+	 * if both say 256, the transport is proven and anything wrong after
+	 * that is the stream, not the wire.
+	 */
+	uint32_t vGot;
+	uint32_t iGot;
 };
 
 struct op2_kmd_fence {

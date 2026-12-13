@@ -1223,6 +1223,218 @@ OP2GPU8916::powerOnGDSC(void)
 	return false;
 }
 
+/* b663: defined on the wrap path far below; reinitProbe() needs it here. */
+static void op2_c3_ring_reprogram(volatile uint32_t *gpu, const char *why);
+
+/*
+ * b663 -- A PROGRAM OVERRIDE THAT NOTHING ELSE WRITES.
+ *
+ * The re-init probe needs the page to carry a KNOWN program across the power
+ * cycle. It cannot use gOP2FsProg for that: `op2_c3_fs_select()` has two
+ * callers (the plugin's declare and the per-arm sweep) and they fight over it,
+ * which is exactly b658's 1<->2 oscillation. A value that must survive several
+ * draws has to be a separate variable with one writer, or the test measures the
+ * sweep instead of the re-init.
+ *
+ * 0 = no override, so every other boot is unaffected.
+ */
+static uint32_t gOP2FsForceProg;
+
+/*
+ * b663 -- THE RE-INIT PROBE: COLLAPSE THE OXILI DOMAIN AND BRING IT BACK.
+ *
+ * THE QUESTION IT ASKS, AND WHY IT IS THE ONLY ONE LEFT.
+ *
+ * b554/b555 measured three different FS program addresses declared inside the
+ * drawing submission and "not one dword moved: the address does not reach the
+ * SP. The latch is per BOOT, a property of the part. What is left is
+ * structural -- a second pipe or context, or a re-init." This is the re-init.
+ *
+ * It matters because the driver is being written to REPLACE the CPU renderer,
+ * and Mesa (op2mtl) uploads one FS program PER PIPELINE. A part that takes one
+ * program per boot can only ever render one shader, so no real pipeline can
+ * work -- no wallpaper, no animation, nothing with its own fragment shader.
+ *
+ * WHY A PAIRED TEST IN ONE BOOT. The band has already drawn at least once
+ * before this runs, so this boot holds both readings: `0xff800000` from the
+ * program latched at power-on, and whatever the next draw reports after the
+ * domain has been collapsed and restored with a DIFFERENT program forced into
+ * the page. Cross-boot comparison is what b654 and b656 got wrong; here the
+ * control and the treatment are in the same capture, seconds apart.
+ *
+ * WHY gOP2FsForceProg AND NOT gOP2FsProg. The page has to carry a known
+ * program across several draws, and gOP2FsProg has two writers (the plugin's
+ * declare and the per-arm sweep) that fight over it -- b658's 1<->2
+ * oscillation. A value that must survive has one writer.
+ *
+ * THE COLLAPSE IS GATED ON THE HARDWARE'S OWN ANSWER. GDSC_PWR_ON is read back
+ * and the restore is only attempted if the domain actually went down; if the
+ * collapse is refused (the block is not idle, which is the usual reason) this
+ * logs and returns without touching anything. A refused collapse is a null
+ * result and must be reported as one, not read as "the latch survived".
+ */
+/*
+ * b664 -- DID THE COLLAPSE ACTUALLY RESET THE BLOCK?
+ *
+ * b663 measured `GDSCR 0xa0222000 -> 0x68222001 -> 0xa0222000` and called the
+ * domain collapsed. That reading is the power REQUEST being acknowledged, and
+ * an acknowledge is not a reset: a retention state -- rail held, state kept --
+ * produces the same two transitions. b663's conclusion ("a re-init does not
+ * reload the SP's program") is only as good as the reset underneath it, so
+ * this boot has to prove the reset before the conclusion is allowed to stand.
+ *
+ * THE MEASUREMENT IS THREE PARTS, AND ALL THREE HAVE TO HOLD.
+ *
+ *   A. write 0xa5a5c3c3 to CP_SCRATCH_REG0, read it back. If it does not come
+ *      back, the register is not R/W from the CPU and the probe is VOID -- not
+ *      a negative result, a broken instrument. CP_SCRATCH_REG0 is the right
+ *      choice because b295 already proved it full-width and already uses it as
+ *      a control (:22113-22121), so this reuses a measured fact rather than
+ *      asserting a new one. It is also GPU-internal: no VBIF, no DRAM, so
+ *      nothing outside the oxili domain is involved.
+ *
+ *   B. collapse, restore, read it again. 0xa5a5c3c3 still there = the collapse
+ *      was COSMETIC (retention), and b663's program result is void and has to
+ *      be redone. Anything else = the state really went away.
+ *
+ *   C. write a DIFFERENT pattern and read it back. This is the part that keeps
+ *      B honest: "reads 0 after restore" is also what a dead block returns, so
+ *      a cleared register proves nothing on its own. If the new pattern does
+ *      not take, the block did not come back and B is unreadable -- again a
+ *      void result, not a verdict. A check must tell "absent" from "never got
+ *      there".
+ *
+ * Only A and C together license B. That is the whole reason for the third
+ * write: without it the test cannot distinguish "reset" from "dead".
+ */
+#define OP2_B664_PAT_PRE  0xa5a5c3c3U
+#define OP2_B664_PAT_POST 0x3c3ca5a5U
+
+bool
+OP2GPU8916::reinitProbe(void)
+{
+	uint32_t v, i;
+	uint32_t pre = 0, post = 0;
+	bool landed, alive;
+
+	if (fGCC == NULL || fGPU == NULL) {
+		IOLog("OP2 GPU8916 F4b-2d: b664 REINIT -- no register windows, "
+		    "nothing attempted\n");
+		return false;
+	}
+
+	/* A. the control: does a scratch write land at all, before we take
+	 * anything away? */
+	op2_wr(fGPU, A3XX_CP_SCRATCH_REG0, OP2_B664_PAT_PRE);
+	op2_barrier();
+	pre = op2_rd(fGPU, A3XX_CP_SCRATCH_REG0);
+	landed = (pre == OP2_B664_PAT_PRE);
+	IOLog("OP2 GPU8916 F4b-2d: b664 RESET-PROOF A -- wrote 0x%08x to "
+	    "CP_SCRATCH_REG0, read back 0x%08x (%s)\n", OP2_B664_PAT_PRE, pre,
+	    landed ? "landed" : "DID NOT LAND - probe void");
+	if (!landed) {
+		IOLog("OP2 GPU8916 F4b-2d: b664 RESET-PROOF -- the instrument "
+		    "is broken, not the hypothesis. Nothing to conclude; not "
+		    "touching the domain\n");
+		return false;
+	}
+
+	v = op2_rd(fGCC, GCC_OXILI_GDSCR);
+	IOLog("OP2 GPU8916 F4b-2d: b663 REINIT -- before: GDSCR=0x%08x "
+	    "(pwr_on=%u collapse=%u), page will carry prog %u\n", v,
+	    (v & GDSC_PWR_ON) ? 1U : 0U, (v & GDSC_SW_COLLAPSE) ? 1U : 0U,
+	    (unsigned)gOP2FsForceProg);
+
+	/* 1. collapse. SW_COLLAPSE is bit 0 and is the software request; the
+	 * domain acknowledges by dropping PWR_ON. */
+	op2_wr(fGCC, GCC_OXILI_GDSCR, v | GDSC_SW_COLLAPSE);
+
+	for (i = 0; i < 2000; i++) {                    /* 2000 x 10 us = 20 ms */
+		v = op2_rd(fGCC, GCC_OXILI_GDSCR);
+		if (!(v & GDSC_PWR_ON)) {
+			break;
+		}
+		IODelay(10);
+	}
+	if (v & GDSC_PWR_ON) {
+		IOLog("OP2 GPU8916 F4b-2d: b663 REINIT -- the domain REFUSED to "
+		    "collapse after 20 ms (GDSCR=0x%08x). That is a null "
+		    "result, not a verdict: the block was not idle. Undoing "
+		    "the request and drawing on\n", v);
+		op2_wr(fGCC, GCC_OXILI_GDSCR, v & ~GDSC_SW_COLLAPSE);
+		return false;
+	}
+	IOLog("OP2 GPU8916 F4b-2d: b663 REINIT -- collapsed after %u us "
+	    "(GDSCR=0x%08x). PWR_ON is the ACKNOWLEDGE; whether state went "
+	    "with it is B/C below, not this line\n",
+	    i * 10, v);
+
+	/* 2. restore. Clearing SW_COLLAPSE lets the domain come back up. */
+	op2_wr(fGCC, GCC_OXILI_GDSCR, v & ~GDSC_SW_COLLAPSE);
+
+	for (i = 0; i < 2000; i++) {
+		v = op2_rd(fGCC, GCC_OXILI_GDSCR);
+		if (v & GDSC_PWR_ON) {
+			break;
+		}
+		IODelay(10);
+	}
+	if (!(v & GDSC_PWR_ON)) {
+		IOLog("OP2 GPU8916 F4b-2d: b663 REINIT -- the domain did NOT "
+		    "come back within 20 ms (GDSCR=0x%08x). GPU is dead for "
+		    "the rest of this boot; the log is the result\n", v);
+		return false;
+	}
+	IOLog("OP2 GPU8916 F4b-2d: b663 REINIT -- powered after %u us "
+	    "(GDSCR=0x%08x)\n", i * 10, v);
+
+	/* B. did the state survive? */
+	post = op2_rd(fGPU, A3XX_CP_SCRATCH_REG0);
+
+	/* C. is the block alive enough for B to mean anything? A different
+	 * pattern, so a stale read cannot answer this one. */
+	op2_wr(fGPU, A3XX_CP_SCRATCH_REG0, OP2_B664_PAT_POST);
+	op2_barrier();
+	alive = (op2_rd(fGPU, A3XX_CP_SCRATCH_REG0) == OP2_B664_PAT_POST);
+
+	IOLog("OP2 GPU8916 F4b-2d: b664 RESET-PROOF B -- CP_SCRATCH_REG0 after "
+	    "restore = 0x%08x (%s)\n", post,
+	    (post == OP2_B664_PAT_PRE) ? "SURVIVED" : "CLEARED");
+	IOLog("OP2 GPU8916 F4b-2d: b664 RESET-PROOF C -- wrote 0x%08x, read "
+	    "0x%08x (%s)\n", OP2_B664_PAT_POST,
+	    op2_rd(fGPU, A3XX_CP_SCRATCH_REG0),
+	    alive ? "block is alive" : "BLOCK DEAD - B unreadable");
+
+	if (!alive) {
+		IOLog("OP2 GPU8916 F4b-2d: b664 RESET-PROOF -- VOID. The domain "
+		    "did not come back usable, so `cleared` cannot be told from "
+		    "`dead`. b663's program reading stays UNPROVEN\n");
+		return false;
+	}
+	if (post == OP2_B664_PAT_PRE) {
+		IOLog("OP2 GPU8916 F4b-2d: b664 RESET-PROOF -- RETENTION. The "
+		    "collapse acknowledged and kept every register: b663's "
+		    "`a re-init does not reload the program` is VOID and has "
+		    "to be redone. Not drawing on a stale conclusion\n");
+		return false;
+	}
+	IOLog("OP2 GPU8916 F4b-2d: b664 RESET-PROOF -- REAL RESET. State "
+	    "cleared, block back and writable, so b663's result stands: a "
+	    "power cycle of the domain does NOT reload the SP's program\n");
+
+	/* 3. re-establish the ring. ringStart() will not run again (gOP2C2.ran
+	 * is already true), and the collapse took RB_CNTL/RB_BASE with it, so
+	 * the three writes it makes are made here. */
+	op2_c3_ring_reprogram(fGPU, "b663 re-init");
+
+	IOLog("OP2 GPU8916 F4b-2d: b663 REINIT -- DONE. The next draw writes "
+	    "prog %u into the page and is the measurement: 0xffbf8040 means "
+	    "the re-init re-loaded the SP's instruction buffer, 0xff800000 "
+	    "means the latch is deeper than the power domain\n",
+	    (unsigned)gOP2FsForceProg);
+	return true;
+}
+
 /*
  * Turn on one GCC branch clock: set ENABLE, then wait for the halt bit to
  * drop. The halt bit is the hardware's own answer to "is it actually
@@ -2056,6 +2268,9 @@ OP2GPU8916::ensureBypass(void)
 	       !(gOP2TZ.cbSctlr[1] & OP2_CB_SCTLR_M);
 }
 
+/* b660: defined below, where the program table is in scope. */
+static void op2_fs_page_write(void *virt);
+
 bool
 OP2GPU8916::ringStart(void)
 {
@@ -2255,6 +2470,31 @@ OP2GPU8916::ringStart(void)
 	 * "Programmed" and "proved" are different questions: `ran` answers the
 	 * first, and the fences answer the second.
 	 */
+	/*
+	 * b660 -- PRIME THE FS PAGE HERE, BEFORE THE FIRST SUBMIT.
+	 *
+	 * This is the one place the declared program can be installed without
+	 * resetting anything. ringStart() runs at the FIRST DRAW, which is
+	 * after the declare (b554: `0 draw(s) before this name`), so
+	 * gOP2FsProg already holds the declared index. The page is written
+	 * here and the SP's instruction buffer -- which is loaded from it when
+	 * the first submission reaches the pipe and never re-read (b657) --
+	 * then reads the declared program on its very first load.
+	 *
+	 * b658 and b659 both tried to achieve this by resetting the ring from
+	 * drawPrepare(), and both wedged every submission that followed
+	 * (`fences 0/4`, `first 0xcdcdcdcd`): a reprogram is not a reload
+	 * primitive, it is a ring teardown. Writing the page before the CP is
+	 * pointed at the ring needs no teardown at all.
+	 */
+	if (fShaderFsVirt == NULL) {
+		fShaderFsVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
+		    &fShaderFsPhys);
+	}
+	if (fShaderFsVirt != NULL) {
+		op2_fs_page_write(fShaderFsVirt);
+	}
+
 	gOP2C2.ran = true;
 	IOLog("OP2 GPU8916 C2: ring PROGRAMMED (0x%08x %u B) - a submit is "
 	    "safe from here\n", gOP2C2.ringPhys, A306_RB_BYTES);
@@ -3675,8 +3915,34 @@ static const uint32_t kIr3SamTex[10] = {
  */
 #define A306_FRAGCOORD_V_DIV    512U
 static const uint32_t kIr3FragCoordTex[10] = {
-	0x10100000U, 0x40C00004U,   /* mul.f32 r1.x, r0.x, c2.x  (b639)      */
-	0x10110001U, 0x40C00005U,   /* mul.f32 r1.y, r0.y, c2.y  (b639)      */
+	/*
+	 * b643 -- PROGRAM IDENTITY, AND WHY THE MULTIPLIER MOVES.
+	 *
+	 * Every boot from b637 to b642 is equally explained by the FS executing
+	 * a program whose UV is c0 exactly, because "mul r1.x, r0.x, c0.x"
+	 * with r0 = (1,1) is bit-for-bit what kIr3SamTex's "mov r1.x, c0.x"
+	 * produces. So "the coordinate is not delivered" and "the executing
+	 * program is not the one we think" are currently the SAME reading, and
+	 * b635 already caught one program-identity defect (program_absent).
+	 *
+	 * SRC2 moves from c0.x/c0.y to c0.z/c0.w -- index 2 and 3, which the
+	 * 3-bit field can name -- so the program multiplies by (0.75, 1.0)
+	 * instead of by the UV scale. FIVE INSTRUCTIONS, TWO OPERAND VALUES:
+	 * no instruction is added or removed, which is what 7.149 says the
+	 * panics in this area are about (shape, not scale).
+	 *
+	 * The three outcomes are then one dword apart, and the driver states
+	 * them in the b643 marker rather than leaving them to a runner:
+	 *
+	 *   r0 = (1,1)          -> u = 0.75, v = 1.0 -> tx 48, ty 3 -> 0xff800330
+	 *   r0 = the coordinate -> clamps to the edge -> tx 63, ty 3 -> 0xff80033f
+	 *   the mov program ran -> u,v = c0.xy = (1/1242, 1/512) -> (0,0) -> 0xff800000
+	 *
+	 * The RAMP line does NOT apply to this boot: it predicts the 1/1242
+	 * scale. The criterion here is the distinct-dword set, not RAMP MATCH.
+	 */
+	0x10120000U, 0x40C00004U,   /* mul.f32 r1.x, r0.x, c0.z  (b643)      */
+	0x10130001U, 0x40C00005U,   /* mul.f32 r1.y, r0.y, c0.w  (b643)      */
 	0x00000009U, 0xa0c01f00U,   /* sam.f32 r0.xyzw, r1.xy, s#0, t#0      */
 	0x00000000U, 0x03000000U,   /* end                                   */
 	0x00000000U, 0x00000000U,   /* nop -- padding to five, unreachable   */
@@ -3802,6 +4068,29 @@ static const struct op2_fs_prog kOp2FsProgs[] = {
  * 0x40404040 says the latch really is the first draw.
  */
 static uint32_t gOP2FsProg = 2U;
+/*
+ * b658 -- the index the SP's instruction buffer was last loaded with.
+ *
+ * The buffer is loaded from the page when a ring session starts and is not
+ * re-read afterwards (b657), so "what the page says" and "what the SP runs"
+ * are two different values and this is the second one. 0 means nothing has
+ * been loaded yet, which makes the first drawPrepare force a load.
+ */
+static uint32_t gOP2FsLoadedProg;
+/*
+ * b659 -- and whether the reload had already seen a NAMED program.
+ *
+ * b658 keyed the reload on `gOP2FsLoadedProg != gOP2FsProg` and reset the ring
+ * on EVERY draw, because gOP2FsProg is not a per-boot constant: the arm sweep
+ * re-selects a program as it walks, so the variable alternated 1, 2, 1, 2 and
+ * the guard fired each time. All 20 controls then read `fences 0/4 ... first
+ * 0xcdcdcdcd` -- each draw reset the ring it was about to write into.
+ *
+ * So the reload is keyed on two one-way events instead of a value comparison:
+ * the first draw of the boot, and the first time a program has a NAME (the
+ * declare). Two reloads at most, neither of which can repeat.
+ */
+static bool gOP2FsNamedLoaded;
 
 /*
  * b515 -- which COPY of the fragment program carries the selection.
@@ -3923,6 +4212,39 @@ static uint32_t gOP2FsAltRefused;   /* the flip declined, and why, once    */
 static uint32_t gOP2ArmN;           /* SUB_SHADED submissions this boot    */
 /* The address op2_c3_shader_bind() declares; 0 means "the FS page". */
 static uint32_t gOP2FsDeclStart;
+/*
+ * b644 -- A PAGE THE SP HAS NEVER FETCHED, FOR THE BAND'S PROGRAM ONLY.
+ *
+ * §7.197 closed the program-identity question against us: b643 changed the
+ * multiplier from c0.xy to c0.zw, every witness stayed green, and the output
+ * did not move -- so the operand never executed and the FS is not running the
+ * program in gOP2ShaderFsPhys. Two mechanisms fit and neither is excluded:
+ * the band's bind may not be the one that decides the address, or the SP may
+ * cache a program by ADDRESS (b522 measured that and said so at :4740).
+ *
+ * Both collapse under one change, so this boot does not have to choose
+ * between them first: give the band's program a page of its own and DECLARE
+ * that address in the bind the band already owes. A new address cannot be
+ * answered by a per-address cache, and it cannot be reached by accident by a
+ * bind that names something else.
+ *
+ * gOP2BandFsDecl is one-shot, set by op2_band_fs_put() and cleared by the
+ * bind that consumes it -- the same discipline gOP2FsDeclStart uses, and for
+ * the same reason: the b621 sampler install also raises gOP2FsFlipPending,
+ * and a stale band address would silently repoint that bind too.
+ *
+ * gOP2BandFsDecls counts declarations of this address. It exists so the
+ * witness can say "this address has been declared once", which is the
+ * property the experiment rests on. Without it, "a new page" and "the same
+ * page again" print the same line.
+ */
+static void    *gOP2BandFsVirt;
+static uint64_t gOP2BandFsPhys;
+static uint32_t gOP2BandFsDecl;
+static uint32_t gOP2BandFsDecls;
+static uint32_t gOP2BandFsSaid;
+static uint32_t gOP2BandFsOwnSaid;   /* b645: the in-stream declaration, once */
+static uint32_t gOP2BandFsLoadSaid;  /* b646: the in-stream CP_LOAD_STATE, once */
 
 /*
  * b556 -- THE ONE DOCUMENTED INVALIDATION THE PORT HAS NEVER SET.
@@ -4206,6 +4528,83 @@ static void    *gOP2TexCVirt;
 static uint32_t gOP2C3TexCPhys;
 static bool     gOP2TexCSaid;
 static uint32_t gOP2BandProg;
+/*
+ * b657 -- LET THE BAND RUN THE DECLARED PROGRAM, FOR ONE MEASUREMENT BOOT.
+ *
+ * This is the last route to the program question, and b656 is what chose it.
+ * The FS program is taken once, by the boot's FIRST draw (§7.61-62). That draw
+ * is this driver's own band draw, not the client's quad: b656 measured the quad
+ * at `seq 242->244`, i.e. ~240 draws in, because the client does not submit
+ * until then. So no deferral can ever make the client's draw the one that takes
+ * the program, and the declare cannot be read through it.
+ *
+ * The first draw is a band draw, and every band draw selects
+ *
+ *     kOp2FsProgs[(gOP2BandProg != 0U) ? gOP2BandProg : gOP2FsProg].prog
+ *
+ * with gOP2BandProg = A306_BAND_PROG_FRAGCOORD (fo4) set by draw_band(). That
+ * override is why b655's and b656's first draw both wrote 0xff800000: the
+ * declared index never reached the page.
+ *
+ * With this set, the band's draws select gOP2FsProg -- the declared program --
+ * and nothing else changes. The boot's FIRST control draw then writes
+ *
+ *     0xffbf8040  the declare reaches the pipe. The program was never closed;
+ *                 the fragment coordinate is the fault.
+ *     0xff800000  it does not, even when the band asks for it by index.
+ *
+ * The control's prefill is 0xcdcdcdcd, so the dword is a change this draw made
+ * and not a surface it inherited.
+ *
+ * LENGTH is safe: A306_INSTRLEN is 5 and kIr3FsTelltale is 10 dwords = 5
+ * instructions, so the copy size and SP_VS_LENGTH_REG describe fo3 exactly as
+ * they describe fo4. A program of a different length would need the length to
+ * come from the selected entry, and it does not.
+ *
+ * This is a MEASUREMENT switch, not a functional one: it is on for this boot so
+ * that the first draw carries the declared program.
+ */
+static uint32_t gOP2BandDeclared = 1U;
+
+/* The index the page write will actually use -- one reader, one answer. */
+static uint32_t
+op2_fs_selected_prog(void)
+{
+	if (gOP2FsForceProg != 0U) {
+		return gOP2FsForceProg;
+	}
+	return (gOP2BandProg != 0U && gOP2BandDeclared == 0U) ?
+	    gOP2BandProg : gOP2FsProg;
+}
+
+/*
+ * b660 -- WRITE THE DECLARED PROGRAM INTO THE FS PAGE, ONCE, AT RING START.
+ *
+ * The same bytes drawPrepare() writes on every draw, but placed before the CP
+ * is ever pointed at the ring, so the SP's instruction buffer loads them on its
+ * first fetch. b657 measured that the buffer is loaded per ring session and not
+ * re-read afterwards; b658/b659 measured that trying to force a reload by
+ * resetting the ring destroys the submission instead.
+ *
+ * The log line names the index and the expected dword, because the whole
+ * question is whether the dword the first draw produces is this program's.
+ */
+static void
+op2_fs_page_write(void *virt)
+{
+	uint32_t idx = op2_fs_selected_prog();
+
+	memcpy((void *)((uintptr_t)virt + A306_PROG_SHIFT_B547),
+	    kOp2FsProgs[idx].prog, A306_INSTRLEN * 8U);
+	op2_flush_dcache((vm_offset_t)virt, PAGE_SIZE);
+	IOLog("OP2 GPU8916 C2: b660 FS PAGE PRIMED at ring start -- prog %u "
+	    "(%s), expect %08x, %u inst at offset %u. The buffer's first load "
+	    "reads this, so the boot's FIRST draw is the measurement\n",
+	    (unsigned)idx, kOp2FsProgs[idx].name,
+	    (unsigned)kOp2FsProgs[idx].expect, (unsigned)A306_INSTRLEN,
+	    (unsigned)A306_PROG_SHIFT_B547);
+}
+
 /*
  * b635 -- the ramp prediction is a property of the PROGRAM, not of the draw,
  * so it is printed once and the sixteen band draws each name only their own
@@ -5139,6 +5538,43 @@ op2_c3_fs_name(void)
 }
 
 /*
+ * b663 -- one-shot: force the page to fo3 and re-init the domain.
+ *
+ * fo3 is kIr3FsTelltale, whose output is the exclusive constant 0xffbf8040 --
+ * a dword NO other program in the table can produce (fo1/fo4 return a sampled
+ * texel, fo0 0xffffffff, fo2 0x40404040). So the dword alone names the
+ * program that ran, with no need for a histogram or an arm comparison.
+ *
+ * Called once, after a band draw has already completed, so the boot holds the
+ * "before" reading from the power-on program and the "after" reading from the
+ * forced one.
+ */
+extern "C" int
+op2_gpu8916_reinit_probe(void)
+{
+	static int done;
+
+	if (done != 0) {
+		return 0;
+	}
+	done = 1;
+	if (gOP2GPU8916Instance == NULL) {
+		IOLog("OP2 GPU8916 F4b-2d: b663 REINIT -- no instance\n");
+		return -1;
+	}
+	/* fo3 = kIr3FsTelltale, expect 0xffbf8040. */
+	gOP2FsForceProg = 3U;
+	if (gOP2GPU8916Instance->reinitProbe()) {
+		return 1;
+	}
+	/* b664: a void or retention result must not leave the boot forcing a
+	 * program it never got to test -- that would colour every later draw
+	 * with fo3 and make the rest of the capture unreadable. */
+	gOP2FsForceProg = 0U;
+	return -1;
+}
+
+/*
  * b401 -- THE CONSTANT READ LAST, INTO A BYTE THAT WAS JUST WRITTEN.
  *
  * b400 RESULT: the constant read first, three immediates after it, stored
@@ -5819,6 +6255,29 @@ static uint32_t gOP2ConstPhys;
 #define A306_TEX_BYTES          (A306_TEX_PITCH * A306_TEX_H)
 #define A306_TEX_WHITE_DW       0xffffffffU
 #define A306_TEX_BLACK_DW       0x00000000U
+/*
+ * b661 -- A PAGE THAT CANNOT BE MISTAKEN FOR ANY OTHER OUTPUT.
+ *
+ * b660 ended the program hunt by reading the table: 0xff800000 is R=0.5,
+ * G=0, B=0 -- a red TEXEL, so a sampler program is running and the screen is
+ * uniform because every fragment samples one texel. But this page is WHITE for
+ * x < 8 and BLACK for x >= 8, so no texel of it is red. Whatever the sampler
+ * is reading, it is not this page.
+ *
+ * So this boot fills the WHOLE page with one colour that nothing else in the
+ * pipeline produces: pure green, 0xff00ff00. Two worlds, one panel:
+ *
+ *   the panel turns GREEN  -> this page IS what the sampler reads, the sample
+ *                             path is correct, and the only fault is the
+ *                             coordinate (r0 = 0 for every fragment).
+ *   the panel stays RED    -> the sampler reads a DIFFERENT page and the
+ *                             texture descriptor is the fault, not the shader
+ *                             and not the coordinate.
+ *
+ * It replaces the white/black split for this measurement, so the arms that
+ * classify against that split are not read on this boot.
+ */
+#define A306_TEX_MEAS_GREEN_DW  0xff00ff00U
 #define A306_TEX_SPLIT          8U                       /* first black x */
 /*
  * b567 -- ONE GREEN TEXEL AT 50% ALPHA, and it is the whole reason the
@@ -6274,6 +6733,53 @@ op2_c3_vb_diamond(uint32_t *vb)
 static uint32_t gOP2M3BandW, gOP2M3BandH;
 
 /*
+ * b651 -- THE CLIENT'S OWN QUAD, IN DEVICE PIXELS, FOR ONE DRAW.
+ *
+ * b650 measured the client's geometry and it is the viewport rectangle:
+ * (0,0) (1242,0) (1242,2208) (0,2208) with indices 0 1 2 2 3 0. This is where
+ * those four numbers become geometry.
+ *
+ * A SEPARATE PAIR FROM gOP2M3BandW/H, and deliberately so. The band's pair is
+ * read by op2_c3_vb_quad() only when `gOP2FsArm == 0`, because the band is a
+ * sweep-time draw. A client draw can arrive after an FS arm has set that flag,
+ * and reusing the band's globals would then have silently drawn a 64x64 box --
+ * a null that says "the client's quad is not the viewport", which is false.
+ * So this pair is read unconditionally and takes precedence, and it is cleared
+ * on both exit paths of the submit, for the b560 reason: a flag with no writer
+ * still set is how one draw's geometry leaks into the next.
+ */
+static float gOP2ClientQuadW, gOP2ClientQuadH;
+/* b668: attempts spent on the current latch -- see client_quad_draw(). */
+static uint32_t gOP2ClientQuadTries;
+
+/*
+ * b653 -- AND THE LATCH MUST NOT BE VISIBLE TO THE BAND'S DRAW.
+ *
+ * b652 gated drawSurface()'s geometry on `gOP2ClientQuadW > 0`, i.e. on "the
+ * client's rectangle is armed". The latch is armed from the submit, which
+ * happens BEFORE every band draw, and it is only cleared after all of the
+ * band's reps have run. So for the whole of the band's sweep the geometry
+ * branch read the client's 1242x2208 and the BAND drew full-screen.
+ *
+ * Measured, b651 vs b652 on the same boot shape:
+ *
+ *   b651  b590 before: nz 9984/43056  content x 0..1240 y 0..504
+ *   b652  b590 before: nz 43056/43056 content x 0..1240 y 0..2200
+ *
+ * y 0..504 is the band's 512 rows; y 0..2200 is the whole surface. The red the
+ * panel showed was the band's own tag painted over everything -- not the
+ * client's quad, and not a result.
+ *
+ * This is the b560 shape exactly: a flag with no writer still set, one draw's
+ * geometry leaking into the next. The repair is b599's pattern -- a global
+ * with ONE writer and one reader, nonzero for exactly one draw:
+ * `op2_gpu8916_client_quad_draw()` sets it immediately before drawSurface()
+ * and clears it on both exit paths. The band's draws then see 0 and keep their
+ * own geometry, which is the invariant b589 bought.
+ */
+static uint32_t gOP2ClientGeomOn;
+
+/*
  * b599 -- THE FRAGMENT TAG FOR ONE DRAW, AND THE REASON IT IS A GLOBAL.
  *
  * b598 named the band's colour: `c0.z` is the ONLY thing that reaches a colour
@@ -6414,6 +6920,23 @@ op2_c3_vb_quad(uint32_t *vb)
 	 * 64x64 -- so `outside` becomes 1 on this boot BY CONSTRUCTION, and
 	 * that is the proof the band wrote beyond the box rather than a fault.
 	 */
+	if (gOP2ClientQuadW > 0.0f && gOP2ClientQuadH > 0.0f) {
+		/*
+		 * b651 -- THE CLIENT'S QUAD, AND IT COMES FIRST.
+		 *
+		 * Unconditional on purpose: see the declaration. The two triangles
+		 * are the ones the client's index buffer names -- 0 1 2 and 2 3 0
+		 * -- expressed as six vertices, which is what this page wants. The
+		 * corners are (0,0) (w,0) (0,h) (w,h), exactly b650's four
+		 * positions with the origin at the top-left.
+		 */
+		const float w = gOP2ClientQuadW, h = gOP2ClientQuadH;
+		uint32_t n = 0U;
+
+		n = op2_c3_vb_tri(vb, n, 0.0f, 0.0f, w, 0.0f, 0.0f, h);
+		n = op2_c3_vb_tri(vb, n, w, 0.0f, w, h, 0.0f, h);
+		return n;
+	}
 	if (gOP2FsArm == 0U && gOP2M3BandW != 0U && gOP2M3BandH != 0U) {
 		const float w = (float)gOP2M3BandW, h = (float)gOP2M3BandH;
 		uint32_t n = 0U;
@@ -6422,7 +6945,6 @@ op2_c3_vb_quad(uint32_t *vb)
 		n = op2_c3_vb_tri(vb, n, w, 0.0f, w, h, 0.0f, h);
 		return n;
 	}
-
 	{
 	const float w = 64.0f, h = 64.0f;
 	uint32_t n = 0U;
@@ -6844,12 +7366,29 @@ op2_c3_vb_frame(uint32_t *vb, uint32_t k)
 static void
 op2_c3_tex_fill(uint32_t *tex)
 {
+	/*
+	 * b661 -- say it once, so the capture records what the page held. The
+	 * value is a stored immediate and never appears in the kernel's bytes,
+	 * so no preflight can confirm it from `strings`; this line is the
+	 * measurement of the writer, and the PANEL is the measurement of the
+	 * reader.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b661 TEX PAGE GREEN -- every texel of the "
+	    "16x16 page is %08x. If the panel is GREEN the sampler reads this "
+	    "page and the coordinate is the only fault; if it stays RED the "
+	    "descriptor points somewhere else\n", A306_TEX_MEAS_GREEN_DW);
 	for (uint32_t y = 0; y < A306_TEX_H; y++) {
 		uint32_t *row = tex + (y * A306_TEX_W);
 
 		for (uint32_t x = 0; x < A306_TEX_W; x++) {
-			row[x] = (x < A306_TEX_SPLIT) ?
-			    A306_TEX_WHITE_DW : A306_TEX_BLACK_DW;
+			/*
+			 * b661 -- every texel green, for one measurement boot.
+			 * See A306_TEX_MEAS_GREEN_DW: the panel's colour is
+			 * then a direct answer to "is this the page the
+			 * sampler reads", and it is a colour nothing else in
+			 * the pipeline can produce.
+			 */
+			row[x] = A306_TEX_MEAS_GREEN_DW;
 		}
 	}
 	/*
@@ -7231,6 +7770,9 @@ op2_b582_arm_const(uint32_t arm)
 	}
 	return ((127U + j - 9U) << 23) | ((m - (1U << j)) << (23U - j));
 }
+
+/* b658: defined far below, on the wrap path; drawPrepare() needs it here. */
+static void op2_c3_ring_reprogram(volatile uint32_t *gpu, const char *why);
 
 bool
 OP2GPU8916::drawPrepare(void)
@@ -8679,7 +9221,7 @@ OP2GPU8916::stateProbe(void)
 	 * survives even though nothing draws.
 	 */
 	memcpy((void *)((uintptr_t)fShaderFsVirt + A306_PROG_SHIFT_B547),
-	    kOp2FsProgs[(gOP2BandProg != 0U) ? gOP2BandProg : gOP2FsProg].prog,
+	    kOp2FsProgs[op2_fs_selected_prog()].prog,
 	    A306_INSTRLEN * 8U);
 	op2_flush_dcache((vm_offset_t)fShaderFsVirt, PAGE_SIZE);
 	{
@@ -11092,6 +11634,28 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  * w stops being able to kill the primitive.
  */
 #define A306_D4_CLIP_CLEARPASS  0x003b0000U
+/*
+ * b654 -- THE SAME VALUE PLUS fd3's LAST TWO frag_coord BITS.
+ *
+ * §7.196 closed two of fd3's three `gl_FragCoord` registers with witnesses
+ * (HLSQ_CONTROL_1 in b641, RB_RENDER_CONTROL in b642) and left the third
+ * clear: GRAS_CL_CLIP_CNTL.ZCOORD|WCOORD, bits 23 and 24, which fd3 sets at
+ * `fd3_emit.c:576`. The band has been writing 0x003b0000, i.e. both bits 0.
+ *
+ *   0x003b0000  bits 16,17,19,20,21  (CLIP_DISABLE, ZFAR_CLIP_DISABLE,
+ *                                     VP_CLIP_CODE_IGNORE, VP_XFORM_DISABLE,
+ *                                     PERSP_DIVISION_DISABLE)
+ * | 0x01800000  bit 23 (ZCOORD), bit 24 (WCOORD)
+ * = 0x01bb0000
+ *
+ * This is a SEPARATE macro on purpose: A306_D4_CLIP_CLEARPASS is also the
+ * value the init run at the end of this file uses, and that run is not the
+ * draw under test. Only the per-draw stream takes this one, so the change is
+ * one site and the bisect stays honest.
+ */
+#define A306_D4_CLIP_COORD      0x01bb0000U
+/* b654: one-shot witness counter, so the clip value is printed once per boot. */
+static uint32_t gOP2ClipWitness;
 #define A306_D4_ONE_F           0x3f800000U   /* 1.0f */
 #define A306_D4_ZERO_F          0x00000000U   /* 0.0f */
 #define A306_D4_FBDIM           (A306_TGT_W | (A306_TGT_H << 14))
@@ -12052,7 +12616,21 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			A306_D4_ZERO_F, A306_D4_ONE_F,
 			A306_D4_ZERO_F, A306_D4_ONE_F,
 		};
-		const uint32_t clip = A306_D4_CLIP_CLEARPASS;
+		const uint32_t clip = A306_D4_CLIP_COORD;
+
+		/*
+		 * b654 -- PRINT IT ONCE, so the boot proves which value the
+		 * stream carried. Without this the change is only in the source:
+		 * the constant is a literal in the object and this file has no
+		 * other way to say it reached the ring. A grep of the binary is
+		 * not a measurement of the stream.
+		 */
+		if (gOP2ClipWitness++ == 0U) {
+			IOLog("OP2 GPU8916 F4b-2d: b654 GRAS_CL_CLIP_CNTL 0x%08x "
+			    "(was 0x003b0000; bits 23/24 = ZCOORD|WCOORD added "
+			    "so fd3's third frag_coord register is complete)\n",
+			    (unsigned)clip);
+		}
 
 		w = op2_c3_type0(ring, w, 0x2048U, vpOne, 6);
 		/*
@@ -12321,6 +12899,96 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		};
 
 		w = op2_c3_type0(ring, w, 0x20c0U, v, 8);
+	}
+
+	/*
+	 * b645 -- THE BAND'S FS ADDRESS, IN THE BAND'S OWN STREAM.
+	 *
+	 * §7.198: the band's program was written to its own page (0xb94d1000),
+	 * the bind declared that address twice with 4/4 fences, and the output
+	 * did not move. So SP_FS_OBJ_START did not select the program -- but
+	 * two things could still be true, and that boot could not tell them
+	 * apart:
+	 *
+	 *   1. an arm re-bind declaring gOP2FsPagePhys (137 of them in b643's
+	 *      log) lands between the band's flip bind and the band's draw, so
+	 *      the band reads a page we never wrote. The flip bind prints its
+	 *      ring offset and the re-bind does not, so THAT log could not
+	 *      order them.
+	 *   2. the SP executes a program loaded by CP_LOAD_STATE and never
+	 *      consults OBJ_START at all, in which case no address can matter.
+	 *
+	 * Writing the register HERE removes (1) as a possibility: this is the
+	 * band's own submission, built by drawPrepare() beside RB_RENDER_CONTROL
+	 * and the clip, and nothing can be interleaved inside it. If the texel
+	 * becomes (48,3) the ordering was the cause. If it stays (0,0) then (2)
+	 * is the answer and the lever is the load, not the address.
+	 *
+	 * The gate is the one b637 uses to know it is looking at the band's
+	 * stream: gOP2BandProg is set only by draw_band, and gOP2M3BandW is the
+	 * band's width, cleared on both of that function's exit paths. A zero
+	 * band page means op2_band_fs_own() failed and there is nothing to name,
+	 * so the write is skipped rather than pointing the SP at 0.
+	 */
+	if (gOP2BandProg != 0U && gOP2M3BandW != 0U &&
+	    gOP2BandFsPhys != 0U) {
+		const uint32_t bandObjStart = (uint32_t)gOP2BandFsPhys;
+
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG + 1U,
+		    &bandObjStart, 1);
+		/*
+		 * b646 -- THE LOAD ITSELF, IN THE SAME STREAM.
+		 *
+		 * §7.199 left one contradiction standing. b645 wrote the band
+		 * page's address inside the band's own submission and the
+		 * output did not move, so the address is not the lever. But
+		 * the bind's own CP_LOAD_STATE uploads kIr3FsPad2XY, whose
+		 * movs write a COLOUR (0x3f/0x7f in R and A), and that runs
+		 * before every band draw -- and no boot has ever read a
+		 * colour. So the store is not reloaded by the bind either.
+		 * Both candidate sources were excluded by that reasoning,
+		 * which means one of the exclusions is wrong, and this boot
+		 * is what tells which.
+		 *
+		 * The packet is the same call the bind makes, with the same
+		 * arguments, moved into the band's own submission immediately
+		 * after the OBJ_START write -- fd3's order (registers, then
+		 * load). TWO loads, not one: the shader AND the constants,
+		 * because a program that executes with a stale constant block
+		 * reads (0,0) for the same reason a program that never
+		 * executes does, and the boot would then be unable to tell
+		 * "the load does not take" from "the load takes and c0.z is
+		 * not 0.75". kFsConst[2..3] is printed beside the payload so
+		 * the record carries the value the program multiplies by.
+		 *
+		 * WHAT THIS DOES NOT PROVE. The witness below shows the
+		 * packets are IN the stream with that payload; it cannot show
+		 * they were fetched. That is the b636 lesson -- a write that
+		 * lands is not a fetch that happens -- and it applies here
+		 * with no exemption.
+		 */
+		{
+			const uint32_t *bp = kOp2FsProgs[gOP2BandProg].prog;
+
+			w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+			    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, bp, 10);
+			w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+			    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8,
+			    kFsConst, 16);
+			if (gOP2BandFsLoadSaid == 0U) {
+				gOP2BandFsLoadSaid = 1U;
+				IOLog("OP2 GPU8916 F4b-2b: b646 M6.3l "
+				    "OWNLOAD prog %u 0x%08x 0x%08x c0.zw "
+				    "0x%08x 0x%08x -- the load is in the "
+				    "BAND's own stream; 48,3 = store is the "
+				    "source, 0,0 = latched, a colour = wrong "
+				    "payload\n",
+				    (unsigned)gOP2BandProg,
+				    (unsigned)bp[0], (unsigned)bp[1],
+				    (unsigned)kFsConst[2],
+				    (unsigned)kFsConst[3]);
+			}
+		}
 	}
 
 	/*
@@ -21844,6 +22512,74 @@ OP2GPU8916::start(IOService *provider)
 	    "which is what fd3 writes when the FS reads gl_FragCoord; the "
 	    "partial mask was the only field still differing from fd3\n");
 	/*
+	 * b643 -- THE IDENTITY MARKER FOR THIS BUILD, AND THE CRITERION.
+	 *
+	 * Own word (PROGID). Unconditional. The criterion is stated here, by
+	 * the driver, because the RAMP line cannot carry it: RAMP predicts the
+	 * 1/1242 scale and this boot multiplies by (0.75, 1.0) on purpose.
+	 *
+	 * One dword separates three worlds:
+	 *   0xff800000  texel (0,0)  the executing program ignores r0 and reads
+	 *                            c0.xy -- IT IS NOT THE FRAGCOORD PROGRAM
+	 *   0xff800330  texel (48,3) the fragcoord program executes and r0 is
+	 *                            (1,1) -- identity right, coordinate absent
+	 *   0xff80033f  texel (63,3) the coordinate IS in r0, clamped by the
+	 *                            0.75 scale -- M6.3 UNBLOCKS
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b643 M6.3i PROGID -- the FS now multiplies "
+	    "r0 by c0.z/c0.w (0.75,1.0) instead of c0.x/c0.y, so one dword "
+	    "names the executing program: ff800000=(0,0) not fo4, "
+	    "ff800330=(48,3) fo4 with r0=1, ff80033f=(63,3) r0 IS the "
+	    "coordinate; RAMP does not apply to this boot\n");
+	/*
+	 * b644 -- THE IDENTITY MARKER FOR THIS BUILD.
+	 *
+	 * Unconditional, own word (NEWPAGE), not a substring of any
+	 * conditional line -- the b633 rule. The b644 witness with the
+	 * ADDRESS in it prints only when a band draws, and a preflight that
+	 * keyed on that line could not tell "wrong image" from "the band never
+	 * drew". This one prints whatever the GPU does.
+	 *
+	 * NEWPAGE is here and nowhere else in the source.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b644 M6.3j NEWPAGE -- the band's program "
+	    "is written to a page of its own and the bind the band owes "
+	    "declares THAT address, so neither a bind naming another page "
+	    "nor a per-address program cache can answer for it; the "
+	    "criterion is unchanged from b643 and is judged on the "
+	    "distinct-dword set\n");
+	/*
+	 * b645 -- THE IDENTITY MARKER FOR THIS BUILD.
+	 *
+	 * Unconditional, own word (OWNSTART), not a substring of any
+	 * conditional line. The b645 witness with the address in it prints
+	 * only when a band draws; this one prints whatever the GPU does, so a
+	 * preflight that keys on it cannot confuse "wrong image" with "the
+	 * band never drew".
+	 *
+	 * OWNSTART is here and nowhere else in the source.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b645 M6.3k OWNSTART -- SP_FS_OBJ_START is "
+	    "written for the band's page inside the band's OWN submission, "
+	    "beside RB_RENDER_CONTROL, so no interleaved bind can name "
+	    "another page; 48,3 = the ordering was the cause, 0,0 = the "
+	    "program comes from a CP_LOAD_STATE store\n");
+	/*
+	 * b646 -- THE IDENTITY MARKER FOR THIS BUILD.
+	 *
+	 * Unconditional, own word (OWNLOAD), not a substring of any
+	 * conditional line. The b646 witness prints only when a band draws;
+	 * this one prints whatever the GPU does, so a preflight keyed on it
+	 * cannot confuse "wrong image" with "the band never drew".
+	 *
+	 * OWNLOAD is here and nowhere else in the source.
+	 */
+	IOLog("OP2 GPU8916 F4b-2b: b646 M6.3l OWNLOAD -- the band's own "
+	    "program AND constants are loaded by CP_LOAD_STATE inside the "
+	    "band's own submission, after the OBJ_START write; 48,3 = the "
+	    "store is the source and reloadable, 0,0 = the store is latched "
+	    "before the draw, a colour = the payload was not ours\n");
+	/*
 	 * b634 -- THE IDENTITY MARKER FOR THIS BUILD. Own string, own word.
 	 */
 	IOLog("OP2 GPU8916 F4b-2b: b634 M6.2c SURFSUBJ -- the band's texture "
@@ -23089,7 +23825,7 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 	 */
 	if (gOP2FsFlipPending) {
 		uint32_t j, iNeed2 = 384U, iStart2, iW2, iLanded2, iWrap2;
-		uint32_t iPad2 = 0, rp2 = 0;
+		uint32_t iPad2 = 0, rp2 = 0, fsDecl;
 
 		gOP2FsFlipPending = false;
 		iWrap2 = op2_c3_ensure_room(gpu, ring, iNeed2, &iPad2);
@@ -23106,9 +23842,35 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 			 * to carry the VERTEX stage's mode pair, and its
 			 * VS_OBJ_START is the shared page either way.
 			 */
-			gOP2FsDeclStart = (uint32_t)gOP2ShaderFsPhys;
+			/*
+			 * b644 -- EXCEPT WHEN THE BAND OWNS THE PROGRAM.
+			 *
+			 * §7.197: the page we write reads back as our bytes
+			 * and the FS still runs something else. So when
+			 * op2_band_fs_own() has raised an address, this bind
+			 * declares THAT one -- a page the SP has never
+			 * fetched, which a per-address cache cannot answer
+			 * for. gOP2BandFsDecl is consumed here, in the same
+			 * breath, because the b621 sampler install also
+			 * raises gOP2FsFlipPending and must keep the address
+			 * b550 measured.
+			 *
+			 * fsDecl is a local, not a re-read of the global,
+			 * because gOP2FsDeclStart is cleared below: printing
+			 * the global afterwards would print what the NEXT
+			 * bind will say, not what this one said (the b593
+			 * defect class -- a label contradicting the draw).
+			 */
+			fsDecl = (gOP2BandFsDecl != 0U)
+			    ? gOP2BandFsDecl
+			    : (uint32_t)gOP2ShaderFsPhys;
+			if (gOP2BandFsDecl != 0U) {
+				gOP2BandFsDecls++;
+			}
+			gOP2FsDeclStart = fsDecl;
 			iW2 = op2_c3_shader_bind(ring + iStart2, 0U,
 			    gOP2ShaderPhys);
+			gOP2BandFsDecl = 0U;
 			gOP2FsDeclStart = 0U;
 			for (j = 0U; j < 4U; j++) {
 				iW2 = op2_c3_fence(ring + iStart2, iW2,
@@ -23121,7 +23883,7 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 			    "%u: OBJ_START 0x%08x, %u dwords at %u, fences "
 			    "%u/4, wrap %u -- %s\n",
 			    (unsigned)gOP2ArmN,
-			    (unsigned)gOP2ShaderFsPhys,
+			    (unsigned)fsDecl,
 			    iW2, iStart2, iLanded2, iWrap2,
 			    (iLanded2 == 4U)
 			    ? "the shared page, with the VS mode pair, is in the SP's store before the next draw"
@@ -23515,7 +24277,24 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 	 * uses. Read-only: it changes what the log says, not what the GPU does.
 	 * Gated on the first draws only, so a sweep cannot flood the capture.
 	 */
-	if (gOP2DrawSeen < 10U) {
+	/*
+	 * b671 -- AND THE CLIENT'S OWN QUAD, WHICH THE GATE HAS NEVER LET IN.
+	 *
+	 * This histogram was written by b541 for exactly the question b671
+	 * asks -- "is the box one colour, and does that colour vary across
+	 * it" -- and then gated on the first ten draws so a sweep could not
+	 * flood the capture. The client's quad is draw ~242 (b656: `seq
+	 * 242->244`, b670: `seq 246->248`), so the one draw whose content
+	 * decides the wallpaper question has never had a histogram. Every
+	 * reading of "the client's quad writes one colour" in this port has
+	 * been an inference from `first`, not a measurement of the box.
+	 *
+	 * The condition is the client-quad latch, not a draw number: b652
+	 * sets gOP2ClientQuadW for the length of exactly one drawSurface()
+	 * call, so this fires for that draw's control and its surface and
+	 * for nothing else. Still bounded -- it is two extra lines per boot.
+	 */
+	if (gOP2DrawSeen < 10U || gOP2ClientQuadW > 0.0f) {
 		uint32_t hv[4] = { 0U, 0U, 0U, 0U }, hc[4] = { 0U, 0U, 0U, 0U };
 		uint32_t hn = 0U, ho = 0U, k, b, seen = 0U;
 
@@ -23790,11 +24569,43 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 	 * test for the change rather than a second experiment.
 	 */
 	gOP2DrawStride = A306_DRAW_BOX_MAX;
+	/*
+	 * b669 -- THE CONTROL DRAWS 64x64, AND UNTIL NOW IT WAS TOLD 1242x2208.
+	 *
+	 * `gOP2C3Geom` is a single global that drawInto() reads while it builds
+	 * the packets (:12653, :12678, :12721, :12818, :12881). Earlier in this
+	 * function it is pointed at `gOP2DrawGeom`, and under
+	 * `gOP2ClientGeomOn` that struct holds the CLIENT's rectangle -- which
+	 * is the whole point for the surface draw and is wrong for this one.
+	 *
+	 * The control's target is the driver's own 16 KB page. With the client's
+	 * geometry in the global, the control submission asked the pipe to
+	 * rasterise 1242x2208 fragments at pitch 5120 into those 16 KB. b668
+	 * measured what that does: three attempts, three `fences 0/4`,
+	 * `rbbm 0x00000001 busy HI`, parked at CP_WAIT_FOR_IDLE -- every time,
+	 * never transient.
+	 *
+	 * The stride was already the control's own (b559); the RECTANGLE was
+	 * not. Both now are. `kGeom64` is the same default the global carries
+	 * before any draw runs, so the control is back to exactly the shape
+	 * every earlier boot measured it in.
+	 */
+	gOP2C3Geom = &kGeom64;
 	if (!drawInto((uint32_t)gOP2GPU8916Instance->fDrawTgtPhys,
 	    (uint32_t *)gOP2GPU8916Instance->fDrawTgtVirt,
 	    A306_DRAW_TGT_BYTES / 4U, box, "control", &ctl)) {
 		return false;
 	}
+	/*
+	 * b669 -- AND THE SURFACE DRAW GETS THE CLIENT'S RECTANGLE BACK.
+	 *
+	 * Restoring it here rather than relying on the caller is deliberate:
+	 * everything between the two submissions is the control's verdict, and
+	 * everything after is the surface's, so the switch belongs at the seam.
+	 * Leaving it at kGeom64 would silently turn the client's full-screen
+	 * quad into a 64x64 corner -- the b651 defect in the other direction.
+	 */
+	gOP2C3Geom = &gOP2DrawGeom;
 	out->ctlLanded  = ctl.landed;
 	out->ctlChanged = ctl.changed;
 	out->ctlTotal   = ctl.total;
@@ -23824,12 +24635,22 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 		    ctl.first, A306_DRAW_TGT_PATTERN,
 		    (unsigned)gOP2FsWhere, (unsigned)gOP2FsProg);
 	} else {
+		/*
+		 * b657 -- the selected index is printed here too, and it is
+		 * the one op2_fs_selected_prog() returned, not gOP2FsProg.
+		 * The old line hard-coded "prog 0" on this branch, so a boot
+		 * where the band ran the declared program and a boot where it
+		 * ran the override printed the same text -- and the dword
+		 * below would have had no provenance at all.
+		 */
 		IOLog("OP2 GPU8916 F4b: control into the driver's own page "
 		    "0x%08x: fences %u/4 changed %u/%u outside %u first "
-		    "0x%08x (prefill 0x%08x) ARM where 99 prog 0\n",
+		    "0x%08x (prefill 0x%08x) ARM where 99 prog %u banddecl %u\n",
 		    (uint32_t)gOP2GPU8916Instance->fDrawTgtPhys,
 		    ctl.landed, ctl.changed, ctl.total, ctl.outside,
-		    ctl.first, A306_DRAW_TGT_PATTERN);
+		    ctl.first, A306_DRAW_TGT_PATTERN,
+		    (unsigned)op2_fs_selected_prog(),
+		    (unsigned)gOP2BandDeclared);
 	}
 
 	if (ctl.landed != 4U) {
@@ -23838,7 +24659,26 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 		    "and the pipe has written before, so the draw itself is "
 		    "what hangs and surface %u was never tested\n",
 		    ctl.landed, id);
-		return true;
+		/*
+		 * b667 -- THIS USED TO RETURN TRUE, AND THAT WAS A LIE THE
+		 * WHOLE PROJECT READ.
+		 *
+		 * `out` is memset to zero at the top of this function, so the
+		 * `return true` here handed the caller a success flag beside an
+		 * all-zero result. b666's witness printed
+		 * `b652 CLIENT QUAD -> ... ok 1 ... changed 0/0 ... r0-0 c0-0`
+		 * and the first version of its verdict read `ok 1` as "the draw
+		 * retires". It does not: nothing retired, nothing was written,
+		 * and the surface was never touched. A flag that means "did not
+		 * crash" is not a flag that means "drew".
+		 *
+		 * Returning false is also what makes the client-quad one-shot
+		 * correct. `op2_fb_client_quad_n` is set from this return value
+		 * (the b655 repair), so a wedged attempt now leaves the witness
+		 * ARMED and it retries at the next present instead of spending
+		 * its single chance on a draw that did nothing.
+		 */
+		return false;
 	}
 
 	s = op2_surface_copy(id);
@@ -23894,7 +24734,27 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 	 * band drew nothing", which is the b510 defect (layout and target
 	 * disagreeing) in the other direction.
 	 */
-	if (gOP2FsArm == 0U && gOP2M3BandW != 0U && gOP2M3BandH != 0U) {
+	/*
+	 * b652 -- THE CLIENT'S QUAD IS A THIRD CASE, AND IT COMES FIRST.
+	 *
+	 * b589's rule: "the geometry the RASTERISER is told about must be the
+	 * geometry the vertex page holds." b651 put the client's 1242x2208
+	 * rectangle in the vertex page and left this at 64x64, so the pipe was
+	 * told a 64x64 viewport while the page held the whole screen -- the
+	 * same defect in the other direction, and it would have read as "the
+	 * client's quad drew only a corner".
+	 *
+	 * b653 -- THE GUARD IS `gOP2ClientGeomOn`, NOT THE ARMED RECTANGLE.
+	 * b652 tested `gOP2ClientQuadW > 0` here, and since the latch is armed
+	 * from the submit (before every band draw) the BAND inherited the
+	 * client's geometry and drew full-screen for the whole sweep. See the
+	 * long note beside the globals: b560's shape, repaired with b599's
+	 * one-writer pattern.
+	 */
+	if (gOP2ClientGeomOn != 0U) {
+		gOP2DrawGeom.w = (uint32_t)gOP2ClientQuadW;
+		gOP2DrawGeom.h = (uint32_t)gOP2ClientQuadH;
+	} else if (gOP2FsArm == 0U && gOP2M3BandW != 0U && gOP2M3BandH != 0U) {
 		gOP2DrawGeom.w = gOP2M3BandW;
 		gOP2DrawGeom.h = gOP2M3BandH;
 	}
@@ -24555,10 +25415,210 @@ OP2GPU8916::stop(IOService *provider)
  * whether the two paths ever meet. `waited N` on the M3 line is the collision,
  * seen.
  */
+extern "C" void
+op2_gpu8916_client_quad(float w, float h)
+{
+	/*
+	 * b651 -- one draw's geometry, set under the caller's lock and cleared
+	 * by the same caller. Both values are CLAMPED here rather than trusted:
+	 * the numbers come from user memory across a struct boundary, and a
+	 * quad of 4e30 pixels would be a hang rather than a measurement.
+	 */
+	if (w <= 0.0f || h <= 0.0f || w > 4096.0f || h > 4096.0f) {
+		gOP2ClientQuadW = 0.0f;
+		gOP2ClientQuadH = 0.0f;
+		return;
+	}
+	gOP2ClientQuadW = w;
+	gOP2ClientQuadH = h;
+	/* b668: fresh geometry earns a fresh set of attempts. */
+	gOP2ClientQuadTries = 0U;
+}
+
+/*
+ * b652 -- DRAW THE LATCHED CLIENT QUAD, ONCE, WHERE A TARGET EXISTS.
+ *
+ * b651 drew at submit time and measured why that cannot work: the client
+ * submits its one quad 3952 log lines BEFORE this boot's first present, so
+ * `op2_fb_last_shown_id` was still 0 and the draw was correctly refused. The
+ * geometry was never the problem.
+ *
+ * So the submit LATCHES (op2_gpu8916_client_quad) and this function draws
+ * later, from the present path, where the id is real. It clears the latch on
+ * both exit paths -- the b560 reason: a flag with no writer still set is how
+ * one draw's geometry leaks into the next.
+ *
+ * It takes the draw lock itself rather than trusting the caller, because the
+ * caller is the framebuffer's vsync path and a missed lock there is b587's
+ * panic, not a slow draw.
+ */
+extern "C" bool op2_gpu8916_draw_begin(void);
+extern "C" void op2_gpu8916_draw_end(void);
+
+/*
+ * b671 -- THE BAND'S OWN-PAGE MECHANISM, OFFERED TO THE CLIENT'S QUAD.
+ *
+ * Defined below this function (the band's draw_band() is further down the
+ * file), so it needs a declaration here rather than a move: relocating
+ * op2_band_fs_own() would put it above the flags it exists to raise.
+ */
+static void op2_band_fs_own(const uint32_t *prog);
+
+/*
+ * b671 -- WHICH PROGRAM THE CLIENT'S QUAD IS ASKED TO RUN, AND WHERE.
+ *
+ * The measurement this boot exists for is a THREE-WAY read, and the three
+ * answers have to be different dwords or the boot cannot tell them apart:
+ *
+ *   OP2_B671_PAGE_A_PROG   forced into gOP2ShaderFsVirt, the page
+ *                          drawPrepare() has always written. fo3 is chosen
+ *                          because b670 MEASURED fo3 reaching the pipe once
+ *                          (`0xffbf8040 x4096` at 16454 us) -- it is the one
+ *                          index this port has seen execute.
+ *   OP2_B671_OWN_PROG      written into the band's private page and NAMED by
+ *                          gOP2BandFsDecl, which the bind at :23864 honours
+ *                          unconditionally. fo2 is chosen because its
+ *                          constant, 0x40404040, has never been produced by
+ *                          any draw in any capture.
+ *
+ * So the client's quad's histogram reads:
+ *
+ *   0xffbf8040  the SP ran the page drawPrepare() writes. The DECLARE of a
+ *               second address did not decide anything for this submission.
+ *   0x40404040  the SP ran the page the bind NAMED. The address is the lever,
+ *               and the client's draw can be given a program of our choosing
+ *               -- which is what wallpaper needs.
+ *   0xff800000  neither. The client's quad is bound by something this call
+ *               does not reach, and the fault is local to the client path.
+ *
+ * WHY BOTH AT ONCE. One variable per boot is the rule, and this is one
+ * variable with two values: "which page does the client's fragment stage
+ * read". Putting the same program in both pages would answer nothing --
+ * that is the b654/b661 shape, a change to a value the reader may never
+ * consult. Distinct programs make the page itself the measurement.
+ *
+ * The band has run this mechanism since b644 and fo3 was seen to execute
+ * through it. This boot does not invent a route; it asks whether the route
+ * the band already uses reaches the client's draw.
+ */
+#define OP2_B671_PAGE_A_PROG 3U
+#define OP2_B671_OWN_PROG    2U
+
+extern "C" bool
+op2_gpu8916_client_quad_draw(uint32_t id)
+{
+	bool ok;
+	OP2GPU8916::DrawResult d;
+	/*
+	 * b656 -- THE DRAW'S OWN ORDINAL, SO "IT WAS THE FIRST DRAW" IS A
+	 * READING AND NOT AN ASSUMPTION.
+	 *
+	 * The FS program is taken once per boot, by the first draw (§7.61-62).
+	 * A dword from the client's quad therefore measures the declared
+	 * program only if that quad WAS the first draw -- and b655's capture
+	 * shows nine draws ahead of it. Printing the counter on both sides of
+	 * the call makes the precondition checkable from the log: `seq 0->2`
+	 * is this draw's control plus its surface and nothing before it;
+	 * anything higher means an earlier draw already took the program and
+	 * the dword below is that program's output, not the declare's.
+	 */
+	uint32_t seq0 = gOP2DrawSeen;
+
+	if (id == 0U || gOP2ClientQuadW <= 0.0f || gOP2ClientQuadH <= 0.0f) {
+		return false;
+	}
+	(void)op2_gpu8916_draw_begin();
+	memset(&d, 0, sizeof(d));
+	/*
+	 * b653 -- the geometry window is open for THIS draw only. Without it the
+	 * band inherits the client's rectangle; with it, only this call sees it.
+	 */
+	gOP2ClientGeomOn = 1U;
+	/*
+	 * b671 -- see the block above op2_gpu8916_client_quad_draw() for why
+	 * these two programs differ. Both are set immediately before the call
+	 * and cleared immediately after it, for the reason b560 paid for: a
+	 * flag that outlives its draw is a second way for the boot to be wrong.
+	 *
+	 * ORDER MATTERS. op2_band_fs_own() raises gOP2BandFsDecl, and the bind
+	 * consumes it in the next submission it builds. Anything that draws
+	 * between this line and drawSurface() would spend it -- so nothing may
+	 * be added between them.
+	 */
+	gOP2FsForceProg = OP2_B671_PAGE_A_PROG;
+	op2_band_fs_own(kOp2FsProgs[OP2_B671_OWN_PROG].prog);
+	ok = OP2GPU8916::drawSurface(id, 64U, &d);
+	gOP2FsForceProg = 0U;
+	gOP2ClientGeomOn = 0U;
+	/*
+	 * b668 -- A FAILED ATTEMPT MUST NOT EAT THE GEOMETRY.
+	 *
+	 * This used to clear the latch unconditionally ("one draw: cleared on
+	 * both paths"), which is the b560 rule against a stale flag leaking one
+	 * draw's rectangle into the next. b667 made the failure visible -- `ok 0`
+	 * on a wedged control draw -- and that exposed the cost: the geometry was
+	 * destroyed by the attempt, so the next present found `pending() == 0`,
+	 * logged NOT ARMED once, and there was never a second try. The retry the
+	 * b655 repair was designed around could not happen.
+	 *
+	 * So the latch survives a failure, BOUNDED. The bound is the part that
+	 * keeps b560 satisfied: without it a draw that always wedges would be
+	 * re-attempted at every present, which is a 15 Hz wedge loop and exactly
+	 * the "flag that never advances" shape. Three attempts, then the
+	 * geometry is dropped and the boot goes quiet.
+	 *
+	 * Success clears it immediately: one client draw is one draw.
+	 */
+	if (ok || ++gOP2ClientQuadTries >= 3U) {
+		gOP2ClientQuadW = 0.0f;
+		gOP2ClientQuadH = 0.0f;
+	}
+	op2_gpu8916_draw_end();
+
+	IOLog("OP2 GPU8916 F4b-2c: b652 CLIENT QUAD -> surface %u ok %u "
+	    "fences %u/4 changed %u/%u first 0x%08x outside %u "
+	    "r%u-%u c%u-%u tail %u/%u/%u seq %u->%u\n",
+	    (unsigned)id, ok ? 1u : 0u, (unsigned)d.landed,
+	    (unsigned)d.changed, (unsigned)d.total, (unsigned)d.first,
+	    (unsigned)d.outside, (unsigned)d.minRow, (unsigned)d.maxRow,
+	    (unsigned)d.minCol, (unsigned)d.maxCol,
+	    (unsigned)d.tailWait, (unsigned)d.tailZpass,
+	    (unsigned)d.tailFlush,
+	    (unsigned)seq0, (unsigned)gOP2DrawSeen);
+	return ok;
+}
+
+/*
+ * b655 -- "IS THERE GEOMETRY TO DRAW?" HAS TO BE ASKABLE, OR THE CALLER
+ * CANNOT TELL A REFUSAL FROM A DRAW.
+ *
+ * b654's capture is the cost of not having this. The one-shot in the present
+ * path fired at line 1643 with an EMPTY latch -- the client's submit did not
+ * arrive until line 4689, and its own line says so (`b652 QUAD -- NO DRAW YET
+ * ... the extent above is LATCHED`). `op2_gpu8916_client_quad_draw()` returned
+ * false before touching the GPU, the return value was discarded by the caller,
+ * the one-shot marked itself done, and the client's quad was never drawn in
+ * that boot at all. The witness read `nz 0 -> 0` and the log carries no
+ * `b652 CLIENT QUAD ->` line anywhere in 1,142,562 bytes.
+ *
+ * The two orderings are both legitimate and neither is a fault:
+ *
+ *   b651/b652/b653   submit (4563) BEFORE the first present (8515)  -> drew
+ *   b654             first present (1643) BEFORE the submit (4689)  -> lost
+ *
+ * So the caller must ask this question rather than discover the answer by
+ * having thrown the one chance away. Returning 1 means a latch is armed and
+ * the very next call to the draw will consume it.
+ */
+extern "C" uint32_t
+op2_gpu8916_client_quad_pending(void)
+{
+	return ((gOP2ClientQuadW > 0.0f) && (gOP2ClientQuadH > 0.0f)) ? 1U : 0U;
+}
+
 extern "C" bool
 op2_gpu8916_draw_begin(void)
-{
-	if (gOP2DrawLock == NULL) {
+{	if (gOP2DrawLock == NULL) {
 		if (gOP2DrawLockNoAlloc++ == 0U) {
 			IOLog("OP2 GPU8916 F4b-2b: b588 draw lock is NULL -- "
 			    "the draw proceeds UNLOCKED and any reading from "
@@ -24703,6 +25763,53 @@ op2_band_fs_put(const uint32_t *prog, uint32_t *first)
 		first[0] = rb[0];
 		first[1] = rb[1];
 	}
+}
+
+/*
+ * b644 -- AND THE SAME PROGRAM AT AN ADDRESS THE SP HAS NEVER FETCHED.
+ *
+ * §7.197: b643 changed the multiplier from c0.xy to c0.zw, every witness
+ * stayed green, and the output did not move. So the operand never executed.
+ * The page write and its readback were never the question -- the question is
+ * whether the SP ever FETCHED that page, and a readback cannot answer it.
+ *
+ * This fills a page of its own and raises gOP2BandFsDecl so the bind the band
+ * already owes declares THIS address instead. It is deliberately additive:
+ * op2_band_fs_put() still writes gOP2ShaderFsVirt and still sets the three
+ * flags, so the restore of §7.190 keeps its subject and the only difference
+ * from b643 is the address the fragment stage is told to read.
+ *
+ * The allocation is lazy and one-shot. A failure is LOUD rather than silent:
+ * with no band page the bind falls back to gOP2ShaderFsPhys, which is b643
+ * again, and a boot that repeats b643 must not be able to read as "a new
+ * address changed nothing".
+ */
+static void
+op2_band_fs_own(const uint32_t *prog)
+{
+	if (prog == NULL) {
+		return;
+	}
+	if (gOP2BandFsVirt == NULL) {
+		gOP2BandFsVirt = IOMallocContiguous(PAGE_SIZE, PAGE_SIZE,
+		    &gOP2BandFsPhys);
+		if (gOP2BandFsVirt == NULL) {
+			gOP2BandFsPhys = 0U;
+			if (gOP2BandFsSaid++ == 0U) {
+				IOLog("OP2 GPU8916 F4b-2b: b644 NOBANDPAGE -- "
+				    "the allocation failed, so the bind "
+				    "declares gOP2ShaderFsPhys and this boot "
+				    "is b643 again\n");
+			}
+			return;
+		}
+	}
+	if (gOP2BandFsPhys == 0U) {
+		return;
+	}
+	memcpy(gOP2BandFsVirt, prog, A306_INSTRLEN * 8U);
+	op2_flush_dcache((vm_offset_t)gOP2BandFsVirt, PAGE_SIZE);
+	gOP2BandFsDecl = (uint32_t)gOP2BandFsPhys;
 }
 
 extern "C" int
@@ -25195,6 +26302,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * than a reading of the coordinate.
 	 */
 	op2_band_fs_save(fsPrev);
+	op2_band_fs_own(kOp2FsProgs[gOP2BandProg].prog);
 	op2_band_fs_put(kOp2FsProgs[gOP2BandProg].prog, fsFirst);
 	if (!gOP2BandProgSaid) {
 		gOP2BandProgSaid = true;
@@ -25205,6 +26313,54 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		    (unsigned)gOP2ShaderFsPhys, (unsigned)gOP2BandProg,
 		    (unsigned)fsFirst[0], (unsigned)fsFirst[1],
 		    (unsigned)fsPrev[0], (unsigned)fsPrev[1]);
+	}
+	/*
+	 * b644 -- THE IDENTITY MARKER FOR THIS BUILD, AND THE CRITERION.
+	 *
+	 * §7.197: b643 changed the multiplier from c0.xy to c0.zw, every
+	 * witness stayed green, and the output did not move -- so the operand
+	 * never executed. The page reads back as our bytes; the FS runs
+	 * something else. Two mechanisms fit: the band's bind may not decide
+	 * the address, or the SP caches a program by ADDRESS (b522, :4740).
+	 *
+	 * This boot does not choose between them. It makes both impossible:
+	 * the program is also written to a page of its own, and the bind the
+	 * band already owes declares THAT address. A per-address cache cannot
+	 * answer for an address it has never seen, and a bind that names the
+	 * band page cannot be answered by the arm re-bind's 0xa5854000.
+	 *
+	 * One dword still decides, and the prediction is unchanged from b643:
+	 *   0xff800330  texel (48,3)  the operand executed with r0 = (1,1) --
+	 *                            identity is RIGHT and the coordinate
+	 *                            question reopens on a program that runs
+	 *   0xff800000  texel (0,0)  neither page nor cache explains it -- the
+	 *                            band's draw is not the draw we think
+	 *   a ramp                   the coordinate was in r0 all along and
+	 *                            only the address was wrong: M6.3 UNBLOCKS
+	 *
+	 * RAMP does not apply to this boot either (it assumes the 1/1242
+	 * scale). Judge on the distinct-dword set.
+	 *
+	 * The witness below is the precondition: it prints the address the
+	 * bind will declare, the bytes actually in that page, and whether the
+	 * address is distinct from the one b643 wrote. If band and shader page
+	 * are equal, the page never got allocated and this boot is b643 again
+	 * wearing a new name -- which is why the line states that comparison
+	 * rather than leaving it to be inferred.
+	 */
+	if (!gOP2BandFsSaid) {
+		const uint32_t *bp = (const uint32_t *)gOP2BandFsVirt;
+
+		gOP2BandFsSaid = 1U;
+		IOLog("OP2 GPU8916 F4b-2b: b644 M6.3j NEWPAGE 0x%08x first "
+		    "0x%08x 0x%08x shaderpage 0x%08x distinct %u decls %u "
+		    "-- 48,3 = operand executed, 0,0 = not page/cache\n",
+		    (unsigned)gOP2BandFsPhys,
+		    (unsigned)(bp ? bp[0] : 0U), (unsigned)(bp ? bp[1] : 0U),
+		    (unsigned)gOP2ShaderFsPhys,
+		    (unsigned)((gOP2BandFsPhys != 0U &&
+		    gOP2BandFsPhys != (uint64_t)gOP2ShaderFsPhys) ? 1U : 0U),
+		    (unsigned)gOP2BandFsDecls);
 	}
 	gOP2M3BandW = w;
 	gOP2M3BandH = h;
