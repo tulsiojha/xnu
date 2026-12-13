@@ -6908,6 +6908,18 @@ static uint32_t gOP2C3VbPhys;
 #define A306_D4_DIA_VERTS        6U
 
 static uint32_t gOP2C3Verts;
+/*
+ * b676 -- give the band's draw a REAL viewport transform instead of the
+ * VP_XFORM_DISABLE bypass. Declared here, not with the clip constants below,
+ * because the vertex-buffer builder that emits NDC vertices for this build sits
+ * earlier in the file than they do. See A306_D4_CLIP_COORD_B676.
+ *
+ * Band-only: gated on `gOP2FsArm == 0` and a band requested at both sites.
+ */
+static uint32_t gOP2B676 = 1U;
+static uint32_t gOP2B676Said;
+/* b676: and the vertex path says so too, once, so the branch is provable. */
+static uint32_t gOP2B676VbSaid;
 
 static uint32_t
 op2_c3_fbits(float v)
@@ -7183,6 +7195,48 @@ op2_c3_vb_quad(uint32_t *vb)
 		const float w = gOP2ClientQuadW, h = gOP2ClientQuadH;
 		uint32_t n = 0U;
 
+		/*
+		 * b676 -- THIS BRANCH IS THE ONE THE BAND DRAW TAKES, and that
+		 * is why b676's first run was confounded.
+		 *
+		 * The band draw lands on surface 2, so it comes through here, not
+		 * through the band branch below: this block returns
+		 * unconditionally. The first b676 build changed the viewport and
+		 * the clip but left these vertices in window coordinates, so the
+		 * transform was applied to values already in window space --
+		 * 0..1242 read as NDC -- and the quad covered only the right half
+		 * of every row (`b590 row ... left 0xffab12cd mid 0x40800000`).
+		 * One change had been made in two places and only one took.
+		 *
+		 * The gate is the SAME PREDICATE the viewport uses, copied rather
+		 * than factored so the two sites cannot drift: the transform is
+		 * only enabled for a draw that has a band requested and no FS arm,
+		 * so only that draw may be expressed in NDC. Every other
+		 * client-quad draw still writes window coordinates.
+		 */
+		if (gOP2B676 != 0U && gOP2FsArm == 0U &&
+		    gOP2M3BandW != 0U && gOP2M3BandH != 0U) {
+			n = op2_c3_vb_tri(vb, n,
+			    -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f);
+			n = op2_c3_vb_tri(vb, n,
+			    1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f);
+			/*
+			 * THE VERTEX PATH MUST IDENTIFY ITSELF. b676's first
+			 * run changed the viewport and this branch did not
+			 * take, so the transform was applied to window
+			 * coordinates. Nothing in that capture said which
+			 * path the vertices came from. This line does, once.
+			 */
+			if (gOP2B676VbSaid++ == 0U) {
+				IOLog("OP2 GPU8916 C3S: b676 NDCVERTS band "
+				    "%ux%u -- client-quad branch emitted NDC "
+				    "(-1..1), so the vertices and the "
+				    "transform changed TOGETHER\n",
+				    (unsigned)gOP2M3BandW,
+				    (unsigned)gOP2M3BandH);
+			}
+			return n;
+		}
 		n = op2_c3_vb_tri(vb, n, 0.0f, 0.0f, w, 0.0f, 0.0f, h);
 		n = op2_c3_vb_tri(vb, n, w, 0.0f, w, h, 0.0f, h);
 		return n;
@@ -7191,6 +7245,26 @@ op2_c3_vb_quad(uint32_t *vb)
 		const float w = (float)gOP2M3BandW, h = (float)gOP2M3BandH;
 		uint32_t n = 0U;
 
+		/*
+		 * b676 -- NDC, because the transform is now ON for this draw.
+		 *
+		 * With VP_XFORM_DISABLE cleared the rasteriser applies the viewport
+		 * to these values, so they have to be NDC. The viewport in
+		 * op2_c3_sysmem_stream_d maps -1..1 to 0..w and 0..h, which is the
+		 * same coverage the window-coordinate version below produced -- the
+		 * geometry is meant to be unchanged, and `changed 4096/4096` is the
+		 * check that it is.
+		 *
+		 * Both triangles keep the corner order of the version they replace:
+		 * (0,0)(w,0)(0,h) then (w,0)(w,h)(0,h).
+		 */
+		if (gOP2B676 != 0U) {
+			n = op2_c3_vb_tri(vb, n,
+			    -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f);
+			n = op2_c3_vb_tri(vb, n,
+			    1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f);
+			return n;
+		}
 		n = op2_c3_vb_tri(vb, n, 0.0f, 0.0f, w, 0.0f, 0.0f, h);
 		n = op2_c3_vb_tri(vb, n, w, 0.0f, w, h, 0.0f, h);
 		return n;
@@ -11898,6 +11972,29 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
  * one site and the bisect stays honest.
  */
 #define A306_D4_CLIP_COORD      0x01bb0000U
+/*
+ * b676 -- THE SAME VALUE WITH THE VIEWPORT TRANSFORM TURNED BACK ON.
+ *
+ * §7.226 read the delivered value, not just its routing: the band's fragment
+ * program receives `r3.x = w/2` with `w = gOP2M3BandW`, constant over all 4096
+ * fragments of the readback window. That is the CENTRE OF THE RENDER TARGET,
+ * i.e. a per-primitive position handed to a per-fragment stage. The one
+ * mechanism this driver can still vary is that its draws run with
+ * `VP_XFORM_DISABLE | PERSP_DIVISION_DISABLE` set (bits 20 and 21 of 0x2040,
+ * carried in 0x003b0000). fd3 never disables that transform: it writes a real
+ * viewport (fd3_emit.c:665-671) and lets the transform run, and its
+ * GRAS_CL_CLIP_CNTL carries no VP_XFORM_DISABLE (fd3_emit.c:570-582).
+ *
+ * So: clear bits 20 and 21, keep ZCOORD|WCOORD (23, 24) and the rest.
+ *   0x01bb0000  bits 16,17,19,20,21,23,24
+ * - 0x00300000  bits 20,21
+ * = 0x018b0000  bits 16,17,19,23,24
+ *
+ * BAND-ONLY. The 1:1 viewport and the bypass are what let every other draw in
+ * this file write window coordinates directly, and those stages are closed.
+ * `gOP2B676` gates it to a draw that has a band requested and no FS arm.
+ */
+#define A306_D4_CLIP_COORD_B676 0x018b0000U
 /* b654: one-shot witness counter, so the clip value is printed once per boot. */
 static uint32_t gOP2ClipWitness;
 #define A306_D4_ONE_F           0x3f800000U   /* 1.0f */
@@ -12855,12 +12952,59 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * primitive, and a 4092 px point covers the whole 64x64
 		 * target from anywhere inside it.
 		 */
-		const uint32_t vpOne[6] = {
+		uint32_t vpOne[6] = {
 			A306_D4_ZERO_F, A306_D4_ONE_F,
 			A306_D4_ZERO_F, A306_D4_ONE_F,
 			A306_D4_ZERO_F, A306_D4_ONE_F,
 		};
-		const uint32_t clip = A306_D4_CLIP_COORD;
+		uint32_t clip = A306_D4_CLIP_COORD;
+		/*
+		 * b676 -- give the band's draw a REAL viewport transform.
+		 *
+		 * The vertices in this build's band branch are NDC (-1..1), so the
+		 * viewport has to map NDC to the band's own extent: x_win =
+		 * ndc * (w/2) + (w/2), likewise y with the SAME sign, because the
+		 * branch it replaces put row 0 at y = 0 and this keeps that
+		 * orientation rather than mirroring the image to prove a point.
+		 *
+		 *   ndc -1 -> 0,  ndc +1 -> w        (XSCALE +w/2, XOFFSET w/2)
+		 *
+		 * Band-only on purpose: `gOP2FsArm == 0` and a band requested is
+		 * exactly the draw whose geometry this build changed, and every
+		 * other draw in this file still writes window coordinates into the
+		 * 1:1 viewport.
+		 */
+		const bool b676 = (gOP2B676 != 0U && gOP2FsArm == 0U &&
+		    gOP2M3BandW != 0U && gOP2M3BandH != 0U);
+
+		if (b676) {
+			const float xh = (float)gOP2M3BandW * 0.5f;
+			const float yh = (float)gOP2M3BandH * 0.5f;
+
+			vpOne[0] = op2_c3_fbits(xh);   /* XOFFSET */
+			vpOne[1] = op2_c3_fbits(xh);   /* XSCALE  */
+			vpOne[2] = op2_c3_fbits(yh);   /* YOFFSET */
+			vpOne[3] = op2_c3_fbits(yh);   /* YSCALE  */
+			vpOne[4] = A306_D4_ZERO_F;     /* ZOFFSET */
+			vpOne[5] = A306_D4_ONE_F;      /* ZSCALE  */
+			clip = A306_D4_CLIP_COORD_B676;
+
+			/*
+			 * The image must identify itself: a change with no log
+			 * line is untellable from the previous build.
+			 */
+			if (gOP2B676Said++ == 0U) {
+				IOLog("OP2 GPU8916 F4b-2d: b676 VIEWPORT ON band "
+				    "%ux%u clip 0x%08x vp %u %u %u %u %u %u "
+				    "-- transform ENABLED, vertices in NDC; "
+				    "the box must still FILL\n",
+				    (unsigned)gOP2M3BandW, (unsigned)gOP2M3BandH,
+				    (unsigned)clip,
+				    (unsigned)vpOne[0], (unsigned)vpOne[1],
+				    (unsigned)vpOne[2], (unsigned)vpOne[3],
+				    (unsigned)vpOne[4], (unsigned)vpOne[5]);
+			}
+		}
 
 		/*
 		 * b654 -- PRINT IT ONCE, so the boot proves which value the
@@ -13116,7 +13260,20 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		static uint32_t coordMaskN;   /* b675: band draws seen */
 		uint32_t coordBits = A306_RBRC_COORD_XYZW;
 
-		if (gOP2M3BandW != 0U) {
+		/*
+		 * b676 -- b675's TOGGLE IS OFF, AND THAT IS PART OF THE
+		 * EXPERIMENT.
+		 *
+		 * b675 answered its question (`mask_inert`) and a diagnostic
+		 * that has answered its question must stop running by default.
+		 * It matters more than hygiene here: leaving it on would make
+		 * this boot two variables at once -- the mask alternating while
+		 * the transform changes -- and neither answer would be clean.
+		 *
+		 * Skipping the block restores `coordBits` to the full
+		 * X|Y|Z|W mask, which is what every boot before b675 ran with.
+		 */
+		if (gOP2B676 == 0U && gOP2M3BandW != 0U) {
 			const bool clearMask = ((coordMaskN++ & 1U) != 0U);
 
 			coordBits = clearMask ? 0U : A306_RBRC_COORD_XYZW;
