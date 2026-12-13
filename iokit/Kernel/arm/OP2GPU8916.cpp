@@ -3948,6 +3948,160 @@ static const uint32_t kIr3FragCoordTex[10] = {
 	0x00000000U, 0x00000000U,   /* nop -- padding to five, unreachable   */
 };
 
+/*
+ * b673 -- kIr3RegScan: WHICH REGISTER HOLDS THE FRAGMENT COORDINATE.
+ *
+ * WHY EVERY EARLIER FRAGCOORD INSTRUMENT COULD NOT ANSWER THIS.
+ *
+ * Both previous instruments ran the coordinate through `sam`. A sampler
+ * quantises: it returns ONE TEXEL, so the entire position collapses to
+ * floor(u * W). b639 solved r0 = (1.0, 1.0..1.5) from two boots at two
+ * scales -- a good reading, but it is a reading of a FLOOR. A floor cannot
+ * separate "r0 is the coordinate" from "r0 is a constant", because the
+ * constant 1.0 and the coordinate 1.0 are the same number. b643 then moved
+ * the multiplier to c0.zw, which changed the scale and not the quantiser, so
+ * the ambiguity survived three more boots and the "r0 does not vary"
+ * conclusion in 7.163-7.175 rests on a quantised instrument.
+ *
+ * THE INSTRUMENT IS THE OUTPUT, NOT A FETCH. This program reads three
+ * registers and writes them STRAIGHT to the colour. There is no sampler, no
+ * texel, no floor: the value in the register IS the byte in the dword, at
+ * 8-bit resolution. Nothing between the register file and the readback can
+ * turn a varying value into a constant one.
+ *
+ * THE CHANNEL MAP IS MEASURED, NOT ASSUMED (b542, b598, kFsConst's own
+ * comment): the FS output r0 reaches the dword as
+ *
+ *     r0.x -> B (bits 0:7)     r0.y -> G (bits 8:15)
+ *     r0.z -> R (bits 16:23)   r0.w -> A (bits 24:31)
+ *
+ * which is why kFsConst (0.25, 0.5, 0.75, 1.0) reads back 0xffbf8040. So the
+ * THREE PROBES LAND IN THREE DIFFERENT BYTES and the dword's nonzero-byte
+ * pattern names which register is live without any decoding.
+ *
+ * WHY r1, r2, r3 AND NOT r0. r0 was measured at ~1.0 by b639 and is the
+ * register HLSQ_CONTROL_1.FRAGCOORDXYREGID names (0 = regid(0,0)). fd3's
+ * reference (fd3_program.c:242) puts the coordinate there on a3xx. If the
+ * register id is honoured, r0 holds the coordinate and b639 would have seen
+ * it. It did not. So the live hypotheses are that the id is NOT honoured as
+ * this driver believes, or that the coordinate is generated into a different
+ * register. Both are answered by looking at registers nobody has looked at.
+ * r0 is deliberately NOT re-probed: one boot, one question, and r0's value is
+ * already measured.
+ *
+ * THE SCALE IS c0.x = 1/1242, THE SCREEN WIDTH. A coordinate of 0..1242 maps
+ * to 0..1.0 and therefore to a full 0..0xff byte, so the byte is readable at
+ * its native resolution instead of saturating on the first pixel. 1242 is
+ * also an upper bound for the y coordinate, so a y value lands in 0..0x69 --
+ * readable, and distinguishable from saturation.
+ *
+ * THE OPERAND INDEX IS 0x1010, AND THAT IS MEASURED, NOT DERIVED. b639 wrote
+ * 0x1010 believing it named kFsConst[16] and b641 recorded what actually
+ * happened: the constant-index field is 3 bits, so 0x1010 wraps to index 0,
+ * which is kFsConst[0] = 0x3a5310e7 = 1/1242. b637/b638 measured both the
+ * wrap and the value. This program wants exactly that dword, so the wrap is
+ * the route to it rather than an obstacle.
+ *
+ * A=0xff IS THE PROGRAM-IDENTITY WITNESS. `mov r0.w, 1.00` is the last thing
+ * the program does, so a dword whose A byte is not 0xff did not come from
+ * this program. That matters because the alternative programs in the table
+ * produce dwords this instrument could otherwise mimic: 0xff800000 (fo1/fo4
+ * on page C) has A=0xff but R=0x80, and 0xffbf8040 (fo3) has R=0xbf. Neither
+ * has R=0x00, and the all-zero reading of this program is 0xff000000, which
+ * appears NOWHERE else in the table. So "the program ran and every probed
+ * register is zero" and "the program did not run" are different dwords.
+ *
+ * WHAT EACH OUTCOME MEANS, WRITTEN BEFORE THE FLASH:
+ *
+ *   0xff000000 uniform     r1.x, r2.x, r3.x are all ZERO. The coordinate is
+ *                          in none of them. With b639's r0 ~= 1.0 this puts
+ *                          the coordinate nowhere in the probed GPR file, so
+ *                          the fault is the GENERATION of the coordinate --
+ *                          COORD_MASK or the rasteriser -- and not the
+ *                          register id. That is a stronger negative than any
+ *                          earlier boot could produce, and it redirects the
+ *                          search to RB_RENDER_CONTROL.
+ *   0xff0000xx, xx varies   r1.x is live AND varies across the box: the
+ *                          coordinate is in r1, the id is not honoured, and
+ *                          the fix is a one-field change to FRAGCOORDXYREGID.
+ *   0xff00xx00 / 0xffxx0000 the same for r2.x / r3.x.
+ *   0xff000034 uniform      r1.x = 1.0 exactly -- a default-filled register,
+ *                          not a coordinate.
+ *   A != 0xff               this program did not execute. NOT a measurement
+ *                          of any register; the page or the bind is wrong.
+ *
+ * THE PRECONDITION THE VERDICT MUST CHECK. A uniform reading is evidence only
+ * if the readback box is WIDER THAN ONE DWORD. A 1x1 box would make every
+ * program look uniform, and this instrument would then "confirm" whatever it
+ * was pointed at. The band's box is `box * box` with box <= 64 and the band
+ * is 1242 wide, so a 1-wide box is a harness fault, not a GPU result -- but
+ * the verdict must refuse on it rather than interpret it.
+ *
+ * EVERY DWORD IS A MEASURED INSTRUCTION WITH AT MOST TWO FIELDS MOVED.
+ *   mul.f32 r1.x, r0.x, c0.z   0x10120000 0x40C00004   measured (b643)
+ *   mov.f32f32 r0.w, 1.00      0x3f800000 0x20444003   measured (b621)
+ * The two fields are SRC1 (bits 0:15, the GPR: r1.x = 0x0004, r2.x = 0x0008,
+ * r3.x = 0x000c -- the same `reg*4 + comp` encoding mov.f32f32 r0.x, r1.x
+ * already uses) and DST (the low byte of the second dword: r0.x = 0x00,
+ * r0.y = 0x01, r0.z = 0x02, both measured). SRC2 stays 0x1010 for all three.
+ * Five instructions, ten dwords: A306_INSTRLEN is unchanged, which is the
+ * shape 7.149 says the panics in this area are about.
+ */
+static const uint32_t kIr3RegScan[10] = {
+	0x10100004U, 0x40C00000U,   /* mul.f32 r0.x, r1.x, c0.x  B = r1.x/1242 */
+	0x10100008U, 0x40C00001U,   /* mul.f32 r0.y, r2.x, c0.x  G = r2.x/1242 */
+	0x1010000cU, 0x40C00002U,   /* mul.f32 r0.z, r3.x, c0.x  R = r3.x/1242 */
+	0x3f800000U, 0x20444003U,   /* mov.f32f32 r0.w, 1.00     A = 0xff      */
+	0x00000000U, 0x03000000U,   /* end                                     */
+};
+
+/*
+ * b674 -- kIr3RegScanA: THE SAME SCAN WITH A MARKER THAT PAGE C CANNOT MIMIC.
+ *
+ * WHY b673 COULD NOT ANSWER ITS OWN QUESTION. b673's band ran fo5, the page
+ * provably held it (`b637 PAGE 0x91b36000 prog 5 first 0x10100004 0x40c00000
+ * prev 0x00000000 0x20244004`), COORD_MASK was 15 on the band's own stream
+ * (`b637 RBRC 0x0003c260 coord 15 w 1242`), the draws retired `fences 4/4`,
+ * and b672's four probe-texel histograms went to ZERO -- so the sampler really
+ * did leave the band's program. But the output was `0xff800000`, and that
+ * dword is TWO THINGS AT ONCE:
+ *
+ *   page C's texel (0,0)        0xff000000 | MARK<<16 | 0<<8 | 0
+ *   fo5's own output            R = r3.x/1242 = 0x80, G = B = 0
+ *
+ * because 0x80/255 * 1242 = 623, so r3.x anywhere in 621..626 lands on 0x80 --
+ * and 0x80 is exactly A306_TEX_C_MARK. A marker that collides with the
+ * subject's own encoding is not a marker, and the b673 verdict correctly
+ * refused (`ambiguous_marker`) instead of picking the flattering reading.
+ *
+ * THE FIX IS ONE FIELD. A is the one byte page C cannot forge: every texel of
+ * page C is written with A = 0xff (`0xff80yyxx`), so a dword with A = 0x40 can
+ * only have come from a program that wrote 0x40 into r0.w. `mov r0.w, 0.25`
+ * gives A = 0x40 and leaves the three probes untouched:
+ *
+ *   R = r3.x/1242   G = r2.x/1242   B = r1.x/1242   A = 0x40
+ *
+ * The dword families become disjoint from everything else in the table:
+ *
+ *   0x40000000   all three probed registers are ZERO, and the program ran
+ *   0x40800000   r3.x is 621..626 -- a live but CONSTANT r3
+ *   0x40xx0000   r3.x live and sweeping = the coordinate is in r3
+ *   0x4000xx00 / 0x400000xx   the same for r2.x / r1.x
+ *   0xff80yyyy   NOT this program: page C, whose A is always 0xff
+ *
+ * Every dword is the b673 instruction with one field moved: DST 0x02 -> 0x03
+ * on the measured `mov.f32f32 r0.z, 0.25` (0x3e800000 0x20444002), which is
+ * kIr3FsVarCol's own R-channel line. Five instructions, ten dwords, same
+ * shape. fo5 stays in the table untouched so b673's capture keeps its meaning.
+ */
+static const uint32_t kIr3RegScanA[10] = {
+	0x10100004U, 0x40C00000U,   /* mul.f32 r0.x, r1.x, c0.x  B = r1.x/1242 */
+	0x10100008U, 0x40C00001U,   /* mul.f32 r0.y, r2.x, c0.x  G = r2.x/1242 */
+	0x1010000cU, 0x40C00002U,   /* mul.f32 r0.z, r3.x, c0.x  R = r3.x/1242 */
+	0x3e800000U, 0x20444003U,   /* mov.f32f32 r0.w, 0.25     A = 0x40      */
+	0x00000000U, 0x03000000U,   /* end                                     */
+};
+
 static const struct op2_fs_prog kOp2FsProgs[] = {
 	{ "ca_uber_fragment_lp0_cp0_fo0", kIr3MovOne,     0xffffffffU },
 	/*
@@ -4037,6 +4191,25 @@ static const struct op2_fs_prog kOp2FsProgs[] = {
 	 * ramp, not one dword, and the criterion is the ramp.
 	 */
 	{ "ca_uber_fragment_lp0_cp0_fo4", kIr3FragCoordTex, 0x00000000U },
+	/*
+	 * b673 -- A SIXTH SLOT, AND IT IS NEW RATHER THAN A REPLACEMENT.
+	 *
+	 * fo4 stays kIr3FragCoordTex byte for byte. b635-b643's fragcoord results
+	 * were produced by that program and a boot must not quietly change the
+	 * meaning of an earlier measurement -- the same reason fo1 was not
+	 * overwritten in b623 and fo3 was not in b635.
+	 *
+	 * `expect` is 0 because this program has no single output: it reports
+	 * THREE registers in three bytes, and the criterion is the byte pattern,
+	 * not one dword.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo5", kIr3RegScan,     0x00000000U },
+	/*
+	 * b674 -- fo6 is fo5 with A = 0x40 instead of 0xff. fo5 stays because its
+	 * capture is the record of why the marker had to move; nothing selects it
+	 * this boot.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo6", kIr3RegScanA,    0x00000000U },
 };
 #define OP2_FS_PROG_COUNT (sizeof(kOp2FsProgs) / sizeof(kOp2FsProgs[0]))
 /* Which entry drawPrepare() places at the FS offset. 0 is the old behaviour. */
@@ -4710,6 +4883,23 @@ static uint32_t gOP2TexUVSeq;
  * identity to check.
  */
 #define A306_BAND_PROG_SAMPLER   1U
+
+/*
+ * b673 -- WHICH TABLE ENTRY THE BAND RUNS THIS BOOT: THE REGISTER SCAN.
+ *
+ * 5 is kIr3RegScan. It is a named constant for the same reason fo4's is: the
+ * assignment in op2_gpu8916_draw_band() and the prediction in drawPrepare()
+ * must agree, and the number is only meaningful against kOp2FsProgs[]'s
+ * order. b672 left this on fo1 (the sampler); that measurement is complete
+ * and this boot asks a different question, so the switch moves rather than
+ * the table.
+ */
+#define A306_BAND_PROG_REGSCAN   5U
+
+/*
+ * b674 -- the same scan with a marker page C cannot forge. See kIr3RegScanA.
+ */
+#define A306_BAND_PROG_REGSCANA  6U
 
 static uint32_t gOP2TexSurfPhys;
 static uint32_t gOP2TexSurfOff;
@@ -25986,7 +26176,26 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * because the row dump's attribution is keyed to it and changing the
 	 * counter would change the shape of a line other readers parse.
 	 */
-	gOP2BandProg = A306_BAND_PROG_SAMPLER;
+	gOP2BandProg = A306_BAND_PROG_REGSCANA;
+	/*
+	 * b674 -- the image identifies itself. b673's marker (A = 0xff) collided
+	 * with page C's own A byte, so this boot's marker is A = 0x40, which no
+	 * page C texel can carry.
+	 */
+	{
+		static bool said674;
+
+		if (!said674) {
+			said674 = true;
+			IOLog("OP2 GPU8916 F4b-2b: b674 REGSCANA -- the band runs "
+			    "fo6: r1.x, r2.x, r3.x straight to B, G, R at "
+			    "1/1242, and A = 0x40 (b673 used 0xff, which page "
+			    "C also writes, so 0xff800000 was ambiguous); "
+			    "40000000 = all three ZERO, 40800000 = r3 live "
+			    "and constant, 40xx0000 = r3 RAMP, ff80yyyy = NOT "
+			    "this program\n");
+		}
+	}
 	/*
 	 * b672 -- the image identifies itself, so a capture that matches b671's
 	 * cannot be mistaken for this one. The line names the program, the UV
@@ -26272,6 +26481,39 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			    kOp2FsProgs[gOP2BandProg].name,
 			    (unsigned)p[0], (unsigned)p[1],
 			    (unsigned)gOP2TexUVN);
+		} else if (gOP2BandProg == A306_BAND_PROG_REGSCAN ||
+		    gOP2BandProg == A306_BAND_PROG_REGSCANA) {
+			/*
+			 * b673 -- NO TEXEL IS PREDICTED HERE, AND SAYING SO IS THE
+			 * POINT. This program does not sample; it reports three
+			 * registers. A line reading "predict texel (tx,ty)" would
+			 * be arithmetically self-consistent and describe a draw
+			 * that is not the one being made -- the `sw 32` beside
+			 * `w 1242` defect with a whole ramp behind it (b635's
+			 * note on the fo4 branch above).
+			 *
+			 * The three low dwords are printed because they ARE the
+			 * instrument: SRC1 0x0004/0x0008/0x000c is r1.x/r2.x/r3.x
+			 * and the register each byte reports. A page holding any
+			 * other program shows different dwords here.
+			 */
+			static bool said673b;
+
+			if (!said673b) {
+				said673b = true;
+				IOLog("OP2 GPU8916 F4b-2b: b673 REFUSE -- a uniform "
+				    "histogram is evidence only if the readback "
+				    "box is WIDER THAN ONE DWORD; a 1x1 box makes "
+				    "every program look uniform and this boot must "
+				    "refuse rather than confirm\n");
+			}
+			IOLog("OP2 GPU8916 F4b-2b: b674 BAND %ux%u prog %s "
+			    "src1 0x%08x 0x%08x 0x%08x -- no texel is "
+			    "predicted: r1.x, r2.x, r3.x reach B, G, R\n",
+			    (unsigned)w, (unsigned)h,
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)p[0], (unsigned)p[2],
+			    (unsigned)p[4]);
 		} else {
 			IOLog("OP2 GPU8916 F4b-2b: b634 BAND %ux%u probe %u uv "
 			    "0x%08x prog %s op 0x%08x 0x%08x -- one texel of "
