@@ -4682,6 +4682,35 @@ static uint32_t gOP2TexUVSeq;
  */
 #define A306_BAND_PROG_FRAGCOORD 4U
 
+/*
+ * b672 -- WHICH PROGRAM THE BAND RUNS, AS A SWITCH RATHER THAN A CONSTANT.
+ *
+ * b633 proved the sampler returns the texel at the UV it is given, using fo1
+ * (kIr3SamTex, UV = c0.xy) and the three probes: the observed set was exactly
+ * {0xff800009, 0xff800223, 0xff800336} -- texels (9,0), (35,2), (54,3). b635
+ * then moved the band to fo4, which reads r0 and c0.z and NEVER reads c0.xy.
+ * From b635 to b671 the probe rotation therefore wrote c0.xy on every band
+ * draw and no draw read it: 38 boots in which the sampler was never exercised.
+ *
+ * That matters because every colour conclusion since b635 rests on the sampler
+ * still working, and none of them tested it. b671's own_page result used fo2
+ * and fo3, which are `mov` immediates -- it proves the PROGRAM is selectable
+ * per draw and says nothing about whether a fetch returns the right texel.
+ * The precondition of the whole wallpaper chain is unverified, so this boot
+ * verifies it before anything is built on top of it.
+ *
+ * The prediction is b633's own and unchanged, and draw_band()'s existing
+ * non-fo4 branch already prints it per draw. The verdict must see all three
+ * dwords in rotation; one dword, or a dword outside the set, is a refusal.
+ *
+ * Why not a new checkerboard page: page C's texel (x,y) is the encoding
+ * 0xff80yyxx, so a reading is EXACT and a wrong coordinate is recoverable from
+ * the dword itself. A checkerboard is a weaker instrument for the same
+ * question, and a gradient would be weaker still because it has no per-texel
+ * identity to check.
+ */
+#define A306_BAND_PROG_SAMPLER   1U
+
 static uint32_t gOP2TexSurfPhys;
 static uint32_t gOP2TexSurfOff;
 static uint32_t gOP2TexSurfW;
@@ -4689,6 +4718,37 @@ static uint32_t gOP2TexSurfH;
 static uint32_t gOP2TexSurfPitch;
 static bool     gOP2TexSurfSaid;        /* the three CPU-read predictions */
 static bool     gOP2TexOtherSaid;       /* the first non-band descriptor */
+/*
+ * b672 -- ONE EXPRESSION, FOUR READERS: WHAT IS THIS DRAW'S TEXTURE SUBJECT?
+ *
+ * b634 wrote the subject test inline and used it for the DESCRIPTOR only. The
+ * probe constant's own table was chosen by a DIFFERENT test --
+ * `gOP2TexSurfPhys != 0U` -- and the two disagree whenever the surface lookup
+ * succeeds while A306_BAND_SUBJECT_SURF is 0. That is every boot since b635:
+ * the descriptor describes page C (64x4 at pitch 5120) while c0.xy carries the
+ * SURFACE probes (0.40/0.62/0.85), which are tuned for a 1242x2208 extent.
+ *
+ * It has been invisible because the band runs fo4, which reads r0 and c0.z and
+ * never reads c0.xy. b672 selects a program that DOES read c0.xy, so the
+ * disagreement would turn into a wrong prediction in the log and a `mixed`
+ * verdict on a correct descriptor -- the defect b634's own comment names: the
+ * coordinate and the prediction must come from the same table.
+ *
+ * The surface's probes exist because rows 0..511 of the client's surface are
+ * overwritten by the band's own sentinel fill, so a probe there would measure
+ * our fill rather than the client's frame. That is a property of the SURFACE
+ * subject only, and it is why page C must not borrow those rows.
+ */
+static bool
+op2_tex_subject_is_surf(void)
+{
+	return (A306_BAND_SUBJECT_SURF != 0U) &&
+	    (gOP2TexUVN != 0U) &&
+	    (gOP2TexSurfPhys != 0U) &&
+	    (gOP2TexSurfW != 0U) && (gOP2TexSurfW <= 0x3fffU) &&
+	    (gOP2TexSurfH != 0U) && (gOP2TexSurfH <= 0x3fffU) &&
+	    (gOP2TexSurfPitch != 0U) && (gOP2TexSurfPitch <= 0x3ffffU);
+}
 /*
  * b634 -- THE SEPARATION NEEDS A WITNESS ON THE FAR SIDE OF THE BAND.
  *
@@ -8166,7 +8226,7 @@ OP2GPU8916::drawPrepare(void)
 			 * everywhere else -- gOP2TexSurfPhys, nonzero exactly
 			 * on the band's own surface draws.
 			 */
-			const uint32_t uv = (gOP2TexSurfPhys != 0U) ?
+			const uint32_t uv = op2_tex_subject_is_surf() ?
 			    kOp2TexUVSurf[gOP2TexUVN - 1U].bits :
 			    kOp2TexUV[gOP2TexUVN - 1U].bits;
 
@@ -8418,13 +8478,7 @@ OP2GPU8916::drawPrepare(void)
 		 * surface path stays witnessed and ready; it simply does not
 		 * describe this boot's texture.
 		 */
-		const bool surfOk = (A306_BAND_SUBJECT_SURF != 0U) &&
-		    (gOP2TexUVN != 0U) &&
-		    (gOP2TexSurfPhys != 0U) &&
-		    (gOP2TexSurfW != 0U) && (gOP2TexSurfW <= 0x3fffU) &&
-		    (gOP2TexSurfH != 0U) && (gOP2TexSurfH <= 0x3fffU) &&
-		    (gOP2TexSurfPitch != 0U) &&
-		    (gOP2TexSurfPitch <= 0x3ffffU);
+		const bool surfOk = op2_tex_subject_is_surf();
 		const bool haveC = (gOP2C3TexCPhys != 0U);
 
 		d[0] = A306_TEXCONST0 | gOP2C3DescSwiz;
@@ -25932,7 +25986,25 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * because the row dump's attribution is keyed to it and changing the
 	 * counter would change the shape of a line other readers parse.
 	 */
-	gOP2BandProg = A306_BAND_PROG_FRAGCOORD;
+	gOP2BandProg = A306_BAND_PROG_SAMPLER;
+	/*
+	 * b672 -- the image identifies itself, so a capture that matches b671's
+	 * cannot be mistaken for this one. The line names the program, the UV
+	 * source and the three dwords the probes must produce.
+	 */
+	{
+		static bool said672;
+
+		if (!said672) {
+			said672 = true;
+			IOLog("OP2 GPU8916 F4b-2b: b672: the band runs fo1 "
+			    "(kIr3SamTex, UV = c0.xy) so the probe rotation "
+			    "reaches the sampler again, after 38 boots in "
+			    "which fo4 read r0 and ignored c0.xy; predict "
+			    "0xff800009/0xff800223/0xff800336 in rotation, "
+			    "one uniform box each\n");
+		}
+	}
 	/*
 	 * b634 -- THE BAND'S SUBJECT BECOMES THE CLIENT'S OWN SURFACE.
 	 *
@@ -26090,7 +26162,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * C's texel while the descriptor named the surface would be the
 		 * `sw 32` beside `w 1242` defect with a whole frame behind it.
 		 */
-		const bool surf = (gOP2TexSurfPhys != 0U);
+		const bool surf = op2_tex_subject_is_surf();
 		const uint32_t tx = surf ?
 		    gOP2TexSurfTX[gOP2TexUVN - 1U] :
 		    kOp2TexUV[gOP2TexUVN - 1U].tx;
