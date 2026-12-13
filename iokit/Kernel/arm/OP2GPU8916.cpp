@@ -4102,6 +4102,97 @@ static const uint32_t kIr3RegScanA[10] = {
 	0x00000000U, 0x03000000U,   /* end                                     */
 };
 
+/*
+ * b677 -- THE SCAN MOVES PAST r3, WHICH HAS NEVER BEEN DONE.
+ *
+ * §7.228 left exactly two readings of b674/b675/b676: the coordinate is not
+ * generated for this primitive at all, or it is delivered to a register this
+ * instrument has not looked at. `r0` was closed by b639 and `r1`-`r3` by b674.
+ * **`r4`-`r15` have never been read by any program in this file.** Those two
+ * readings differ in one testable way, and this is the test: if the value is
+ * written anywhere, one of these twelve registers will vary across fragments;
+ * if nothing is written anywhere, every one of them returns a constant.
+ *
+ * WHY THIS IS NOT THE PROBE §7.225 RULED OUT. That ruling was against scanning
+ * the SAME registers again with the same instrument. These registers are new,
+ * and the question is different in kind: not "which register did the routing
+ * choose" but "is a value being written to the file at all".
+ *
+ * THE SCALE IS DELIBERATELY UNCHANGED from fo6: `c0.x` is the same constant, so
+ * a reading here is directly comparable with b674's. §7.226 noted that 1/w
+ * wastes range for a 64-px window, and that is true and irrelevant for a
+ * CONSTANT/DISTINCT question -- a ramp stays a ramp under any non-zero scale.
+ * Changing the scale would make this boot incomparable with the last three, so
+ * it does not.
+ *
+ * FOUR PROGRAMS, NOT ONE, because A306_INSTRLEN is 5 and a program is 10 dwords:
+ * three muls (3 registers), one marker mov, one end. Four programs cover the
+ * twelve registers, and the band cycles them across its draws in ONE boot, so
+ * the four are measured under identical conditions rather than across boots.
+ *
+ * THE MARKERS ARE 0x60/0x70/0x80/0x90, chosen to collide with nothing already
+ * in use: page C texels carry A = 0xff, fo2 and fo6 both carry A = 0x40. A
+ * marker that another program can forge is how b673 and b674 both died.
+ *
+ * The immediate for A is `alpha/255.0f`, so the hardware's 8-bit quantisation
+ * returns exactly the byte intended: 0x3EC0C0C1 = 0x60/255, and so on.
+ */
+static const uint32_t kIr3Scan456[10] = {
+	0x10100010U, 0x40C00000U,   /* mul.f32 r0.x, r4.x,  c0.x  B = r4.x/1242 */
+	0x10100014U, 0x40C00001U,   /* mul.f32 r0.y, r5.x,  c0.x  G = r5.x/1242 */
+	0x10100018U, 0x40C00002U,   /* mul.f32 r0.z, r6.x,  c0.x  R = r6.x/1242 */
+	0x3ec0c0c1U, 0x20444003U,   /* mov.f32f32 r0.w, 0x60/255  A = 0x60      */
+	0x00000000U, 0x03000000U,   /* end                                      */
+};
+
+static const uint32_t kIr3Scan789[10] = {
+	0x1010001cU, 0x40C00000U,   /* mul.f32 r0.x, r7.x,  c0.x  B */
+	0x10100020U, 0x40C00001U,   /* mul.f32 r0.y, r8.x,  c0.x  G */
+	0x10100024U, 0x40C00002U,   /* mul.f32 r0.z, r9.x,  c0.x  R */
+	0x3ee0e0e1U, 0x20444003U,   /* mov.f32f32 r0.w, 0x70/255  A = 0x70 */
+	0x00000000U, 0x03000000U,   /* end                          */
+};
+
+static const uint32_t kIr3ScanABC[10] = {
+	0x10100028U, 0x40C00000U,   /* mul.f32 r0.x, r10.x, c0.x  B */
+	0x1010002cU, 0x40C00001U,   /* mul.f32 r0.y, r11.x, c0.x  G */
+	0x10100030U, 0x40C00002U,   /* mul.f32 r0.z, r12.x, c0.x  R */
+	0x3f008081U, 0x20444003U,   /* mov.f32f32 r0.w, 0x80/255  A = 0x80 */
+	0x00000000U, 0x03000000U,   /* end                          */
+};
+
+/*
+ * b677 -- fo10 IS THE DISCRIMINATOR, NOT r13-r15.
+ *
+ * b677 run 1 selected fo7 (r4,r5,r6) and fo8 (r7,r8,r9) and BOTH returned
+ * `0x..800000`: R = 0x80, G = 0, B = 0. fo6 read r1,r2,r3 and returned
+ * `0x40800000` -- the same RGB. Two different triples giving the identical
+ * reading has two explanations and they must be separated:
+ *
+ *   (a) r4,r5,r6 really are 0, 0, 621 -- the same values as r1,r2,r3;
+ *   (b) the SRC1 regid is NOT selecting the register, and every mul reads
+ *       r1,r2,r3 no matter what the program says.
+ *
+ * (b) would invalidate the reading of every scan this project has done, so it
+ * is asked before r13-r15 are worth spending a register on.
+ *
+ * THE COMMENTS BELOW WERE WRONG IN BUILD 3 -- see docs/11 §7.229. The measured
+ * encoding is `regid = 4*reg`, so `0x10100004` is r1 and `0x1010000c` is r3:
+ * this program reads (r1,r3,r2), not (r3,r1,r2). The expected dwords in
+ * `tools/b677-verdict.sh` were derived from the wrong reading and the observed
+ * `0x90400000` matched neither. Worse, the reference values came from b674's
+ * EARLIER DRAWS and this capture showed the source changing between cycles.
+ * The regid question is therefore still OPEN; this program is kept as the
+ * record of that attempt, not as a working discriminator.
+ */
+static const uint32_t kIr3ScanDEF[10] = {
+	0x10100004U, 0x40C00000U,   /* mul.f32 r0.x, r1.x,  c0.x  B = r1.x/1242 */
+	0x1010000cU, 0x40C00001U,   /* mul.f32 r0.y, r3.x,  c0.x  G = r3.x/1242 */
+	0x10100008U, 0x40C00002U,   /* mul.f32 r0.z, r2.x,  c0.x  R = r2.x/1242 */
+	0x3f109091U, 0x20444003U,   /* mov.f32f32 r0.w, 0x90/255  A = 0x90 */
+	0x00000000U, 0x03000000U,   /* end                          */
+};
+
 static const struct op2_fs_prog kOp2FsProgs[] = {
 	{ "ca_uber_fragment_lp0_cp0_fo0", kIr3MovOne,     0xffffffffU },
 	/*
@@ -4210,6 +4301,14 @@ static const struct op2_fs_prog kOp2FsProgs[] = {
 	 * this boot.
 	 */
 	{ "ca_uber_fragment_lp0_cp0_fo6", kIr3RegScanA,    0x00000000U },
+	/*
+	 * b677 -- fo7-fo10 scan r4-r15, which no program in this file has ever
+	 * read. The band cycles them across its draws in one boot.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo7",  kIr3Scan456,     0x00000000U },
+	{ "ca_uber_fragment_lp0_cp0_fo8",  kIr3Scan789,     0x00000000U },
+	{ "ca_uber_fragment_lp0_cp0_fo9",  kIr3ScanABC,     0x00000000U },
+	{ "ca_uber_fragment_lp0_cp0_fo10", kIr3ScanDEF,     0x00000000U },
 };
 #define OP2_FS_PROG_COUNT (sizeof(kOp2FsProgs) / sizeof(kOp2FsProgs[0]))
 /* Which entry drawPrepare() places at the FS offset. 0 is the old behaviour. */
@@ -4900,6 +4999,15 @@ static uint32_t gOP2TexUVSeq;
  * b674 -- the same scan with a marker page C cannot forge. See kIr3RegScanA.
  */
 #define A306_BAND_PROG_REGSCANA  6U
+
+/*
+ * b677 -- r4-r15, four programs, cycled across the band's draws in ONE boot.
+ * Entry numbers are positions in kOp2FsProgs[] and must agree with it.
+ */
+#define A306_BAND_PROG_SCAN456   7U
+#define A306_BAND_PROG_SCAN789   8U
+#define A306_BAND_PROG_SCANABC   9U
+#define A306_BAND_PROG_SCANDEF  10U
 
 static uint32_t gOP2TexSurfPhys;
 static uint32_t gOP2TexSurfOff;
@@ -6916,7 +7024,15 @@ static uint32_t gOP2C3Verts;
  *
  * Band-only: gated on `gOP2FsArm == 0` and a band requested at both sites.
  */
-static uint32_t gOP2B676 = 1U;
+static uint32_t gOP2B676 = 0U;   /* b677: OFF -- it answered its question */
+/*
+ * b675's COORD_MASK toggle, likewise OFF and on its OWN flag.
+ *
+ * It was gated on `gOP2B676 == 0` for one build, which meant that turning b676
+ * off silently turned b675's toggle back ON -- a diagnostic returning by a side
+ * effect. One flag per diagnostic, so retiring one cannot resurrect another.
+ */
+static uint32_t gOP2B675Toggle = 0U;
 static uint32_t gOP2B676Said;
 /* b676: and the vertex path says so too, once, so the branch is provable. */
 static uint32_t gOP2B676VbSaid;
@@ -13273,7 +13389,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * Skipping the block restores `coordBits` to the full
 		 * X|Y|Z|W mask, which is what every boot before b675 ran with.
 		 */
-		if (gOP2B676 == 0U && gOP2M3BandW != 0U) {
+		if (gOP2B675Toggle != 0U && gOP2M3BandW != 0U) {
 			const bool clearMask = ((coordMaskN++ & 1U) != 0U);
 
 			coordBits = clearMask ? 0U : A306_RBRC_COORD_XYZW;
@@ -26402,7 +26518,43 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * because the row dump's attribution is keyed to it and changing the
 	 * counter would change the shape of a line other readers parse.
 	 */
-	gOP2BandProg = A306_BAND_PROG_REGSCANA;
+	/*
+	 * b677 -- CYCLE fo7..fo10, ONE PER BAND DRAW.
+	 *
+	 * b674-b676 all ran fo6 and all read r1-r3. Those registers are closed;
+	 * r4-r15 had never been read. Run 1 selected fo7 and fo8 and both
+	 * returned fo6's RGB, which forced a choice between "r4-r9 really hold
+	 * those values" and "SRC1's regid does not select a register at all".
+	 * fo10 was therefore repurposed from r13-r15 into a regid discriminator;
+	 * the sweep now covers r4-r12 and asks the premise of every scan in the
+	 * same boot. Cycling one program per band draw measures all four under
+	 * the same geometry and constants -- which a boot per program could not.
+	 *
+	 * The band's own log line prints `kOp2FsProgs[gOP2BandProg].name` and
+	 * the three SRC1 dwords, so each draw says which registers it read.
+	 * Attribution needs no position counting: the name IS the attribution.
+	 */
+	{
+		static uint32_t scanN;
+		static const uint32_t scanProg[4] = {
+			A306_BAND_PROG_SCAN456, A306_BAND_PROG_SCAN789,
+			A306_BAND_PROG_SCANABC, A306_BAND_PROG_SCANDEF
+		};
+
+		gOP2BandProg = scanProg[scanN++ & 3U];
+
+		/*
+		 * The image identifies itself. b676's transform is OFF in this
+		 * build (it answered its question), so without this line the
+		 * capture would be indistinguishable from a b674 boot.
+		 */
+		if (scanN == 1U) {
+			IOLog("OP2 GPU8916 F4b-2b: b677 SCAN r4-r12 + DISCRIM "
+			    "-- fo7/fo8/fo9 scan r4-r6/r7-r9/r10-r12, fo10 "
+			    "reorders r1-r3 to test the regid; markers "
+			    "0x60 0x70 0x80 0x90; b676 transform OFF\n");
+		}
+	}
 	/*
 	 * b674 -- the image identifies itself. b673's marker (A = 0xff) collided
 	 * with page C's own A byte, so this boot's marker is A = 0x40, which no
@@ -26708,7 +26860,21 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			    (unsigned)p[0], (unsigned)p[1],
 			    (unsigned)gOP2TexUVN);
 		} else if (gOP2BandProg == A306_BAND_PROG_REGSCAN ||
-		    gOP2BandProg == A306_BAND_PROG_REGSCANA) {
+		    gOP2BandProg == A306_BAND_PROG_REGSCANA ||
+		    gOP2BandProg == A306_BAND_PROG_SCAN456 ||
+		    gOP2BandProg == A306_BAND_PROG_SCAN789 ||
+		    gOP2BandProg == A306_BAND_PROG_SCANABC ||
+		    gOP2BandProg == A306_BAND_PROG_SCANDEF) {
+			/*
+			 * b677 -- the four r4-r15 scans join this branch, because
+			 * this is where the program's own identity is printed.
+			 * b677's first run selected fo7-fo10 and printed NOTHING:
+			 * the branch tested only fo5/fo6, so every scan draw fell
+			 * to the `b634 BAND ... probe` else, the harness found no
+			 * `b674 BAND ... prog fo7` line, and the verdict was
+			 * `partial_sweep -- 0 of 4`. The programs ran; the log
+			 * did not say so.
+			 */
 			/*
 			 * b673 -- NO TEXEL IS PREDICTED HERE, AND SAYING SO IS THE
 			 * POINT. This program does not sample; it reports three
@@ -26735,7 +26901,8 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			}
 			IOLog("OP2 GPU8916 F4b-2b: b674 BAND %ux%u prog %s "
 			    "src1 0x%08x 0x%08x 0x%08x -- no texel is "
-			    "predicted: r1.x, r2.x, r3.x reach B, G, R\n",
+			    "predicted: src1 in order reaches B, G, R "
+			    "(regid = src1 & 0xff, /4 = the register)\n",
 			    (unsigned)w, (unsigned)h,
 			    kOp2FsProgs[gOP2BandProg].name,
 			    (unsigned)p[0], (unsigned)p[2],
