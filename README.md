@@ -1,191 +1,316 @@
-# XNU Kernel for OnePlus 2 (Qualcomm Snapdragon 810 / MSM8994)
+# XNU for the vivo Y21L — Qualcomm MSM8916 / Adreno 306
 
-This repository contains a specialized fork of Apple's open-source **Darwin/XNU kernel** (`xnu-4903.270.47`, macOS 10.14.6 / iOS 12.5.7 era), re-engineered to boot on the **OnePlus 2** (`oneplus2` / `ONE A2003`, Qualcomm Snapdragon 810 / MSM8994) and drive real Apple iOS 12.5.7 userland (`16H81`, `n56ap` iPhone 6 Plus).
+Branch **`msm8916`**. A specialised fork of Apple's open-source **Darwin/XNU**
+(`xnu-4903.270.47`, macOS 10.14.6 / iOS 12.5.7 era), re-targeted to boot on the
+**vivo Y21L (PD1309F_EX)**, Qualcomm **MSM8916**, **Adreno 306**, and to drive a
+real **iOS 12.5.7** userspace (`16H81`, iPhone 6 Plus / `n56ap` binaries).
 
-> Status is kept in the iOS repository ([Veerhooda/iOS](https://github.com/Veerhooda/iOS)). Its `docs/AUDIT-2026-11-11.md` explains why some older claims ("0 crashes", milestones verified by a scripted fake user) were withdrawn.
+**This branch boots to the iOS home screen** using CPU compositing. The GPU is
+brought up far enough for controlled experiments but does **not** yet render the
+wallpaper. See [GPU](#gpu-adreno-306) for what is and is not established.
 
----
+> **A note on the `OP2` prefix.** Almost every file added by this port is named
+> `OP2*`, for *OnePlus 2*. That is a **historical naming convention**, inherited
+> from the reference port this work was seeded from, which targets an MSM8994 /
+> Adreno 430 handset. **The prefix does not identify the silicon a file drives.**
+>
+> - `iokit/Kernel/arm/OP2GPU8916.cpp` — **this device** (MSM8916 / A306).
+> - `iokit/Kernel/arm/OP2GPU.cpp` — **legacy MSM8994 / Adreno 430**. Preserved,
+>   not maintained, not built into the MSM8916 kernel path in any meaningful way.
+> - `pexpert/pexpert/arm64/MSM8916.h` — **this device**.
+> - `pexpert/pexpert/arm64/MSM8994.h` — legacy.
+>
+> Renaming these files would break the diff against the reference tree and
+> against the historical evidence in the host repository's `docs/11`, so the
+> names stay. Read the file, not the prefix.
 
-## Hardware Architecture & Platform Adaptations
-
-| Subsystem | Apple Stock Target (A8 / T7000) | OnePlus 2 Adaptation (`ARM64_BOARD_CONFIG_MSM8994`) |
-| :--- | :--- | :--- |
-| **Translation Granule** | 16 KB pages (`ARM_PGSHIFT=14`) on >1GB DRAM | **Native 4 KB pages (`ARM_PGSHIFT=12`)** across 3-level translation tables |
-| **Physical Memory** | Fixed Apple carveouts (`0x800000000`+) | Mapped to Qualcomm DRAM bank `0x10200000`–`0xAC000000` (~2,403 MiB managed) |
-| **Interrupt Controller** | Apple AIC / proprietary FIQ | **ARM GICv2** MMIO distributor (`0xf9000000`) and CPU interface (`0xf9002000`) |
-| **Hardware Timer** | Apple decremeter | **ARM Generic Virtual Timer** (`CNTV_CTL_EL0`, PPI 20, 10 ms periodic ticks) |
-| **Multiprocessing (SMP)**| Apple-proprietary CPU power sequencer | **4 × Cortex-A53 (`cpus=4`)** via mailbox and SCM boot address, clocked to 1536 MHz (`op2_cpu_boost`) |
-| **Storage Controller** | Apple NVMe / NAND controller | **Qualcomm SDCC 5.0 / SDHCI eMMC 5.0** (`bsd/dev/op2_emmc.c`) with conditional R/W |
-| **Filesystem** | APFS / HFS+ kext | **Built-in Apple HFS+ driver (`bsd/op2_hfs/`)** with macOS 10.14 compatibility KPIs |
-| **Display Pipeline** | AppleCLCD / IOMobileFramebuffer | **MDSS MDP5 command-mode panel** (1080×1920), double-buffered, SwapWait, CPU downsample from 1242×2208 |
-| **GPU** | Apple AGX | **Adreno 430 (`OP2GPU`)**: RPM clock vote, TrustZone SMMU setup, msm-DRM user client; Mesa freedreno draws through it |
-| **Touch & Navigation** | Apple Multitouch SPI | **Synaptics S3320 I2C** + dedicated **`OP2Buttons` Consumer HID** (0x0C / 0x40) |
-| **Memory Governance** | Restrictive 36MB legacy daemon profiles | **256MB task footprint floor** (`osfmk/kern/task.c`) protecting daemons on 4GB RAM |
-
----
-
-## Key Driver Subsystems & Modifications
-
-### 1. Multiprocessing and CPU clock (`osfmk/arm64/start.s`, `osfmk/arm/arm_init.c`, `iokit/Kernel/arm/OP2CPU.cpp`)
-- Cores 1–3 of the Cortex-A53 cluster started through the SCM boot-address call (PSCI is not usable on this firmware), `cpus=4`.
-- `op2_cpu_boost` raises the cluster to 1536 MHz with stock voltages, 20 s after the framebuffer starts; the clock is measured with the PMU cycle counter on every `OP2 TOP:` line.
-- Secondary entry point `arm_init_secondary` in `start.s` initializes CPU 1 architectural registers, MMU, and local GICv2 interface.
-- Preemptive Mach scheduler running multi-core threads; GICv2 SGI 0 used for cross-core TLB invalidations and AST scheduling.
-- Boot to SpringBoard in a few minutes.
-
-### 2. SDHCI eMMC 5.0 Persistent Storage (`bsd/dev/op2_emmc.c`)
-- Custom Darwin block and character driver (`/dev/emmcroot0`, `/dev/remmcroot0`).
-- **Conditional Read/Write:** Defaults to read-only safety mode; write support is enabled conditionally via boot arguments (`emmcrw=1` or `rootrw=1`).
-- Hardware `CMD12` (STOP_TRANSMISSION) abort handling on timeouts, explicit DAT0 line polling, and automatic 3x retries on CRC or timeout faults.
-- 0 failures across 1.36M+ operations in prolonged soak runs.
-
-### 3. Display Engine & Zero-Fill Preservation (`iokit/Kernel/arm/OP2Framebuffer.cpp`, `OP2Surface.cpp`)
-- Interfaces with Qualcomm continuous splash buffer at `0x03400000` (1080×1920, 32-bit ARGB/BGRA, 4352-byte padded stride).
-- Native MDSS MDP5 command-mode DSI scanout (CTL0 FLUSH/START) at 60 Hz.
-- **Zero Dropped Kicks:** Panel kickoff in `op2_fb_kick_panel` uses bounded `IODelay` instead of early dropped returns, ensuring static scenes and idle screens never leave the panel showing a stale frame.
-- **SIMD Subpixel Bilinear Downsampler (`op2fb_hwscale=0`):** Fixed-point 8-bit weighted bilinear downsampler (1242×2208 → 1080×1920) executes in ~2 ms into carveout slot 0. Bypasses the buggy Qualcomm QSEED hardware downscaler to prevent MDP5 AXI bus underflows and SMMU faults.
-- **Dynamic Surface Scanning:** Scans userland surfaces up to ID 255 (`sid < 256`), dynamically tracking SpringBoard and application double-buffered Retina frames.
-- **Carveout DMA Boundaries:** Verifies that physical addresses passed to MDP5 DMA stay within the safe continuous splash carveout (`0x03400000` to `0x05600000`).
-- **RGB Alpha Mask Fix:** Evaluates `(row[x] & 0x00FFFFFF) != 0` to differentiate opaque black (`0xFF000000`) from uninitialized buffers.
-- **Zero-Fill Guard:** Freezes existing panel memory (`fPixels`) during blank composite swaps, ensuring 100% of sampled panel pixels remain non-zero (`panel_nz = 2000/2000`).
-
-### 4. Dedicated `OP2Buttons` Consumer HID Service (`iokit/Kernel/arm/OP2Digitizer.cpp`)
-- Declares a standalone `IOHIDEventService` publishing Consumer/ConsumerControl (Page `0x0C`, Usage `0x40`).
-- Binds directly to SpringBoard's Mach runloop notification port, allowing hardware capacitive button events and simulated AUTOHOME pulses to wake the lockscreen and navigate to the application icon grid.
-
-### 5. Memory Management & Jetsam Floor (`osfmk/kern/task.c`)
-- Enforces a minimum 256MB physical footprint floor for tasks under `ARM64_BOARD_CONFIG_MSM8994`.
-- Prevents `memorystatus` jetsam from terminating `assistivetouchd` under legacy 36MB iPhone 6 Plus memory limits.
+The host-side build system, shim, image builder and diagnostic runners live in
+the companion repository, [`tulsiojha/vivo-port`](https://github.com/tulsiojha/vivo-port).
+`xnu/` is a **nested git repository** — the outer repository's `git status` says
+nothing about changes here.
 
 ---
 
-### 6. Adreno 430 GPU (`iokit/Kernel/arm/OP2GPU.cpp`, `OP2GPU.h`)
-Bring-up and results are written up in the iOS repository's `docs/GPU-PLAN.md`. What the driver does:
-- **Power and clock:** VDD_GFX vote, GDSCs, MMSS branch clocks, and the GPU core clock voted through the RPM (`clk2` id 1, 300 MHz by default); the RPM sets the GFX voltage itself.
-- **SMMU:** the GPU SMMU belongs to TrustZone. The driver gives TZ a secure page-table pool and calls `restore_sec_cfg` for both GPU contexts (SMC, SIP service `0xC`), as Linux does. Optional identity translation of only the live buffers (`gpu_smmu_xlate=1`, in bring-up) makes a stray GPU write fault instead of corrupting RAM.
-- **Command processor:** microcode loaded with the micro-engine properly halted (`CP_ME_CNTL` bits 27|28), circular ring, `CP_MEM_WRITE` fences, hang detection by fence progress and recovery by soft reset + restart.
-- **User client:** Linux msm-DRM requests by number (GET_PARAM, GEM_NEW/INFO/CPU_PREP/CLOSE/MADVISE, SUBMIT, WAIT_FENCE, submit queues), absolute deadlines, write-combined mappings. Mesa's freedreno driver uses it unchanged through a libdrm stand-in.
-- **Diagnostics:** boot self-tests (`gpu_selftest`), a guard band after every buffer and a quarantine of closed buffers to catch stray writes, `kOP2Log` (0x7c) for userland lines into the kernel log.
+## Target hardware
 
-| boot-arg | default | meaning |
+| | |
+|---|---|
+| Device | vivo Y21L, model **PD1309F_EX** |
+| SoC | Qualcomm **MSM8916** |
+| CPU | 4 × **Cortex-A53**, AArch64; booted with `cpus=2` |
+| RAM | ~1 GiB at physical base `0x80000000` |
+| GPU | **Adreno 306** (a3xx), `kgsl-3d0@01c00000` |
+| GPU power domain | `gdsc@185901c` (GCC oxili) |
+| IOMMU | `qcom,iommu@1f00000`, `gfx_iommu`, secure id 18 |
+| Display | MDSS DSI command mode, NT35510S, **480 × 854** |
+| SpringBoard surface | **1242 × 2208**, BGRA, bpr 5120 |
+| Storage | eMMC 5.0 via Qualcomm SDHCI, HFS+ root |
+| Touch | Synaptics RMI4 / 3202, BLSP I²C-5, `0x20` |
+| USB | ChipIdea HSUSB @ `0x78d9000` |
+| UART | msm-lsuart @ `0x78b0000` |
+
+Device-tree source: `vivo.dtb`, extracted from the device. Register maps:
+`pexpert/pexpert/arm64/MSM8916.h`.
+
+## Platform adaptations
+
+| Subsystem | Apple stock (A8 / T7000) | This port (`ARM64_BOARD_CONFIG_MSM8916`) |
 |---|---|---|
-| `gpu_hw` | 1 | touch the hardware at all |
-| `gpu_khz` | 300000 | RPM GPU clock vote |
-| `gpu_init` | 0x11 | init steps: 1 VBIF, 16 SP/TP power (2 hang-detect, 4 UCHE, 8 SP regfile are off) |
-| `gpu_smmusec` | 1 | TrustZone SMMU configuration |
-| `gpu_smmu_xlate` | 0 | identity translation of live buffers only |
-| `gpu_selftest` | 1000 | G0/G1 self-tests at boot |
-| `gpu_held` | 1 | quarantine closed buffers and check them for writes after close |
+| Translation granule | 16 KB pages | **native 4 KB pages** (`ARM_PGSHIFT=12`), 3-level tables |
+| Physical memory | fixed Apple carveouts at `0x800000000`+ | Qualcomm DRAM from `0x80000000`; port maps from `0x90000000` |
+| Interrupt controller | Apple AIC | **ARM GICv2** MMIO distributor + CPU interface |
+| Timer | Apple decremeter | **ARM generic virtual timer** (`CNTV_CTL_EL0`, PPI 20) |
+| SMP | Apple power sequencer | **SCM boot-address call** (PSCI unusable on this firmware) |
+| Storage | Apple NVMe / NAND | **Qualcomm SDHCI eMMC** (`bsd/dev/op2_emmc.c`) |
+| Filesystem | APFS / HFS+ kext | **built-in HFS+** (`bsd/op2_hfs/`) |
+| Display | AppleCLCD / IOMobileFramebuffer | **MDSS command-mode panel**, CPU downsampler 1242×2208 → 480×854 |
+| GPU | Apple AGX | **Adreno 306** (`OP2GPU8916.cpp`), native a3xx KMD |
+| Touch | Apple Multitouch SPI | **Synaptics RMI4** + `OP2Buttons` consumer HID |
+| Memory governance | restrictive daemon profiles | 256 MB task footprint floor, protecting daemons on ~1 GiB |
 
----
+## Boot: ARM32 → ARM64 handoff
 
-### 7. Battery & Fuel-Gauge Power Management (`iokit/Kernel/arm/OP2Battery.cpp`)
-- Implements Apple `IOPMPowerSource` driver publishing standard iOS battery telemetry for `powerd` and SpringBoard's status bar.
-- Direct hardware communication with Qualcomm PMI8994 PMIC (Slave ID 2) over Qualcomm SPMI PMIC Arbiter v1 (`0xFC4CF000`).
-- Monitors Fuel-Gauge Monotonic State of Charge (FG_SOC `0x4009`), charger presence and bus status via SMBCHG (`0x130D`/`0x1310`), and real-time battery voltage/current from FG MEM_IF SRAM.
-- Periodic 30-second workloop timer refresh; prevents `powerd` low-battery panic shutdown loops and uninitialized power assertions.
+The bootloader on this device is **32-bit ARM LK**, not the 64-bit LK the
+reference device has. The handoff therefore needs an SMC state switch before an
+AArch64 payload can execute; stock LK performs it, so **no custom bootloader is
+required**.
 
----
+Sequence: LK → `shim/` (AArch64) → XNU.
 
-## Boot Arguments Reference
+The shim is responsible for the USB console, replaying the previous boot's
+ramoops ring, building the ADT and `boot_args`, and jumping. It is built
+out-of-tree in the host repository. Because the bootloader refuses
+`fastboot boot` while locked, images go through the **boot partition** and are
+triggered with `fastboot reboot`.
 
-The following kernel boot arguments govern hardware bring-up, memory management, and display behavior on the OnePlus 2. The default set configured in `tools/build-daily.sh` provides a stable, fully interactive, GPU-accelerated environment.
+`osfmk/arm64/start.s` holds the early AArch64 entry vector, the MMU bootstrap
+and the CPU 1 secondary entry point; `osfmk/arm/arm_init.c` does architecture
+init and 4 KB translation-table setup.
 
-| Boot Argument | Default | Critical? | Purpose & Impact |
-| :--- | :--- | :--- | :--- |
-| `op2fb_hwscale=0` | `0` | **YES** | **Bypasses Qualcomm QSEED hardware scaler.** Downscaling 1242×2208 frames is handled via SIMD subpixel bilinear downsampling directly into carveout slot 0 (`0x03400000`). Prevents MDP5 hardware AXI bus underflow faults and MDSS SMMU fatal panics. |
-| `op2fb_client_ui=1` | `1` | **YES** | Enables client UI fallback compositing so SpringBoard surfaces are reliably copied to scanout. |
-| `metal=3` | `3` | **YES** | Enables Level 3 Metal GPU acceleration via `OP2Metal` and Adreno 430 Mesa freedreno driver for backboardd, SpringBoard, and apps. |
-| `op2_autoinput=1` | `1` | **YES** | Enables wake-only synthetic input (pulses capacitive Home button once at boot to wake Lock Screen), then exits synthetic mode for hands-on user control. |
-| `op2fb_keepon=1` | `1` | **YES** | Prevents physical panel backlight sleep, maintaining active MDP5 scanout at all times. |
-| `op2_deadline=7200` | `7200` | **YES** | Hardware/software safety watchdog timer in seconds (default 2 hours, or 1800 for 30m soak). Automatically syncs filesystems and resets to TWRP recovery upon expiration, preventing battery drain or hard-lock. |
-| `rd=emmcroot0` | `emmcroot0` | **YES** | Directs XNU root filesystem to Qualcomm SDHCI eMMC block device `/dev/emmcroot0`. |
-| `emmcroot=userdata` | `userdata` | **YES** | Selects the internal `userdata` partition as the HFS+ root filesystem. |
-| `rootrw=1 emmcrw=1` | `1` | **YES** | Grants read-write access to eMMC and mounts root filesystem read-write. |
-| `cs_enforcement_disable=1` | `1` | **YES** | Disables Darwin code signing enforcement, allowing custom userland daemons and shims to execute. |
-| `launchd_unsecure_cache=1`| `1` | **YES** | Allows iOS 12 launchd to load patched `xpcd_cache.dylib` services without security cache rejection. |
-| `cpus=4` | `4` | **YES** | Boots all 4 Cortex-A53 cores on the power-efficient cluster via SCM mailbox bootstrap. |
-| `-v` | N/A | Optional | Verbose boot logging to console. |
-| `keepsyms=1` | `1` | Optional | Retains kernel symbol table in RAM for informative stack backtraces upon kernel panics. |
-| `op2_userlog=0` | `0` | Optional | Suppresses excessive userland log noise to prevent wrapping the 260 KB ramoops ring buffer. |
+## Interrupts and time
 
----
+GICv2 distributor and CPU interface are driven by
+`iokit/Kernel/arm/OP2InterruptController.cpp`. SGI 0 carries cross-core TLB
+invalidations and AST scheduling. Time comes from the ARM generic virtual timer;
+the host-side accounting is in `osfmk/arm64/sleh.c`.
 
-## Building the Kernel
+Measured caveat: the vtimer runs at roughly **565 ticks/s**, not 1 kHz. Anything
+that converts ticks to seconds must use the measured rate, not an assumption.
 
-### Prerequisites
-* macOS host running macOS 10.14 through 14.x.
-* Xcode 10.3 clang toolchain (or compatible Apple clang targeting `aarch64-apple-darwin`).
-* Homebrew LLVM (`clang`, `ld.lld`, `llvm-objcopy`).
+## Storage and root filesystem
 
-### Compilation
+`bsd/dev/op2_emmc.c` is a Darwin block/character driver exposing
+`/dev/emmcroot0` and `/dev/remmcroot0`. It defaults to **read-only** and enables
+writes only with `emmcrw=1` / `rootrw=1`. It implements hardware `CMD12` abort
+handling, explicit DAT0 polling, and bounded retries on CRC/timeout faults.
 
-From the root project directory:
-```bash
-./tools/build-xnu.sh
+The root filesystem is **HFS+ on the eMMC `system` partition**
+(`rd=emmcroot0 emmcroot=system`). `bsd/op2_hfs/` provides the HFS+ driver and the
+macOS 10.14 compatibility KPIs it needs.
+
+Note: `/private/var` lives on the system partition, so **every system flash
+reverts runtime state**. That has bitten the diagnostic workflow more than once.
+
+## Display and touch
+
+`iokit/Kernel/arm/OP2Framebuffer.cpp` owns scanout: a 480 × 854 BGRA buffer at
+pitch 1920. `iokit/Kernel/arm/OP2Surface.cpp` tracks the client's surfaces; the
+current path copies SpringBoard's 1242 × 2208 surface over scanout on every
+present with a CPU downsampler. This is why the UI renders without any GPU
+rendering.
+
+The framebuffer also declares the kernel's **one and only** accelerator class
+(`IOAcceleratorES` → `AGXAccelerator`). `OP2AGX.cpp` supplies the user client
+that class returns.
+
+`iokit/Kernel/arm/OP2Digitizer.cpp` drives the Synaptics panel and publishes a
+`OP2Buttons` Consumer HID service (page `0x0C`, usage `0x40`).
+
+## GPU: Adreno 306
+
+**Read this section as a status report, not a capability claim.** The GPU stack
+is eight independent stages, and they are at very different points:
+
+| # | stage | state | evidence |
+|---|---|---|---|
+| 1 | **Hardware initialisation** — GDSC power domain, GCC oxili clocks, identification | **done on silicon** | id/revision registers readable |
+| 2 | **Firmware loading** — `a300_pm4` + `a300_pfp` into CP RAM | **done, verified** | micro-engine RAM read back word-for-word |
+| 3 | **Ring buffer and command submission** — circular ring, `CP_MEM_WRITE` fences | **done** | `fences 4/4`, tail packets returned |
+| 4 | **GPU execution** — a controlled 64 × 64 draw that writes its destination | **done** | `changed 4096/4096` with four fences |
+| 5 | **Texture sampling** — synthetic page, constant UV | **done** | `0xff800009` / `0xff800223` exact, uniform |
+| 6 | **Per-fragment coordinate / varying** | **not achieved** | coordinate in no probed GPR; `ldlv` wedges the SP |
+| 7 | **IOSurface integration** | **partial** | one client texture has a surface; sampled black (correct) |
+| 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
+
+**Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
+sampler, descriptor and texture page agree; it says nothing about whether the
+rasteriser produces a varying coordinate per fragment. That distinction is the
+single most expensive lesson in this port, and `docs/11` in the host repository
+records the boots that established it.
+
+### Driver architecture
+
+`OP2GPU8916.cpp` is a native KMD — no DRM user client, no Vulkan.
+
+- **Power/clock**: on MSM8916 the clock tree is **GCC** and there is **no RPM GPU
+  clock vote**. Not one address from the MSM8994 driver transfers.
+- **CP bring-up**: ME held halted; VBIF/RBBM/CP programmed from mainline
+  `a3xx_hw_init()`'s **a306 branches**; both microcodes loaded, then verified by
+  reading the ME's RAM back. Unhalting the ME without an IOMMU and a ring makes
+  it fetch opcodes from address 0, so it stays halted until a ring exists.
+- **Soft reset**: `a3xx_recover()`'s soft reset is **not** performed — silicon
+  showed it kills the boot at that instruction, and the ME already reads halted.
+  It survives behind `op2_gpu_reset=1`.
+- **Programs**: `kOp2FsProgs[]`, hand-encoded IR3 fragment programs, 10 dwords
+  each (`A306_INSTRLEN` = 5), written into a page that the draw's bind names.
+- **Texture**: a synthetic 64 × 4 RGBA8 page whose texel `(x,y)` encodes itself
+  as `0xff80yyxx`, plus sampler and descriptor state.
+
+### Register truth
+
+Every constant comes from this device's own sources — `vivo.dtb`, the MSM8916
+GCC clock driver, and Mesa/freedreno's **`a3xx.xml`**. **Do not** take an A330,
+A430, A640 or A740 configuration and adjust it: the generations differ in the
+command processor, the power model, the IOMMU and the rasteriser's coordinate
+path, and several of the differences are exactly where this port's open problem
+lives.
+
+### What is not established
+
+- No wallpaper, no animations, no CoreAnimation GPU composition.
+- No per-fragment shading. Any shader reading a varying (`ldlv`) wedges the SP.
+- No general Metal application compatibility. Nothing here should be read as
+  Metal support.
+
+## AGX / Metal compatibility
+
+There is exactly **one** accelerator class in this kernel
+(`IOAcceleratorES` → `AGXAccelerator`, declared in `OP2Framebuffer.cpp`).
+`OP2AGX.cpp` provides the **user client** that class returns instead of
+`kIOReturnNotReady`.
+
+This exists to *measure the contract*, not to claim compatibility. Metal's plugin
+(`AGXMetalA8`, in the dyld shared cache) does not touch hardware directly: it
+opens a user client and issues `IOConnectCallStructMethod`, and its first request
+is selector 11 — a 456-byte `getDriverInfo` reply. If that fails, it gives up with
+*"Could not query driver information from the KMD"*. Answering it is how the
+contract gets read out. `OP2AGX.h` carries the detail.
+
+An earlier version of this file defined a second accelerator class here, which
+would have registered the same metaclass name twice. It no longer does.
+
+## Build configuration
+
+Machine flags: `xnu/makedefs/MakeInc.def`
+
+```
+MACHINE_FLAGS_ARM64_MSM8916 = -DARM64_BOARD_CONFIG_MSM8916 -mcpu=generic
 ```
 
-Or invoke `make` directly within the XNU directory:
+Build via the host repository (preferred — it sets the SDK and toolchain):
+
+```bash
+tools/build-xnu-msm8916.sh
+```
+
+or directly:
+
 ```bash
 make SDKROOT=macosx.internal \
      ARCH_CONFIGS=ARM64 \
      KERNEL_CONFIGS=DEVELOPMENT \
-     MACHINE_CONFIGS=MSM8994
+     MACHINE_CONFIGS=MSM8916
 ```
 
-The compiled kernel binary is produced at:
-```text
-BUILD/obj/DEVELOPMENT_ARM64_MSM8994/kernel.development.msm8994
+Output:
+
+```
+BUILD/obj/DEVELOPMENT_ARM64_MSM8916/kernel.development.msm8916
 ```
 
----
+`cpus=2`, not 4: the `qcom,arm-cortex-acc` release works for core 1, but core 2
+stalls CPU 0 inside the ACC block and burns the whole boot. Two cores is the
+largest configuration currently known to boot, and it keeps the dualq scheduler
+healthy.
 
-## Required Boot Arguments & Command Line Options
+## Kernel directory structure
 
-When booting XNU on the OnePlus 2 via fastboot (`fastboot boot out/xnu-boot.img`), the following boot arguments are required or recommended for stability, display fidelity, and user interactivity:
+```
+bsd/dev/op2_emmc.c                  Qualcomm SDHCI eMMC block device
+bsd/op2_hfs/                        HFS+ driver and macOS 10.14 shims
+bsd/dev/op2_rpm.c                   RPM (SMD) client — LEGACY path, MSM8994
+iokit/Kernel/arm/
+  OP2GPU8916.cpp / .h               Adreno 306 KMD          ← this device
+  OP2GPU8916Ucode.h                 a300_pm4 / a300_pfp microcode
+  OP2Framebuffer.cpp                MDSS scanout, AGXAccelerator class
+  OP2Surface.cpp                    client surface tracking, downsampler
+  OP2AGX.cpp / .h                   AGX user client (contract measurement)
+  OP2GPU.cpp / .h                   Adreno 430 driver — LEGACY, MSM8994
+  OP2CPU.cpp                        SMP nub and secondary core lifecycle
+  OP2Digitizer.cpp                  Synaptics touch + consumer HID
+  OP2Battery.cpp                    PMIC fuel gauge / IOPMPowerSource
+  OP2I2C.cpp                        BLSP I²C
+  OP2InterruptController.cpp        GICv2
+  OP2PlatformExpert.cpp             platform expert, device-tree matching
+osfmk/arm64/start.s                 early AArch64 entry, MMU, CPU1 entry
+osfmk/arm/arm_init.c                arch init, 4 KB translation tables
+osfmk/arm64/sleh.c                  exception vectors, timer dispatch
+osfmk/arm64/op2_snapshot.c          pre-reset daemon/dyld state capture
+pexpert/pexpert/arm64/MSM8916.h     this device's register maps
+pexpert/pexpert/arm64/MSM8994.h     LEGACY, not this device
+```
 
-| Boot Argument | Default | Critical? | Description & Rationale |
-| :--- | :--- | :--- | :--- |
-| `op2fb_hwscale=0` | `0` | **REQUIRED** | **Bypasses Qualcomm QSEED hardware scaler.** Downscaling from Retina 1242×2208 to native 1080×1920 is handled directly by XNU's fixed-point SIMD bilinear downsampler into carveout slot 0 (`0x03400000`). Disabling hardware scaling prevents Qualcomm MDSS MDP5 AXI bus underflows and SMMU faults. |
-| `op2fb_client_ui=1` | `1` | **REQUIRED** | Enables client UI fallback compositing. When the GPU render server target is blank or half-black (e.g. status bar only), XNU scans out the fullest rasterized client surface (such as SpringBoard or active apps) instead of a black frame. |
-| `metal=3` | `3` | **REQUIRED** | Enables Level 3 Metal GPU acceleration via `OP2Metal` and the Adreno 430 Mesa freedreno driver for backboardd, SpringBoard, and userland applications. |
-| `op2_autoinput=0` | `0` | **REQUIRED** | Hands-on physical touch mode: synthetic micro-events are disabled completely so that all touch events on the Synaptics panel go directly to iOS UIKit views and dock icons without interference. |
-| `op2fb_keepon=1` | `1` | **REQUIRED** | Keeps the physical display panel and MDSS backlight awake at all times, preventing screen sleep during interactive testing. |
-| `op2_deadline=7200` | `7200` | **REQUIRED** | Watchdog safety deadline timer in seconds (e.g., 7200 for 2 hours, 1800 for 30 minutes). Automatically synchronizes filesystems and performs a clean hardware reset to TWRP recovery upon expiration, preventing battery drain or hard locks. |
-| `rd=emmcroot0` | `emmcroot0` | **REQUIRED** | Directs XNU root filesystem mounting to the Qualcomm SDHCI eMMC block driver (`/dev/emmcroot0`). |
-| `emmcroot=userdata` | `userdata` | **REQUIRED** | Selects the internal eMMC `userdata` partition as the HFS+ root filesystem. |
-| `rootrw=1 emmcrw=1` | `1` | **REQUIRED** | Enables read-write access to eMMC storage and mounts the root filesystem read-write. |
-| `cs_enforcement_disable=1` | `1` | **REQUIRED** | Disables Darwin code signing enforcement, allowing custom userland utilities, injected dylibs, and shims to execute. |
-| `launchd_unsecure_cache=1` | `1` | **REQUIRED** | Allows iOS 12 launchd to load patched daemons and custom launch services without security cache rejection. |
-| `cpus=4` | `4` | **REQUIRED** | Boots all 4 Cortex-A53 cores on the power-efficient cluster via SCM mailbox bootstrap. |
-| `-v` | N/A | Optional | Enables verbose kernel console output. |
-| `keepsyms=1` | `1` | Optional | Preserves kernel symbol table in RAM for debugging backtraces. |
-| `op2_userlog=0` | `0` | Optional | Suppresses noisy userland log spam from wrapping the ramoops ring buffer. |
+## Boot arguments
 
----
+Defaults that matter, from `out/cmdline-good.txt` in the host repository:
 
-## Directory Organization
+| argument | meaning |
+|---|---|
+| `rd=emmcroot0 emmcroot=system emmcrw=1` | HFS+ root on the eMMC `system` partition, read-write |
+| `cpus=2` | two Cortex-A53 cores; the largest configuration known to boot |
+| `cs_enforcement_disable=1` | lets the port's own daemons run |
+| `launchd_unsecure_cache=1` | lets iOS 12 `launchd` load patched services |
+| `op2fb_scanout=1 op2fb_client_ui=1` | client surface compositing to scanout |
+| `op2fb_keepon=1` | keep the panel awake during testing |
+| `op2_gpu=…` | GPU enable mask |
+| `op2gt=1` | **arms the GPU band** — without it no band draw runs and every string check still passes |
+| `op2_deadline=N` | hang detector: no console output and no eMMC reads for N seconds |
+| `op2_maxboot=N` | unconditional wall-clock cap, then reset |
 
-* `bsd/dev/op2_emmc.c` — Qualcomm SDHCI eMMC 5.0 block device driver.
-* `bsd/op2_hfs/` — Apple HFS+ filesystem driver and macOS 10.14 shims.
-* `iokit/Kernel/arm/OP2CPU.cpp` — SMP CPU nub and secondary core lifecycle management.
-* `iokit/Kernel/arm/OP2Framebuffer.cpp` — Qualcomm MDSS MDP5 framebuffer and `AppleCLCD` pipeline.
-* `iokit/Kernel/arm/OP2Surface.cpp` — Dynamic surface tracking and 1242×2208 downsampling engine.
-* `iokit/Kernel/arm/OP2Digitizer.cpp` — Synaptics touch and `OP2Buttons` Consumer HID service.
-* `iokit/Kernel/arm/OP2Battery.cpp` — Qualcomm PMI8994 SPMI battery fuel-gauge and `IOPMPowerSource` driver.
-* `iokit/Kernel/arm/OP2I2C.cpp` — Qualcomm BLSP I2C bus driver.
-* `iokit/Kernel/arm/OP2GPU.cpp`, `OP2GPU.h` — Adreno 430 driver and its msm-DRM user client.
-* `bsd/dev/op2_rpm.c` — RPM (SMD) client: power rails and RPM-owned clocks.
-* `iokit/Kernel/arm/OP2InterruptController.cpp` — ARM GICv2 interrupt controller driver.
-* `iokit/Kernel/arm/OP2PlatformExpert.cpp` — `N56AP` device tree matching and early bootstrap.
-* `osfmk/arm64/start.s` — Early ARM64 entry vector, MMU bootstrap, and CPU 1 secondary entry.
-* `osfmk/arm/arm_init.c` — Architecture initialization and 4KB translation table setup.
-* `osfmk/arm64/op2_snapshot.c` — Pre-reset daemon thread state and dyld snapshot capture.
-* `osfmk/arm64/sleh.c` — ARM64 exception vectors, GICv2 timer dispatch, and user state capture.
-* `pexpert/pexpert/arm64/MSM8994.h` — Register maps for MSM8994 GIC, timer, SDCC, and TLMM.
+`op2_deadline` and `op2_maxboot` are the only watchdog that works on this
+device. There is **no usable TWRP**; recovery is a software deadline plus asking
+the operator to power-cycle.
 
----
+## Known limitations
+
+- **No GPU wallpaper or animation.** The UI is composited by the CPU.
+- **No per-fragment varying.** `ldlv` wedges the SP; reproducible since the first
+  varying experiments.
+- **No Metal application support.** Contract decoded, implementation absent.
+- **Console can go silent on long boots** with no panic while the display keeps
+  running — the kernel is alive. A short capture is not automatically a fault.
+- **`lsd` / `logd` / `mstreamd` SIGSEGV** at a rising rate, which truncates some
+  boots. Re-run before concluding a regression.
+- **Legacy MSM8994 code is present and unmaintained.** `OP2GPU.cpp`,
+  `OP2GPU.h`, `pexpert/.../MSM8994.h` and the RPM path describe hardware this
+  device does not have. They are preserved deliberately, not by accident.
+- **Single GPU context.** A second pipe/context is not available; it is not
+  required for the wallpaper, but it is not there.
+- **`setFragmentTexture:atIndex:` is a zero stub**, so client textures arrive by
+  another route.
+
+## Documentation
+
+The evidence for every GPU claim lives in the host repository:
+
+- `docs/08-gpu-plan.md` — the GPU roadmap and current status.
+- `docs/11-metal-plugin-contract.md` — the forensic log; §7 is the evidence
+  index, and it keeps failed experiments rather than deleting them.
+- `docs/00-device-analysis.md` — hardware constants.
+
+If a comment in this tree and a measurement in those documents disagree, **the
+measurement wins**, and the comment is a bug.
 
 ## License
 
-This project is licensed under the terms of the **Apple Public Source License (APSL 2.0)**. See the `LICENSE` file for full terms and conditions.
+Apple Public Source License (APSL 2.0). See `LICENSE`.

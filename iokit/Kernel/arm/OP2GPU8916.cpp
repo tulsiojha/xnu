@@ -13059,8 +13059,77 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * is untouched, so a boot that differs from b634 differs in
 		 * this bit and in the program, and in nothing else.
 		 */
+		/*
+		 * b675 -- COORD_MASK, VARIED ON THE BAND'S OWN STREAM.
+		 *
+		 * WHY THIS IS THE NEXT EXPERIMENT AND NOT ANOTHER REGISTER PROBE.
+		 *
+		 * b674 measured r1.x, r2.x and r3.x directly -- no sampler, no
+		 * floor -- and found r1 = r2 = 0 with r3 a CONSTANT near 623.
+		 * b639 had already solved r0 ~= 1.0 from two independent UV
+		 * scales. So the fragment coordinate is in NO probed GPR, and
+		 * that is a different kind of negative from "r0 does not vary":
+		 * it stops being a question about which register the shader
+		 * reads and becomes a question about whether the coordinate is
+		 * PRODUCED at all.
+		 *
+		 * The driver has exactly one lever over that production, and it
+		 * has never been varied while the executing program was known to
+		 * be the intended one. b635 set COORD_MASK and witnessed the bit
+		 * reaching the ring; b642 widened it to X|Y|Z|W. But every boot
+		 * that has ever run has had the mask ON, so "COORD_MASK is the
+		 * enable and the coordinate lands elsewhere" and "COORD_MASK is
+		 * inert on a306 and nothing was ever going to arrive" are the
+		 * same observation. Both are consistent with all 40-odd boots.
+		 *
+		 * WHAT THIS BOOT DOES. It alternates the mask across the band's
+		 * own draws -- even band draws keep X|Y|Z|W, odd band draws
+		 * clear all four bits. ONE VARIABLE, and an INTERNAL CONTROL:
+		 * both groups are in the same capture, on the same program
+		 * (fo6, untouched from b674), same geometry, same everything
+		 * else. Arm and sweep draws are left at the full mask, so
+		 * nothing outside the band changes.
+		 *
+		 * WHAT EACH OUTCOME MEANS, WRITTEN BEFORE THE FLASH:
+		 *
+		 *   the two groups produce DIFFERENT dwords
+		 *       COORD_MASK is honoured and reaches the coordinate path.
+		 *       The fault is downstream of it -- routing, or the
+		 *       register the rasteriser writes. The next experiment is
+		 *       a wider register scan, not another mask value.
+		 *
+		 *   the two groups are IDENTICAL
+		 *       COORD_MASK has no observable effect through this
+		 *       instrument. That does NOT prove the bit is inert -- it
+		 *       proves it does not reach the registers fo6 reads. It
+		 *       does mean "turn COORD_MASK on" has never been evidence
+		 *       of anything, and that the enable must be found
+		 *       elsewhere (HLSQ, PA/SU setup, or the a306 divergence
+		 *       from fd3).
+		 *
+		 * THE INSTRUMENT IS UNCHANGED ON PURPOSE. fo6 still reports
+		 * r1.x/r2.x/r3.x with A = 0x40, so the b674 reading is
+		 * reproducible in the same boot and the two boots stay
+		 * comparable. Changing the program as well would make this two
+		 * variables and neither answer clean.
+		 */
+		static uint32_t coordMaskN;   /* b675: band draws seen */
+		uint32_t coordBits = A306_RBRC_COORD_XYZW;
+
+		if (gOP2M3BandW != 0U) {
+			const bool clearMask = ((coordMaskN++ & 1U) != 0U);
+
+			coordBits = clearMask ? 0U : A306_RBRC_COORD_XYZW;
+			IOLog("OP2 GPU8916 F4b-2b: b675 MASKTOGGLE band draw %u "
+			    "COORD_MASK %s (0x%x) -- even draws keep X|Y|Z|W, "
+			    "odd draws clear all four; the two groups are the "
+			    "same program on the same geometry, so a difference "
+			    "in the histograms is the mask and nothing else\n",
+			    (unsigned)coordMaskN, clearMask ? "CLEARED" : "SET",
+			    (unsigned)coordBits);
+		}
 		const uint32_t rbrc = (((gOP2C3Geom->w >> 5) & 0xffU) << 4) |
-		    A306_RBRC_COORD_XYZW;
+		    coordBits;
 		/*
 		 * b635 -- AND THE ENABLE IS WITNESSED, BECAUSE A BIT EMITS NO
 		 * STRING.
