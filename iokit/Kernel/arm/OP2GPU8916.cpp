@@ -24016,6 +24016,22 @@ static const uint32_t kOp2DiagMarkers[] = {
 	0x80U,   /* fo9  -- r10,r11,r12 (in the table, unselected) */
 	0x90U,   /* fo10 -- r1,r3,r2    (in the table, unselected) */
 	0xA0U,   /* fo11 -- r1,r3,r1, the same-draw discriminator */
+	/*
+	 * b679 DEFECT, FOUND BY READING THE CAPTURE AGAINST THIS TABLE.
+	 *
+	 * fo12 was added to the program table with marker 0xb0 and this table was
+	 * not updated with it, so `op2_diag_marker(0xb000ff00)` returned false and
+	 * the histogram gate below (draw ordinal < 10, client quad, or a
+	 * registered marker) never let fo12's box through after the first ten
+	 * draws. The discriminator was measured in ONE of its three draws, and the
+	 * capture looks like "the measurement is missing" rather than "the marker
+	 * was never registered" -- the two are indistinguishable from the log.
+	 *
+	 * A program added to the table and not added here is a measurement that
+	 * silently stops being taken. Every marker in kOp2FsProgs must appear in
+	 * this list; `tools/ir3.py check` now holds the two tables to each other.
+	 */
+	0xB0U,   /* fo12 -- r1,r3,r1 through cat1 mov.f32f32      */
 };
 
 static bool
@@ -25110,7 +25126,30 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 			if (k < hn) {
 				hc[k]++;
 			} else if (hn < 4U) {
-				hv[hn] = meas[b];
+				/*
+				 * b679 DEFECT -- THE VALUE THAT IS PRINTED MUST BE THE
+				 * VALUE THAT WAS COUNTED.
+				 *
+				 * This read `hv[hn] = meas[b]`, i.e. it stored the b-th
+				 * dword of the RAW READBACK while the comparison above
+				 * (`hv[k] == gOP2DrawBox[b]`) and the count below both
+				 * use the COMPACTED box. `meas` is strided at the
+				 * surface pitch, so for b >= box it is a pixel outside
+				 * the measurement window -- a different dword at a
+				 * different address. The printed value and the printed
+				 * count were therefore about two different populations,
+				 * and the b679 capture shows the fingerprint: three of
+				 * the four slots printed the SAME dword with a count of
+				 * 1 each, because those slots were filled from `meas`
+				 * rather than from the box they were counted in.
+				 *
+				 * The modal value survived by luck (b == 0 coincides)
+				 * and the second value was discovered through an
+				 * out-of-window pixel, so the counts were right and the
+				 * identities were not. A measurement of the writer is
+				 * not one of the reader.
+				 */
+				hv[hn] = gOP2DrawBox[b];
 				hc[hn] = 1U;
 				hn++;
 			} else {
