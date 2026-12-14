@@ -25235,19 +25235,24 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 			 * ramp gives six values that differ along each row; a bimodal
 			 * pattern gives the same value at all three columns.
 			 */
-			uint32_t c0 = 0U, cm = 0U, c1 = 0U, d0 = 0U, dm = 0U, d1 = 0U;
-
-			if (box >= 2U) {
-				const uint32_t mb = box / 2U;
-				const uint32_t lb = box - 1U;
-
-				c0 = gOP2DrawBox[0];
-				cm = gOP2DrawBox[mb];
-				c1 = gOP2DrawBox[lb];
-				d0 = gOP2DrawBox[(uint64_t)mb * box];
-				dm = gOP2DrawBox[(uint64_t)mb * box + mb];
-				d1 = gOP2DrawBox[(uint64_t)mb * box + lb];
-			}
+			/*
+			 * b680 -- THE SIX SAMPLES ARE GONE, AND THE BBOX REPLACES
+			 * THEM.
+			 *
+			 * b626 took three columns of row 0 and three of the middle
+			 * row to tell a ramp from a bimodal pattern. That was the
+			 * best a 426-character line could carry, and it could only
+			 * ever see six of the 4096 fragments. The per-slot bounding
+			 * box says more about the same population -- it covers
+			 * every fragment that carries a value and gives its extent
+			 * -- for the same 106 characters, and it survives the
+			 * console's 255-character message limit because it is on
+			 * its own line.
+			 *
+			 * Nothing reads r0/cm/c1/dm any more; computing them would
+			 * be a measurement with no reader, which this project has
+			 * already paid for twice.
+			 */
 			/*
 			 * b678 -- AND THE RECORD IDENTIFIES ITSELF.
 			 *
@@ -25260,20 +25265,51 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 			 * the two is a detectable attribution fault rather than a
 			 * silent one.
 			 */
+			/*
+			 * b680 DEFECT, FOUND BY READING THE b680 CAPTURE.
+			 *
+			 * THE CONSOLE TRUNCATES A MESSAGE THAT DOES NOT FIT ITS
+			 * BUFFER. osfmk/console/serial_protos.h sets
+			 * SERIAL_CONS_BUF_SIZE to 256 and console_printbuf_putc()
+			 * drops every character past it, with no marker and no
+			 * newline: the line simply stops and the next IOLog
+			 * continues on the same line. Measured on the b680 boot:
+			 * the histogram line arrives 426 characters long and ends
+			 * mid-word at `tgt 0xb0785000 m`, and the bbox field -- the
+			 * whole measurement -- was gone.
+			 *
+			 * It was already losing its tail before b680. The line has
+			 * been ~426 characters since b626, so `mark 1` and the six
+			 * r0/rm samples have never reached a log; the verdicts
+			 * parsed around the loss because they only needed `tgt`.
+			 * Adding 106 more characters made a silent truncation into
+			 * a missing measurement.
+			 *
+			 * So the record is split, and the six r0/rm samples are
+			 * dropped: they were b626's three columns of the population
+			 * and the bbox below is a strictly stronger statement about
+			 * the same population. Both messages are under 200
+			 * characters, which is inside the 255 a message can hold.
+			 */
 			IOLog("OP2 GPU8916 F4b: %s histogram: %u distinct in %u "
-			    "changed dwords -- 0x%08x x%u 0x%08x x%u 0x%08x x%u "
-			    "0x%08x x%u other %u r0 0x%08x 0x%08x 0x%08x rm "
-			    "0x%08x 0x%08x 0x%08x seq %u box %u stride %u tgt "
-			    "0x%08x mark %u bbox "
-			    "0x%08x/%u/r%u-%u/c%u-%u 0x%08x/%u/r%u-%u/c%u-%u "
-			    "0x%08x/%u/r%u-%u/c%u-%u 0x%08x/%u/r%u-%u/c%u-%u\n",
+			    "changed -- 0x%08x x%u 0x%08x x%u 0x%08x x%u "
+			    "0x%08x x%u other %u seq %u box %u tgt 0x%08x "
+			    "mark %u\n",
 			    what, hn, seen,
 			    hv[0], hc[0], hv[1], hc[1], hv[2], hc[2],
 			    hv[3], hc[3], ho,
-			    c0, cm, c1, d0, dm, d1,
 			    (unsigned)(gOP2DrawSeen - 1U), (unsigned)box,
-			    (unsigned)gOP2DrawStride, (unsigned)tgtPhys,
-			    (unsigned)mark,
+			    (unsigned)tgtPhys, (unsigned)mark);
+			/*
+			 * WHERE, on its own line, keyed by the same sequence
+			 * number. Four `dword/count/rA-B/cC-D` groups, one per
+			 * slot, in the compacted row-major grid the box is
+			 * indexed in.
+			 */
+			IOLog("OP2 GPU8916 F4b: %s bbox seq %u -- "
+			    "0x%08x/%u/r%u-%u/c%u-%u 0x%08x/%u/r%u-%u/c%u-%u "
+			    "0x%08x/%u/r%u-%u/c%u-%u 0x%08x/%u/r%u-%u/c%u-%u\n",
+			    what, (unsigned)(gOP2DrawSeen - 1U),
 			    hv[0], hc[0], hr0[0], hr1[0], hcl0[0], hcl1[0],
 			    hv[1], hc[1], hr0[1], hr1[1], hcl0[1], hcl1[1],
 			    hv[2], hc[2], hr0[2], hr1[2], hcl0[2], hcl1[2],
