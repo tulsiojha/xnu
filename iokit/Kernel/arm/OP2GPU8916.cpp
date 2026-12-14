@@ -25103,6 +25103,24 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 	 */
 	{
 		uint32_t hv[4] = { 0U, 0U, 0U, 0U }, hc[4] = { 0U, 0U, 0U, 0U };
+		/*
+		 * b680 -- A COUNT IS NOT A SHAPE.
+		 *
+		 * b679's line says 163 of 4096 fragments carry a second value and
+		 * says nothing about where they are. Row band, column band,
+		 * diagonal and scatter are four different answers to "what is this
+		 * value", and the count cannot tell them apart. So each slot also
+		 * carries the bounding box of the fragments that produced it, in
+		 * the same compacted row-major grid the box itself is indexed in.
+		 *
+		 * A bounding box is a weaker statement than a map and it is chosen
+		 * deliberately: 4 boxes of 4 numbers is 16 numbers on a line that
+		 * already carries 30, while a 64x64 map is 4096 and would not fit
+		 * in a log. It answers "is it a row, a column, a diagonal or
+		 * everywhere" and nothing finer.
+		 */
+		uint32_t hr0[4] = { 0U, 0U, 0U, 0U }, hr1[4] = { 0U, 0U, 0U, 0U };
+		uint32_t hcl0[4] = { 0U, 0U, 0U, 0U }, hcl1[4] = { 0U, 0U, 0U, 0U };
 		uint32_t hn = 0U, ho = 0U, k, b, seen = 0U, mark = 0U;
 
 		/*
@@ -25114,6 +25132,8 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 		 * dwords; that is what `changed` already counts.
 		 */
 		for (b = 0; b < region; b++) {
+			const uint32_t rw = b / box, cl = b % box;
+
 			if (gOP2DrawBox[b] == gOP2DrawBefore[b]) {
 				continue;
 			}
@@ -25125,6 +25145,10 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 			}
 			if (k < hn) {
 				hc[k]++;
+				if (rw < hr0[k]) { hr0[k] = rw; }
+				if (rw > hr1[k]) { hr1[k] = rw; }
+				if (cl < hcl0[k]) { hcl0[k] = cl; }
+				if (cl > hcl1[k]) { hcl1[k] = cl; }
 			} else if (hn < 4U) {
 				/*
 				 * b679 DEFECT -- THE VALUE THAT IS PRINTED MUST BE THE
@@ -25151,6 +25175,8 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 				 */
 				hv[hn] = gOP2DrawBox[b];
 				hc[hn] = 1U;
+				hr0[hn] = hr1[hn] = rw;
+				hcl0[hn] = hcl1[hn] = cl;
 				hn++;
 			} else {
 				ho++;
@@ -25238,14 +25264,20 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 			    "changed dwords -- 0x%08x x%u 0x%08x x%u 0x%08x x%u "
 			    "0x%08x x%u other %u r0 0x%08x 0x%08x 0x%08x rm "
 			    "0x%08x 0x%08x 0x%08x seq %u box %u stride %u tgt "
-			    "0x%08x mark %u\n",
+			    "0x%08x mark %u bbox "
+			    "0x%08x/%u/r%u-%u/c%u-%u 0x%08x/%u/r%u-%u/c%u-%u "
+			    "0x%08x/%u/r%u-%u/c%u-%u 0x%08x/%u/r%u-%u/c%u-%u\n",
 			    what, hn, seen,
 			    hv[0], hc[0], hv[1], hc[1], hv[2], hc[2],
 			    hv[3], hc[3], ho,
 			    c0, cm, c1, d0, dm, d1,
 			    (unsigned)(gOP2DrawSeen - 1U), (unsigned)box,
 			    (unsigned)gOP2DrawStride, (unsigned)tgtPhys,
-			    (unsigned)mark);
+			    (unsigned)mark,
+			    hv[0], hc[0], hr0[0], hr1[0], hcl0[0], hcl1[0],
+			    hv[1], hc[1], hr0[1], hr1[1], hcl0[1], hcl1[1],
+			    hv[2], hc[2], hr0[2], hr1[2], hcl0[2], hcl1[2],
+			    hv[3], hc[3], hr0[3], hr1[3], hcl0[3], hcl1[3]);
 		}
 	}
 	/*
@@ -26859,49 +26891,64 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * captures are the record of why this cycle changed.
 	 */
 	/*
-	 * b679 -- fo12 AND fo11 ALTERNATE, AND fo6 IS KEPT.
+	 * b680 -- THE b678 CYCLE, RESTORED EXACTLY, AND ONE NEW MEASUREMENT.
 	 *
-	 * The cycle is chosen for what it can settle, not for coverage of the
-	 * table. b678 closed the cat2 question (the regid is ignored there) and
-	 * made fo7/fo8 uninteresting -- they read r4-r9 through the same ignored
-	 * field, so they describe slot order like everything else. What is worth
-	 * draws now is the PAIR:
+	 * b679 changed two things at once: it added fo12 to the cycle AND it
+	 * reordered the cycle to `fo12/fo11/fo6/fo11`. Every program's position in
+	 * the sweep moved, and with it the arm each draw sees. The capture then
+	 * showed something no b678 box had shown -- `4 distinct` instead of
+	 * `1 distinct`, with 163 of 4096 fragments at a value of 1242 or more --
+	 * and there is no way to say whether that is the cat1 program, the cycle
+	 * order, or something that was always there.
 	 *
-	 *   fo12  0xb0  cat1 mov, r1,r3,r1  -- the question
-	 *   fo11  0xa0  cat2 mul, r1,r3,r1  -- the control, SAME fields
-	 *   fo6   0x40  cat2 mul, r1,r2,r3  -- continuity with b674-b678
+	 * So the cycle goes back to b678's, entry for entry:
 	 *
-	 * fo12 appears twice in the four-slot cycle, so ten band draws give it
-	 * five and fo11 five, alternating. That is deliberate and it is why the
-	 * array has a repeated entry: the question and its control get equal
-	 * weight, and every fo12 draw is preceded by an fo11 draw whose dword
-	 * says what the cat2 path did immediately before it. fo6 gets the two
-	 * remaining draws and keeps this boot comparable with the last four.
+	 *   fo6  0x40  cat2 mul, r1,r2,r3
+	 *   fo7  0x60  cat2 mul, r4,r5,r6
+	 *   fo8  0x70  cat2 mul, r7,r8,r9
+	 *   fo11 0xa0  cat2 mul, r1,r3,r1
 	 *
-	 * fo7/fo8/fo9/fo10 stay in the table unselected. Their captures are the
-	 * record of why the cycle changed; nothing selects them this boot.
+	 * same programs, same words, same order as the two boots whose boxes were
+	 * flat. fo12 stays in the table unselected: this boot is not about it, and
+	 * a program that runs is a program whose arm moves.
+	 *
+	 * THE ONE NEW MEASUREMENT is WHERE the differing dwords are. b679's
+	 * histogram says 163 fragments carry a different value; it cannot say
+	 * whether they form a row, a column, a diagonal or a scatter, and that
+	 * shape is the whole difference between "the value depends on y" and "the
+	 * value depends on the draw". The histogram now prints, per slot, the
+	 * bounding box of the fragments that carry it.
+	 *
+	 * THE PREDICTION, WRITTEN BEFORE THE FLASH:
+	 *
+	 *   if the bimodality came from the cycle/arm, every box is `1 distinct`
+	 *   again and there is no second slot to place -- the value is a property
+	 *   of the draw, not of the fragment, and §7.226 stands unchanged;
+	 *
+	 *   if it persists with b678's cycle, it was always there and the `163` is
+	 *   a real region -- and its bounding box names which coordinate it is.
+	 *
+	 * Both outcomes are results. Neither can be reached by re-reading b679.
 	 */
 	{
 		static uint32_t scanN;
 		static const uint32_t scanProg[4] = {
-			A306_BAND_PROG_CAT1,     A306_BAND_PROG_DISC,
-			A306_BAND_PROG_REGSCANA, A306_BAND_PROG_DISC
+			A306_BAND_PROG_REGSCANA, A306_BAND_PROG_SCAN456,
+			A306_BAND_PROG_SCAN789,  A306_BAND_PROG_DISC
 		};
 
 		gOP2BandProg = scanProg[scanN++ & 3U];
 
 		/*
 		 * The image identifies itself. Without this line the capture is
-		 * indistinguishable from a b678 boot, and b678's own runner
-		 * refused exactly that ambiguity.
+		 * indistinguishable from a b678 or a b679 boot, and b678's own
+		 * runner refused exactly that ambiguity.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b679 CAT1 SRC -- fo12/fo11/"
-			    "fo6/fo11 cycle, markers 0xb0/0xa0/0x40; fo12 reads "
-			    "r1,r3,r1 with cat1 mov.f32f32 (src form bits "
-			    "53:54=00) where fo11 uses cat2 mul (multisrc at "
-			    "0:15); same B==R equality, so the two boots are "
-			    "comparable\n");
+			IOLog("OP2 GPU8916 F4b-2b: b680 BOX SHAPE -- fo6/fo7/fo8/"
+			    "fo11 cycle, b678's order restored; the histogram now "
+			    "prints the BOUNDING BOX of every distinct dword, so "
+			    "a second value has a place and not only a count\n");
 		}
 	}
 	/*
