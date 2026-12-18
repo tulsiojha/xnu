@@ -7184,7 +7184,7 @@ static uint32_t gOP2C3Verts;
  *
  * Band-only: gated on `gOP2FsArm == 0` and a band requested at both sites.
  */
-static uint32_t gOP2B676 = 0U;   /* b677: OFF -- it answered its question */
+static uint32_t gOP2B676 = 1U;   /* b683: ON again -- the transform + IJ pair */
 /*
  * b675's COORD_MASK toggle, likewise OFF and on its OWN flag.
  *
@@ -12311,7 +12311,28 @@ static uint32_t gOP2ClipWitness;
  */
 #define A306_D4_CLIP_COORD_B682 0x01bb1000U
 #define A306_HLSQ3_B682         0x3f3f3f3fU
+/*
+ * b683 -- b681's IJ pair WITH b676's viewport transform turned back on for
+ * the band (gOP2B676 = 1: real viewport, NDC vertices, bits 20/21 clear).
+ *
+ * b682 proved the enable bit alone zeroes the third slot (0.00, flat) with
+ * the bypass ON. b676 proved the transform alone (IJ off) leaves the centre
+ * (centre_survives). The pair has never run together: with VP_XFORM_DISABLE
+ * and PERSP_DIVISION_DISABLE set the rasteriser has no window transform to
+ * run, and the interpolated position is 0.
+ *
+ *   clip   0x018b1000 = A306_D4_CLIP_COORD_B676 (0x018b0000) | bit 12
+ *   hlsq3  0x3f3f3f04 = b681's IJPERSPCENTERREGID = regid(1,0) = r1.x
+ *
+ * PREDICTION (before the flash): if the interpolated position is computed
+ * through the transform, the third slot stops being flat -- it ramps with
+ * the column (R = x/1242 over the 64-px window) -> pass_ij_ramp. If it is
+ * still flat 0x00 the transform is not the missing piece either.
+ */
+#define A306_D4_CLIP_COORD_B683 0x018b1000U
+#define A306_HLSQ3_B683         0x3f3f3f04U
 static uint32_t gOP2B682 = 1U;
+static uint32_t gOP2B683 = 1U;
 /*
  * b681's two values, kept as the record b682 separates against. They are
  * not written by b682's band; tools/ir3.py verify-ij checks them (and the
@@ -12341,6 +12362,19 @@ static uint32_t
 op2_b682_hlsq3(void)
 {
 	return op2_b682_band() ? A306_HLSQ3_B682 : A306_HLSQ3;
+}
+
+static bool
+op2_b683_band(void)
+{
+	return gOP2B683 != 0U && gOP2FsArm == 0U &&
+	    gOP2M3BandW != 0U && gOP2M3BandH != 0U;
+}
+
+static uint32_t
+op2_b683_hlsq3(void)
+{
+	return op2_b683_band() ? A306_HLSQ3_B683 : A306_HLSQ3;
 }
 #define A306_D4_ONE_F           0x3f800000U   /* 1.0f */
 #define A306_D4_ZERO_F          0x00000000U   /* 0.0f */
@@ -13359,25 +13393,16 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * predicate, so the two halves of one mechanism are always in
 		 * the same draw.
 		 */
-		if (op2_b682_band()) {
-			clip = A306_D4_CLIP_COORD_B682;
-			/*
-			 * b682 -- the witness on EVERY band draw (b681's fix):
-			 * the ramoops ring keeps only the last ~260 KB of a
-			 * boot, so a once-per-boot line falls outside it.
-			 * It prints the two values the stream writes, so the
-			 * capture proves which build's pair it carries.
-			 */
-			IOLog("OP2 GPU8916 F4b-2d: b682 IJ CLIP ONLY band "
+		if (op2_b683_band()) {
+			clip = A306_D4_CLIP_COORD_B683;
+			IOLog("OP2 GPU8916 F4b-2d: b683 TRANSFORM+IJ band "
 			    "%ux%u clip 0x%08x hlsq3 0x%08x -- "
-			    "IJ_PERSP_CENTER kept, HLSQ_CONTROL_3 back to "
-			    "0x3f3f3f3f (no IJ destination); third slot "
-			    "R 0x40 = regid was the actor, 0x00 = the "
-			    "enable bit alone\n",
+			    "b676 viewport transform ON with b681's IJ pair; "
+			    "third slot must ramp with the column\n",
 			    (unsigned)gOP2M3BandW,
 			    (unsigned)gOP2M3BandH,
 			    (unsigned)clip,
-			    (unsigned)op2_b682_hlsq3());
+			    (unsigned)op2_b683_hlsq3());
 		}
 
 		/*
@@ -15646,7 +15671,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 */
 	{
 		const uint32_t v[4] = {
-			A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, op2_b682_hlsq3()
+			A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, op2_b683_hlsq3()
 		};
 
 		w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
@@ -27079,11 +27104,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * runner refused exactly that ambiguity.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b682 IJ CLIP ONLY -- "
-			    "fo6/fo7/fo8/fo11 cycle; b681's IJ_PERSP_CENTER "
-			    "kept and its HLSQ_CONTROL_3 regid reverted to "
-			    "0x3f3f3f3f; the histogram prints the BOUNDING "
-			    "BOX of every distinct dword\n");
+			IOLog("OP2 GPU8916 F4b-2b: b683 TRANSFORM+IJ -- "
+			    "fo6/fo7/fo8/fo11 cycle; b676's viewport "
+			    "transform back ON with b681's IJ pair; the "
+			    "histogram prints the BOUNDING BOX of every "
+			    "distinct dword\n");
 		}
 	}
 	/*
