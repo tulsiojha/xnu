@@ -12307,7 +12307,6 @@ static uint32_t gOP2ClipWitness;
 #define A306_D4_CLIP_COORD_B681 0x01bb1000U
 #define A306_HLSQ3_B681         0x3f3f3f04U
 static uint32_t gOP2B681 = 1U;
-static uint32_t gOP2B681Said;
 
 /*
  * One predicate, two sites: the clip bit and the HLSQ_CONTROL_3 regid are
@@ -13349,16 +13348,26 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 */
 		if (op2_b681_band()) {
 			clip = A306_D4_CLIP_COORD_B681;
-			if (gOP2B681Said++ == 0U) {
-				IOLog("OP2 GPU8916 F4b-2d: b681 IJ PERSP band "
-				    "%ux%u clip 0x%08x hlsq3 0x%08x -- "
-				    "IJ_PERSP_CENTER, IJPERSPCENTERREGID=r1.x; "
-				    "fo6 B=r1.x/1242 must ramp\n",
-				    (unsigned)gOP2M3BandW,
-				    (unsigned)gOP2M3BandH,
-				    (unsigned)clip,
-				    (unsigned)op2_b681_hlsq3());
-			}
+			/*
+			 * b681 FIX, FROM THE FIRST BOOT'S CAPTURE.
+			 *
+			 * Printed once per boot, this line fell outside the
+			 * ring's retained window: the ramoops ring keeps only
+			 * the last ~260 KB of a 300 s boot, and the first band
+			 * draw was older than that. The capture's ring dump
+			 * then carried 8 band boxes and NO identity line, and
+			 * the verdict had to refuse a capture that was real.
+			 * Every band draw now carries the line, so the ring
+			 * dump identifies its own image.
+			 */
+			IOLog("OP2 GPU8916 F4b-2d: b681 IJ PERSP band "
+			    "%ux%u clip 0x%08x hlsq3 0x%08x -- "
+			    "IJ_PERSP_CENTER, IJPERSPCENTERREGID=r1.x; "
+			    "fo6 B=r1.x/1242 must ramp\n",
+			    (unsigned)gOP2M3BandW,
+			    (unsigned)gOP2M3BandH,
+			    (unsigned)clip,
+			    (unsigned)op2_b681_hlsq3());
 		}
 
 		/*
