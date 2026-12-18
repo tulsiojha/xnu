@@ -12275,38 +12275,50 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 static uint32_t gOP2ClipWitness;
 
 /*
- * b681 -- THE IJ INTERPOLATOR, BAND-ONLY: THE x/y HALF OF THE COORDINATE
- * MECHANISM THAT fd3 SETS AND THIS DRIVER NEVER HAS (docs/11 7.237).
+ * b682 -- SEPARATE THE TWO FIELDS b681 MOVED TOGETHER (docs/11 7.238-7.239).
  *
- * b654 added ZCOORD|WCOORD (bits 23/24 of GRAS_CL_CLIP_CNTL) -- the z and w
- * half of the fragment-coordinate path -- from fd3_emit.c:576-577. The x/y
- * half is the IJ (interpolated position) path, and it lives in two fields:
+ * b681 wrote one mechanism in two registers at once, band-only:
  *
  *   GRAS_CL_CLIP_CNTL bits 12..15   IJ_PERSP_CENTER .. IJ_NON_PERSP_CENTROID
- *                                   (a3xx.xml:782-785). The driver writes
- *                                   0x01bb0000: all four bits are clear.
  *   HLSQ_CONTROL_3_REG (0x2203)     the four matching destination regids
- *                                   (a3xx.xml:1127-1132). The driver writes
- *                                   0x3f3f3f3f: all four are 63 = none.
- *
- * fd3 sets IJ_PERSP_CENTER (fd3_gmem.c:595) and names the FS's position
- * register in HLSQ_CONTROL_3 (fd3_program.c:245). This driver does neither.
  *
  *   clip    0x01bb0000 -> 0x01bb1000   bit 12 = IJ_PERSP_CENTER
  *   hlsq3   0x3f3f3f3f -> 0x3f3f3f04   IJPERSPCENTERREGID(regid(1,0)) = r1.x
  *
- * r1.x and not fd3's literal regid(0,0): in fd3's program r0 is an input,
- * while in this driver r0 is the FS output register and the registers the
- * scan programs read are r1..r3. regid = 4*reg + comp (tools/ir3.py), so
- * regid(1,0) = 4.
+ * The booted result (pass_ij_flat_moved): every box still `1 distinct in
+ * 4096`, but the third slot's value moved 0x40 -> 0x00 in all four programs.
+ * Two fields moved in one boot, so the boot cannot say which of them acted.
  *
- * BAND-ONLY, on the predicate shape b676 used: every other draw in this
- * file still writes the 1:1 viewport and the bypass, and the band is the
- * draw whose box is measured.
+ * b682 keeps the enable and restores the destination -- ONE variable:
+ *
+ *   clip    0x01bb1000   IJ_PERSP_CENTER kept (bit 12, a3xx.xml:782)
+ *   hlsq3   0x3f3f3f3f   the b681 regid reverted = A306_HLSQ3: no IJ
+ *                        destination named
+ *
+ * Everything else is byte-identical to b681: same cycle, same geometry,
+ * same marker machinery, same witness on every band draw.
+ *
+ * PREDICTION, WRITTEN BEFORE THE FLASH (docs/11 7.239):
+ *
+ *   third slot back at 0x40   the REGID field is the actor: naming a
+ *                             register is what moved the slot; the enable
+ *                             alone does nothing visible.
+ *   third slot still 0x00    the ENABLE bit alone zeroes it; the regid is
+ *                             not the actor.
+ *
+ * Either outcome is flat -- no ramp is predicted. This boot buys
+ * attribution, not a coordinate.
+ */
+#define A306_D4_CLIP_COORD_B682 0x01bb1000U
+#define A306_HLSQ3_B682         0x3f3f3f3fU
+static uint32_t gOP2B682 = 1U;
+/*
+ * b681's two values, kept as the record b682 separates against. They are
+ * not written by b682's band; tools/ir3.py verify-ij checks them (and the
+ * b682 pair) against a3xx.xml so neither build's literals can drift.
  */
 #define A306_D4_CLIP_COORD_B681 0x01bb1000U
 #define A306_HLSQ3_B681         0x3f3f3f04U
-static uint32_t gOP2B681 = 1U;
 
 /*
  * One predicate, two sites: the clip bit and the HLSQ_CONTROL_3 regid are
@@ -12314,20 +12326,21 @@ static uint32_t gOP2B681 = 1U;
  * two places drifts; this one cannot.
  */
 static bool
-op2_b681_band(void)
+op2_b682_band(void)
 {
-	return gOP2B681 != 0U && gOP2FsArm == 0U &&
+	return gOP2B682 != 0U && gOP2FsArm == 0U &&
 	    gOP2M3BandW != 0U && gOP2M3BandH != 0U;
 }
 
 /*
  * The HLSQ_CONTROL_3 value the stream writes. The witness line prints this
  * and the stream writes this, so the logged value is the value written.
+ * b682: this is the reverted value (no IJ destination) -- the one variable.
  */
 static uint32_t
-op2_b681_hlsq3(void)
+op2_b682_hlsq3(void)
 {
-	return op2_b681_band() ? A306_HLSQ3_B681 : A306_HLSQ3;
+	return op2_b682_band() ? A306_HLSQ3_B682 : A306_HLSQ3;
 }
 #define A306_D4_ONE_F           0x3f800000U   /* 1.0f */
 #define A306_D4_ZERO_F          0x00000000U   /* 0.0f */
@@ -13346,28 +13359,25 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		 * predicate, so the two halves of one mechanism are always in
 		 * the same draw.
 		 */
-		if (op2_b681_band()) {
-			clip = A306_D4_CLIP_COORD_B681;
+		if (op2_b682_band()) {
+			clip = A306_D4_CLIP_COORD_B682;
 			/*
-			 * b681 FIX, FROM THE FIRST BOOT'S CAPTURE.
-			 *
-			 * Printed once per boot, this line fell outside the
-			 * ring's retained window: the ramoops ring keeps only
-			 * the last ~260 KB of a 300 s boot, and the first band
-			 * draw was older than that. The capture's ring dump
-			 * then carried 8 band boxes and NO identity line, and
-			 * the verdict had to refuse a capture that was real.
-			 * Every band draw now carries the line, so the ring
-			 * dump identifies its own image.
+			 * b682 -- the witness on EVERY band draw (b681's fix):
+			 * the ramoops ring keeps only the last ~260 KB of a
+			 * boot, so a once-per-boot line falls outside it.
+			 * It prints the two values the stream writes, so the
+			 * capture proves which build's pair it carries.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b681 IJ PERSP band "
+			IOLog("OP2 GPU8916 F4b-2d: b682 IJ CLIP ONLY band "
 			    "%ux%u clip 0x%08x hlsq3 0x%08x -- "
-			    "IJ_PERSP_CENTER, IJPERSPCENTERREGID=r1.x; "
-			    "fo6 B=r1.x/1242 must ramp\n",
+			    "IJ_PERSP_CENTER kept, HLSQ_CONTROL_3 back to "
+			    "0x3f3f3f3f (no IJ destination); third slot "
+			    "R 0x40 = regid was the actor, 0x00 = the "
+			    "enable bit alone\n",
 			    (unsigned)gOP2M3BandW,
 			    (unsigned)gOP2M3BandH,
 			    (unsigned)clip,
-			    (unsigned)op2_b681_hlsq3());
+			    (unsigned)op2_b682_hlsq3());
 		}
 
 		/*
@@ -15636,7 +15646,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 */
 	{
 		const uint32_t v[4] = {
-			A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, op2_b681_hlsq3()
+			A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, op2_b682_hlsq3()
 		};
 
 		w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
@@ -27069,10 +27079,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * runner refused exactly that ambiguity.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b680 BOX SHAPE -- fo6/fo7/fo8/"
-			    "fo11 cycle, b678's order restored; the histogram now "
-			    "prints the BOUNDING BOX of every distinct dword, so "
-			    "a second value has a place and not only a count\n");
+			IOLog("OP2 GPU8916 F4b-2b: b682 IJ CLIP ONLY -- "
+			    "fo6/fo7/fo8/fo11 cycle; b681's IJ_PERSP_CENTER "
+			    "kept and its HLSQ_CONTROL_3 regid reverted to "
+			    "0x3f3f3f3f; the histogram prints the BOUNDING "
+			    "BOX of every distinct dword\n");
 		}
 	}
 	/*
