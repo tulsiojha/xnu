@@ -12273,6 +12273,63 @@ op2_c3_event_ts(uint32_t *ring, uint32_t w, uint32_t event, uint32_t addr)
 #define A306_D4_CLIP_COORD_B676 0x018b0000U
 /* b654: one-shot witness counter, so the clip value is printed once per boot. */
 static uint32_t gOP2ClipWitness;
+
+/*
+ * b681 -- THE IJ INTERPOLATOR, BAND-ONLY: THE x/y HALF OF THE COORDINATE
+ * MECHANISM THAT fd3 SETS AND THIS DRIVER NEVER HAS (docs/11 7.237).
+ *
+ * b654 added ZCOORD|WCOORD (bits 23/24 of GRAS_CL_CLIP_CNTL) -- the z and w
+ * half of the fragment-coordinate path -- from fd3_emit.c:576-577. The x/y
+ * half is the IJ (interpolated position) path, and it lives in two fields:
+ *
+ *   GRAS_CL_CLIP_CNTL bits 12..15   IJ_PERSP_CENTER .. IJ_NON_PERSP_CENTROID
+ *                                   (a3xx.xml:782-785). The driver writes
+ *                                   0x01bb0000: all four bits are clear.
+ *   HLSQ_CONTROL_3_REG (0x2203)     the four matching destination regids
+ *                                   (a3xx.xml:1127-1132). The driver writes
+ *                                   0x3f3f3f3f: all four are 63 = none.
+ *
+ * fd3 sets IJ_PERSP_CENTER (fd3_gmem.c:595) and names the FS's position
+ * register in HLSQ_CONTROL_3 (fd3_program.c:245). This driver does neither.
+ *
+ *   clip    0x01bb0000 -> 0x01bb1000   bit 12 = IJ_PERSP_CENTER
+ *   hlsq3   0x3f3f3f3f -> 0x3f3f3f04   IJPERSPCENTERREGID(regid(1,0)) = r1.x
+ *
+ * r1.x and not fd3's literal regid(0,0): in fd3's program r0 is an input,
+ * while in this driver r0 is the FS output register and the registers the
+ * scan programs read are r1..r3. regid = 4*reg + comp (tools/ir3.py), so
+ * regid(1,0) = 4.
+ *
+ * BAND-ONLY, on the predicate shape b676 used: every other draw in this
+ * file still writes the 1:1 viewport and the bypass, and the band is the
+ * draw whose box is measured.
+ */
+#define A306_D4_CLIP_COORD_B681 0x01bb1000U
+#define A306_HLSQ3_B681         0x3f3f3f04U
+static uint32_t gOP2B681 = 1U;
+static uint32_t gOP2B681Said;
+
+/*
+ * One predicate, two sites: the clip bit and the HLSQ_CONTROL_3 regid are
+ * one mechanism and must travel in the same draw. A predicate copied into
+ * two places drifts; this one cannot.
+ */
+static bool
+op2_b681_band(void)
+{
+	return gOP2B681 != 0U && gOP2FsArm == 0U &&
+	    gOP2M3BandW != 0U && gOP2M3BandH != 0U;
+}
+
+/*
+ * The HLSQ_CONTROL_3 value the stream writes. The witness line prints this
+ * and the stream writes this, so the logged value is the value written.
+ */
+static uint32_t
+op2_b681_hlsq3(void)
+{
+	return op2_b681_band() ? A306_HLSQ3_B681 : A306_HLSQ3;
+}
 #define A306_D4_ONE_F           0x3f800000U   /* 1.0f */
 #define A306_D4_ZERO_F          0x00000000U   /* 0.0f */
 #define A306_D4_FBDIM           (A306_TGT_W | (A306_TGT_H << 14))
@@ -13279,6 +13336,28 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 				    (unsigned)vpOne[0], (unsigned)vpOne[1],
 				    (unsigned)vpOne[2], (unsigned)vpOne[3],
 				    (unsigned)vpOne[4], (unsigned)vpOne[5]);
+			}
+		}
+
+		/*
+		 * b681 -- the IJ interpolator's enable, band-only, in the same
+		 * packet the clip value already travels in. The HLSQ_CONTROL_3
+		 * regid that names the destination is written further down this
+		 * stream (A3XX_HLSQ_CONTROL_0_REG, 4 dwords) from the same
+		 * predicate, so the two halves of one mechanism are always in
+		 * the same draw.
+		 */
+		if (op2_b681_band()) {
+			clip = A306_D4_CLIP_COORD_B681;
+			if (gOP2B681Said++ == 0U) {
+				IOLog("OP2 GPU8916 F4b-2d: b681 IJ PERSP band "
+				    "%ux%u clip 0x%08x hlsq3 0x%08x -- "
+				    "IJ_PERSP_CENTER, IJPERSPCENTERREGID=r1.x; "
+				    "fo6 B=r1.x/1242 must ramp\n",
+				    (unsigned)gOP2M3BandW,
+				    (unsigned)gOP2M3BandH,
+				    (unsigned)clip,
+				    (unsigned)op2_b681_hlsq3());
 			}
 		}
 
@@ -15548,7 +15627,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 */
 	{
 		const uint32_t v[4] = {
-			A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, A306_HLSQ3
+			A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, op2_b681_hlsq3()
 		};
 
 		w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
