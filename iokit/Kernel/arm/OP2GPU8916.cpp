@@ -12372,7 +12372,40 @@ static uint32_t gOP2B683 = 0U;   /* b684: answered its question; b684 carries th
 #define A306_D4_CLIP_COORD_B684 0x018b0000U
 #define A306_HLSQ3_B684         0x3f3f3f3fU
 #define A306_HLSQ1_B684         ((1U << 8) | (4U << 16) | (2U << 24))
-static uint32_t gOP2B684 = 1U;
+static uint32_t gOP2B684 = 0U;   /* b684: measured flat_moved; b685 carries the band */
+/*
+ * b685 -- THE IJ PAIR ON TOP OF b684's FRAGCOORD DESTINATION.
+ *
+ * b684 put FRAGCOORDXYREGID at r1.x and the three read slots became
+ * 0x40/0x40/0x40 (flat, 1 distinct in 4096, docs/11 7.243): the destination
+ * is honoured and still no per-fragment coordinate. b681/b682/b683 ran the
+ * IJ pair with FRAGCOORD still at r0.x (the register the shader overwrites)
+ * and the third slot read 0.00 flat.
+ *
+ * The combination never tried: the IJ pair (b681's, both fields) WITH the
+ * FRAGCOORD destination at r1.x. If the interpolator is the mechanism that
+ * turns a per-primitive value into a per-fragment one, this is the only
+ * configuration in which both halves point at the register the programs
+ * read.
+ *
+ *   clip   0x018b0000 -> 0x018b1000   bit 12 IJ_PERSP_CENTER (b681's clip)
+ *   hlsq3  0x3f3f3f3f -> 0x3f3f3f04   IJPERSPCENTERREGID = regid(1,0) = r1.x
+ *   hlsq1  0x02040100                 unchanged from b684 (XY 4 -> r1.x)
+ *
+ * PREDICTION, WRITTEN BEFORE THE FLASH:
+ *
+ *   the interpolator delivers the interpolated position to r1.x -> the B
+ *     slot becomes a COLUMN RAMP (B = x/1242 over the 64-px window, ~13
+ *     distinct values) -> pass_fragcoord_ramp.
+ *   the enable only zeroes the slot, as in b682/b683 -> every box is
+ *     1 distinct at 0x40000000 / 0x60000000 / 0x70000000 / 0xa0000000
+ *     (B = G = R = 0x00) -> pass_fragcoord_flat_moved.
+ *   still 0x40404040 (b684's dword) -> the pair did nothing at all.
+ */
+/* b685 clip = b684's clip | bit 12 IJ_PERSP_CENTER; hlsq3 = b681's regid r1.x */
+#define A306_D4_CLIP_COORD_B685 0x018b1000U
+#define A306_HLSQ3_B685         0x3f3f3f04U
+static uint32_t gOP2B685 = 1U;
 /*
  * b681's two values, kept as the record b682 separates against. They are
  * not written by b682's band; tools/ir3.py verify-ij checks them (and the
@@ -12439,6 +12472,26 @@ static uint32_t
 op2_b684_hlsq3(void)
 {
 	return op2_b684_band() ? A306_HLSQ3_B684 : A306_HLSQ3;
+}
+
+/* b685 -- the IJ pair on top of b684's FRAGCOORD destination (see above). */
+static bool
+op2_b685_band(void)
+{
+	return gOP2B685 != 0U && gOP2FsArm == 0U &&
+	    gOP2M3BandW != 0U && gOP2M3BandH != 0U;
+}
+
+static uint32_t
+op2_b685_hlsq1(void)
+{
+	return op2_b685_band() ? A306_HLSQ1_B684 : op2_b684_hlsq1();
+}
+
+static uint32_t
+op2_b685_hlsq3(void)
+{
+	return op2_b685_band() ? A306_HLSQ3_B685 : op2_b684_hlsq3();
 }
 #define A306_D4_ONE_F           0x3f800000U   /* 1.0f */
 #define A306_D4_ZERO_F          0x00000000U   /* 0.0f */
@@ -13492,6 +13545,27 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			    (unsigned)op2_b684_hlsq1(),
 			    (unsigned)clip,
 			    (unsigned)op2_b684_hlsq3());
+		}
+
+		/*
+		 * b685 -- the IJ pair on top of b684's FRAGCOORD destination.
+		 * The identity string is FOLDED INTO the per-draw witness: the
+		 * b684 lesson was that a once-per-boot identity line falls out
+		 * of the ramoops ring's retained tail, and the verdict had to
+		 * learn to accept the witness as identity (docs/11 7.243).
+		 * Every band draw now carries the identity and the three
+		 * values its stream writes.
+		 */
+		if (op2_b685_band()) {
+			clip = A306_D4_CLIP_COORD_B685;
+			IOLog("OP2 GPU8916 F4b-2d: b685 FRAGCOORD R1X+IJ band "
+			    "%ux%u hlsq1 0x%08x XY 4->r1.x ZW 2->r0.z "
+			    "clip 0x%08x hlsq3 0x%08x\n",
+			    (unsigned)gOP2M3BandW,
+			    (unsigned)gOP2M3BandH,
+			    (unsigned)op2_b685_hlsq1(),
+			    (unsigned)clip,
+			    (unsigned)op2_b685_hlsq3());
 		}
 
 		/*
@@ -15760,8 +15834,8 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 */
 	{
 		const uint32_t v[4] = {
-			A306_HLSQ0, op2_b684_hlsq1(), A306_HLSQ2,
-			op2_b684_hlsq3()
+			A306_HLSQ0, op2_b685_hlsq1(), A306_HLSQ2,
+			op2_b685_hlsq3()
 		};
 
 		w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
@@ -27194,11 +27268,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * runner refused exactly that ambiguity.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b684 FRAGCOORD R1X -- "
+			IOLog("OP2 GPU8916 F4b-2b: b685 FRAGCOORD R1X+IJ -- "
 			    "fo6/fo7/fo8/fo11 cycle; HLSQ_CONTROL_1 XY "
-			    "0 -> regid(1,0) = r1.x, IJ pair off; the "
-			    "histogram prints the BOUNDING BOX of every "
-			    "distinct dword\n");
+			    "-> regid(1,0) = r1.x AND b681's IJ pair on; "
+			    "the histogram prints the BOUNDING BOX of "
+			    "every distinct dword\n");
 		}
 	}
 	/*
