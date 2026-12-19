@@ -5200,6 +5200,7 @@ static uint32_t gOP2TexSurfW;
 static uint32_t gOP2TexSurfH;
 static uint32_t gOP2TexSurfPitch;
 static bool     gOP2TexSurfSaid;        /* the three CPU-read predictions */
+static bool     gOP2B688Said;           /* b688: the marker texels were written */
 static bool     gOP2TexOtherSaid;       /* the first non-band descriptor */
 /*
  * b672 -- ONE EXPRESSION, FOUR READERS: WHAT IS THIS DRAW'S TEXTURE SUBJECT?
@@ -5365,6 +5366,23 @@ static uint32_t gOP2TexSurfTY[A306_TEX_UV_PROBES];
  */
 #define A306_TEX_SCAN_ROW0 512U
 #define A306_TEX_SCAN_STEP 4U
+/*
+ * b688 -- THE MARKER TEXELS.
+ *
+ * b687 established that the client's surface below row 512 is a uniform
+ * field (all 0x40404040), so no scan of it can name two different texels and
+ * the UV cannot be discriminated. b688 makes the subject non-uniform in the
+ * one way that cannot race the band: the driver WRITES a distinct dword at a
+ * chosen texel inside probe 1's and probe 2's thirds (rows >= 512, which the
+ * band never overwrites), flushes it to the point of coherency (the same
+ * op2_flush_dcache the sentinel fill uses), and lets the existing scan find
+ * it. The two values collide with neither the surface's own 0x40404040 nor
+ * page C's 0xff80xxxx.
+ */
+#define A306_B688_MARK1   0x5a5a5a5aU
+#define A306_B688_MARK2   0xa5a5a5a5U
+#define A306_B688_MARK_TX 300U
+#define A306_B688_MARK_DY 400U
 static uint32_t gOP2TexSurfUVU[A306_TEX_UV_PROBES];
 static uint32_t gOP2TexSurfUVV[A306_TEX_UV_PROBES];
 static uint32_t gOP2TexSurfScan[A306_TEX_UV_PROBES];
@@ -27363,11 +27381,12 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * so the identity is ALSO the prefix of the per-draw witness.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b687 UVDISTINCT -- the band "
+			IOLog("OP2 GPU8916 F4b-2b: b688 UVDMARK -- the band "
 			    "runs fo1 (kIr3SamTex, UV = c0.xy) with the "
-			    "CLIENT'S SURFACE as mip[0]; probes 1/2 prefer a "
-			    "texel whose dword differs from probe 0's; "
-			    "predict each probe's own CPU-read dword\n");
+			    "CLIENT'S SURFACE as mip[0]; the driver writes a "
+			    "distinct marker dword at a texel in probe 2's "
+			    "and probe 3's third; predict each probe's own "
+			    "CPU-read dword\n");
 		}
 	}
 	/*
@@ -27562,6 +27581,71 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 						y1 = (i ==
 						    A306_TEX_UV_PROBES - 1U) ?
 						    gOP2TexSurfH : y0 + bandH;
+						/*
+						 * b688 -- GIVE PROBES 2 AND 3
+						 * A TEXEL NO OTHER PIXEL
+						 * HOLDS (i = 1, 2; probe
+						 * 1 keeps the surface's own
+						 * dword).
+						 *
+						 * The write is inside the
+						 * probe's own third (rows
+						 * >= 512, which the band's
+						 * draw never overwrites) at
+						 * a texel the scan visits
+						 * (tx and (ty - y0) are
+						 * multiples of the step).
+						 * The line is cleaned to
+						 * the point of coherency so
+						 * the TP reads the marker
+						 * and not the stale
+						 * 0x40404040, exactly as
+						 * the b590 sentinel fill
+						 * does.
+						 */
+						if (i == 1U || i == 2U) {
+							const uint32_t mark =
+							    (i == 1U) ?
+							    A306_B688_MARK1 :
+							    A306_B688_MARK2;
+							uint32_t mxx =
+							    A306_B688_MARK_TX;
+							uint32_t myy = y0 +
+							    A306_B688_MARK_DY;
+
+							if (mxx < gOP2TexSurfW &&
+							    myy < y1) {
+								off = (uint64_t)
+								    gOP2TexSurfOff +
+								    (uint64_t)myy *
+								    gOP2TexSurfPitch +
+								    (uint64_t)mxx * 4U;
+								if (off + 4U <=
+								    (uint64_t)s->allocSize) {
+									uint32_t *mp =
+									    (uint32_t *)
+									    (kaddr +
+									    (uintptr_t)
+									    off);
+									uint32_t was =
+									    *mp;
+
+									*mp = mark;
+									op2_flush_dcache(
+									    (vm_offset_t)
+									    mp, 4U);
+									if (!gOP2B688Said) {
+										gOP2B688Said = true;
+										IOLog("OP2 GPU8916 F4b-2b: b688 UVDMARK wrote probe %u texel %u,%u 0x%08x (was 0x%08x)\n",
+										    (unsigned)(i + 1U),
+										    (unsigned)mxx,
+										    (unsigned)myy,
+										    (unsigned)mark,
+										    (unsigned)was);
+									}
+								}
+							}
+						}
 						/*
 						 * b687 -- PROBE 0 KEEPS THE
 						 * FIRST NON-ZERO; PROBES 1 AND 2
@@ -27918,7 +28002,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * fill, and a zero prediction is not a measurement).
 		 */
 		if (gOP2BandProg == A306_BAND_PROG_SAMPLER) {
-			IOLog("OP2 GPU8916 F4b-2b: b687 UVDISTINCT band %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b688 UVDMARK band %ux%u "
 			    "prog %s op 0x%08x 0x%08x surf 0x%08x probe %u "
 			    "texel %u,%u uv 0x%08x 0x%08x pred 0x%08x "
 			    "scan %u distinct %u\n",
