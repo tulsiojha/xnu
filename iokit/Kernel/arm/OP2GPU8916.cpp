@@ -5369,6 +5369,19 @@ static uint32_t gOP2TexSurfUVU[A306_TEX_UV_PROBES];
 static uint32_t gOP2TexSurfUVV[A306_TEX_UV_PROBES];
 static uint32_t gOP2TexSurfScan[A306_TEX_UV_PROBES];
 /*
+ * b687 -- WHETHER THIS PROBE'S TEXEL DIFFERS FROM PROBE 0's.
+ *
+ * b686 found three texels holding the same dword (0x40404040), so its box
+ * could not tell "the UV selected this texel" from "the sampler always reads
+ * one texel". Probe 0 keeps the first non-zero dword in its third; probes 1
+ * and 2 now PREFER the first non-zero dword that differs from probe 0's, and
+ * fall back to the first non-zero when the band has no distinct value. This
+ * flag is 1 only for a probe that actually found a distinct texel, so the
+ * verdict can refuse `uv_not_discriminated` instead of reading three equal
+ * predictions as an answer.
+ */
+static uint32_t gOP2TexSurfDistinct[A306_TEX_UV_PROBES];
+/*
  * b575 -- THE DESCRIPTOR PROBE. Written by drawSurface() and read by
  * drawPrepare() through the same one-expression rule the scissor and the mip
  * table already follow: the value that goes into TEX_CONST_0 is the value the
@@ -27350,11 +27363,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * so the identity is ALSO the prefix of the per-draw witness.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b686 SURFSAMPLE -- the band "
+			IOLog("OP2 GPU8916 F4b-2b: b687 UVDISTINCT -- the band "
 			    "runs fo1 (kIr3SamTex, UV = c0.xy) with the "
-			    "CLIENT'S SURFACE as mip[0]; probes are scanned "
-			    "non-zero texels below row 512; predict the "
-			    "CPU-read dword\n");
+			    "CLIENT'S SURFACE as mip[0]; probes 1/2 prefer a "
+			    "texel whose dword differs from probe 0's; "
+			    "predict each probe's own CPU-read dword\n");
 		}
 	}
 	/*
@@ -27498,6 +27511,9 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 					uint64_t off;
 					uint32_t v = 0U;
 					uint32_t found = 0U;
+					uint32_t distinct = 0U;
+					uint32_t fTx = 0U, fTy = 0U, fV = 0U;
+					uint32_t dTx = 0U, dTy = 0U, dV = 0U;
 					uint32_t bandH, y0, y1, yy, xx;
 
 					c.u = kOp2TexUVSurf[i].bits;
@@ -27546,8 +27562,26 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 						y1 = (i ==
 						    A306_TEX_UV_PROBES - 1U) ?
 						    gOP2TexSurfH : y0 + bandH;
+						/*
+						 * b687 -- PROBE 0 KEEPS THE
+						 * FIRST NON-ZERO; PROBES 1 AND 2
+						 * PREFER THE FIRST NON-ZERO
+						 * THAT DIFFERS FROM PROBE 0.
+						 *
+						 * The fallback (fTx/fTy/fV) is
+						 * kept so a band with no
+						 * distinct dword still has the
+						 * b686 reading; `distinct` is
+						 * set only when the preferred
+						 * texel was found, so the
+						 * verdict can tell "three
+						 * different texels named" from
+						 * "three equal predictions".
+						 */
 						for (yy = y0;
-						    yy < y1 && !found;
+						    yy < y1 &&
+						    !(found &&
+						    (i == 0U || distinct != 0U));
 						    yy += A306_TEX_SCAN_STEP) {
 							for (xx = 0U;
 							    xx < gOP2TexSurfW;
@@ -27564,14 +27598,38 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 								v = *(const uint32_t *)
 								    (kaddr +
 								    (uintptr_t)off);
-								if (v != 0U) {
+								if (v == 0U) {
+									continue;
+								}
+								if (found == 0U) {
 									found = 1U;
-									tx = xx;
-									ty = yy;
+									fTx = xx;
+									fTy = yy;
+									fV = v;
+								}
+								if (i > 0U &&
+								    v != gOP2TexSurfPred[0]) {
+									distinct = 1U;
+									dTx = xx;
+									dTy = yy;
+									dV = v;
+									break;
+								}
+								if (i == 0U) {
 									break;
 								}
 							}
 						}
+					}
+					if (distinct != 0U) {
+						tx = dTx;
+						ty = dTy;
+						v = dV;
+						found = 1U;
+					} else if (found != 0U) {
+						tx = fTx;
+						ty = fTy;
+						v = fV;
 					}
 					if (found) {
 						uu.f = ((float)tx + 0.5f) /
@@ -27585,6 +27643,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 					gOP2TexSurfTY[i] = ty;
 					gOP2TexSurfPred[i] = v;
 					gOP2TexSurfScan[i] = found;
+					gOP2TexSurfDistinct[i] = distinct;
 				}
 				if (!gOP2TexSurfSaid) {
 					gOP2TexSurfSaid = true;
@@ -27859,10 +27918,10 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * fill, and a zero prediction is not a measurement).
 		 */
 		if (gOP2BandProg == A306_BAND_PROG_SAMPLER) {
-			IOLog("OP2 GPU8916 F4b-2b: b686 SURFSAMPLE band %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b687 UVDISTINCT band %ux%u "
 			    "prog %s op 0x%08x 0x%08x surf 0x%08x probe %u "
 			    "texel %u,%u uv 0x%08x 0x%08x pred 0x%08x "
-			    "scan %u\n",
+			    "scan %u distinct %u\n",
 			    (unsigned)w, (unsigned)h,
 			    kOp2FsProgs[gOP2BandProg].name,
 			    (unsigned)p[0], (unsigned)p[1],
@@ -27875,7 +27934,9 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			    gOP2TexSurfUVV[gOP2TexUVN - 1U] : 0U),
 			    (unsigned)hit,
 			    (unsigned)(surf ?
-			    gOP2TexSurfScan[gOP2TexUVN - 1U] : 0U));
+			    gOP2TexSurfScan[gOP2TexUVN - 1U] : 0U),
+			    (unsigned)(surf ?
+			    gOP2TexSurfDistinct[gOP2TexUVN - 1U] : 0U));
 		}
 	}
 	IOLog("OP2 GPU8916 F4b-2b: b623 band %ux%u var %u -- the varying is "
