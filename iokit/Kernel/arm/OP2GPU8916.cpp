@@ -7503,14 +7503,17 @@ op2_c3_vb_quad(uint32_t *vb)
 			 * coordinates. Nothing in that capture said which
 			 * path the vertices came from. This line does, once.
 			 */
-			if (gOP2B676VbSaid++ == 0U) {
-				IOLog("OP2 GPU8916 C3S: b676 NDCVERTS band "
-				    "%ux%u -- client-quad branch emitted NDC "
-				    "(-1..1), so the vertices and the "
-				    "transform changed TOGETHER\n",
-				    (unsigned)gOP2M3BandW,
-				    (unsigned)gOP2M3BandH);
-			}
+			/*
+			 * b684 -- per band draw, for the same reason as the
+			 * VIEWPORT witness: once per boot it falls out of the
+			 * ramoops ring's tail.
+			 */
+			gOP2B676VbSaid++;
+			IOLog("OP2 GPU8916 C3S: b676 NDCVERTS band "
+			    "%ux%u -- client-quad branch emitted NDC "
+			    "(-1..1)\n",
+			    (unsigned)gOP2M3BandW,
+			    (unsigned)gOP2M3BandH);
 			return n;
 		}
 		n = op2_c3_vb_tri(vb, n, 0.0f, 0.0f, w, 0.0f, 0.0f, h);
@@ -12332,7 +12335,44 @@ static uint32_t gOP2ClipWitness;
 #define A306_D4_CLIP_COORD_B683 0x018b1000U
 #define A306_HLSQ3_B683         0x3f3f3f04U
 static uint32_t gOP2B682 = 1U;
-static uint32_t gOP2B683 = 1U;
+static uint32_t gOP2B683 = 0U;   /* b684: answered its question; b684 carries the band */
+/*
+ * b684 -- THE FRAGMENT COORDINATE'S DESTINATION WAS THE OUTPUT REGISTER.
+ *
+ * b641 put HLSQ_CONTROL_1's FRAGCOORDXYREGID at regid(0,0) = r0.x -- fd3's
+ * literal (fd3_program.c:242), because in fd3's compiled fragment program
+ * r0 is an INPUT. This driver's fragment programs write r0: SP_FS_MRT[0]
+ * names regid 0 (A306_D4_MRT0_REGID) and every kOp2FsProgs entry writes its
+ * colour to r0.xyz/w. So the rasteriser's coordinate is delivered to the
+ * register the shader overwrites three instructions later, and no probe of
+ * r1..r9 could ever see it.
+ *
+ * b684 moves the destination to the first input register the programs read
+ * in slot order -- r1.x, regid(1,0) = 4 -- and turns the IJ pair (b681/b683)
+ * OFF so that nothing else names r1.x:
+ *
+ *   HLSQ_CONTROL_1  0x02000100 -> 0x02040100   XY 0 -> 4 (r1.x), ZW 2 kept
+ *   clip            0x018b1000 -> 0x018b0000   IJ_PERSP_CENTER clear
+ *   hlsq3           0x3f3f3f04 -> 0x3f3f3f3f   no IJ destination (A306_HLSQ3)
+ *
+ * The clip/hlsq3 revert restores the state b676 run 2 and b680 measured
+ * with the transform ON (third slot = the target centre 0x40/0x80, first
+ * slot 0x00); the ONE new variable is the FRAGCOORD destination.
+ *
+ * PREDICTION, WRITTEN BEFORE THE FLASH:
+ *
+ *   the coordinate arrives in r1.x -> the first read slot (B) becomes a
+ *     column ramp: B = x/1242 over the 64-px window, x = 0..63 -> 0..13,
+ *     ~13 distinct values, each a column band (r0-63, a few columns).
+ *     -> pass_fragcoord_ramp.
+ *   still 1 distinct 0x40400000 / 0x60400000 / 0x70400000 / 0xa0400000
+ *     (B=0, G=0, R=0x40/0x80, A=marker) -> pass_fragcoord_flat_unchanged:
+ *     the destination is not the lever either.
+ */
+#define A306_D4_CLIP_COORD_B684 0x018b0000U
+#define A306_HLSQ3_B684         0x3f3f3f3fU
+#define A306_HLSQ1_B684         ((1U << 8) | (4U << 16) | (2U << 24))
+static uint32_t gOP2B684 = 1U;
 /*
  * b681's two values, kept as the record b682 separates against. They are
  * not written by b682's band; tools/ir3.py verify-ij checks them (and the
@@ -12375,6 +12415,30 @@ static uint32_t
 op2_b683_hlsq3(void)
 {
 	return op2_b683_band() ? A306_HLSQ3_B683 : A306_HLSQ3;
+}
+
+/*
+ * b684 -- the same predicate, two sites: the FRAGCOORD destination and the
+ * band's clip/hlsq3 travel in the same draw. The witness prints the values
+ * these functions return, and the stream writes the same values.
+ */
+static bool
+op2_b684_band(void)
+{
+	return gOP2B684 != 0U && gOP2FsArm == 0U &&
+	    gOP2M3BandW != 0U && gOP2M3BandH != 0U;
+}
+
+static uint32_t
+op2_b684_hlsq1(void)
+{
+	return op2_b684_band() ? A306_HLSQ1_B684 : A306_HLSQ1;
+}
+
+static uint32_t
+op2_b684_hlsq3(void)
+{
+	return op2_b684_band() ? A306_HLSQ3_B684 : A306_HLSQ3;
 }
 #define A306_D4_ONE_F           0x3f800000U   /* 1.0f */
 #define A306_D4_ZERO_F          0x00000000U   /* 0.0f */
@@ -13372,17 +13436,23 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * The image must identify itself: a change with no log
 			 * line is untellable from the previous build.
 			 */
-			if (gOP2B676Said++ == 0U) {
-				IOLog("OP2 GPU8916 F4b-2d: b676 VIEWPORT ON band "
-				    "%ux%u clip 0x%08x vp %u %u %u %u %u %u "
-				    "-- transform ENABLED, vertices in NDC; "
-				    "the box must still FILL\n",
-				    (unsigned)gOP2M3BandW, (unsigned)gOP2M3BandH,
-				    (unsigned)clip,
-				    (unsigned)vpOne[0], (unsigned)vpOne[1],
-				    (unsigned)vpOne[2], (unsigned)vpOne[3],
-				    (unsigned)vpOne[4], (unsigned)vpOne[5]);
-			}
+			/*
+			 * b684 -- PRINT ON EVERY BAND DRAW, not once per boot.
+			 * b683's capture showed this line is outside the
+			 * ramoops ring's retained tail (the ring keeps only
+			 * the last ~260 KB), so a once-per-boot witness cannot
+			 * prove the path this boot took. Same fix b681 made to
+			 * its own witness.
+			 */
+			gOP2B676Said++;
+			IOLog("OP2 GPU8916 F4b-2d: b676 VIEWPORT ON band "
+			    "%ux%u clip 0x%08x vp %u %u %u %u %u %u "
+			    "-- transform ENABLED, vertices in NDC\n",
+			    (unsigned)gOP2M3BandW, (unsigned)gOP2M3BandH,
+			    (unsigned)clip,
+			    (unsigned)vpOne[0], (unsigned)vpOne[1],
+			    (unsigned)vpOne[2], (unsigned)vpOne[3],
+			    (unsigned)vpOne[4], (unsigned)vpOne[5]);
 		}
 
 		/*
@@ -13403,6 +13473,25 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			    (unsigned)gOP2M3BandH,
 			    (unsigned)clip,
 			    (unsigned)op2_b683_hlsq3());
+		}
+
+		/*
+		 * b684 -- the witness on EVERY band draw (b681's fix: the
+		 * ramoops ring keeps only the tail). It prints the three
+		 * values this draw's stream carries: the HLSQ_CONTROL_1
+		 * value (FRAGCOORDXYREGID -> r1.x), the clip value (IJ bits
+		 * clear) and the HLSQ_CONTROL_3 value (no IJ destination).
+		 */
+		if (op2_b684_band()) {
+			clip = A306_D4_CLIP_COORD_B684;
+			IOLog("OP2 GPU8916 F4b-2d: b684 FRAGCOORD band "
+			    "%ux%u hlsq1 0x%08x XY 4->r1.x ZW 2->r0.z "
+			    "clip 0x%08x hlsq3 0x%08x\n",
+			    (unsigned)gOP2M3BandW,
+			    (unsigned)gOP2M3BandH,
+			    (unsigned)op2_b684_hlsq1(),
+			    (unsigned)clip,
+			    (unsigned)op2_b684_hlsq3());
 		}
 
 		/*
@@ -15671,7 +15760,8 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 */
 	{
 		const uint32_t v[4] = {
-			A306_HLSQ0, A306_HLSQ1, A306_HLSQ2, op2_b683_hlsq3()
+			A306_HLSQ0, op2_b684_hlsq1(), A306_HLSQ2,
+			op2_b684_hlsq3()
 		};
 
 		w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4);
@@ -27104,9 +27194,9 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * runner refused exactly that ambiguity.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b683 TRANSFORM+IJ -- "
-			    "fo6/fo7/fo8/fo11 cycle; b676's viewport "
-			    "transform back ON with b681's IJ pair; the "
+			IOLog("OP2 GPU8916 F4b-2b: b684 FRAGCOORD R1X -- "
+			    "fo6/fo7/fo8/fo11 cycle; HLSQ_CONTROL_1 XY "
+			    "0 -> regid(1,0) = r1.x, IJ pair off; the "
 			    "histogram prints the BOUNDING BOX of every "
 			    "distinct dword\n");
 		}
