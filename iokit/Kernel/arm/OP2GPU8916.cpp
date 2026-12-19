@@ -5099,7 +5099,32 @@ static uint32_t gOP2TexUVSeq;
  * sample. Deleting the path to change the subject would have removed the
  * witness that says the surface is still reachable.
  */
-#define A306_BAND_SUBJECT_SURF  0U
+/*
+ * b686 -- THE BAND'S TEXTURE IS THE CLIENT'S SURFACE, AND THE PROGRAM IS
+ * THE SAMPLER.
+ *
+ * The wallpaper path needs three things (docs/11 7.221): a texture-mapping
+ * program in the named page, the client's surface as its mip[0], and a ramp.
+ * The ramp is blocked -- b681-b685 spent both coordinate levers and every box
+ * stayed `1 distinct in 4096` -- but (a) and (b) were never combined. Every
+ * boot since b635 has sampled PAGE C, because b634's surface subject was
+ * switched off when its fixed probes landed on black; and every boot since
+ * b671 has run a `mov` immediate, not a fetch, in the client's quad.
+ *
+ * So this boot turns the surface subject ON and makes the band run fo1
+ * (kIr3SamTex, UV = c0.xy -- the constant file). The probe UV is no longer a
+ * fixed table entry: the driver scans the surface's own rows below the band
+ * for a non-zero texel and predicts the CPU-read dword at it, so the
+ * prediction is non-zero by construction instead of 0x00000000 (which b634
+ * measured and which is indistinguishable from "no sample").
+ *
+ * PREDICTION: every joined band box is `1 distinct in 4096` at the predicted
+ * CPU-read dword (A = the surface pixel's own alpha, NOT a program marker --
+ * the sampler returns the texel unchanged). A dword of the form 0xff80yyxx is
+ * page C, i.e. the descriptor did not move to the surface. A zero dword is
+ * the degenerate case and is refused.
+ */
+#define A306_BAND_SUBJECT_SURF  1U
 
 /*
  * b635 -- WHICH TABLE ENTRY THE BAND RUNS, AS A NAME.
@@ -5319,6 +5344,30 @@ static const struct {
 static uint32_t gOP2TexSurfPred[A306_TEX_UV_PROBES];
 static uint32_t gOP2TexSurfTX[A306_TEX_UV_PROBES];
 static uint32_t gOP2TexSurfTY[A306_TEX_UV_PROBES];
+/*
+ * b686 -- THE PROBE UV IS COMPUTED FROM THE SURFACE'S OWN CONTENT, NOT FROM
+ * A FIXED TABLE.
+ *
+ * The three fixed probes (0.40/0.62/0.85) were chosen so their v sits below
+ * the rows the band overwrites, and b634 measured all three as 0x00000000 --
+ * the home screen is icons on black and those texels are background. A
+ * correct fetch of a black texel and a fetch that never happened print the
+ * same dword, so a probe there is not a test.
+ *
+ * So the lookup scans each probe's row band (below A306_TEX_SCAN_ROW0, the
+ * rows the band's own fill and draw overwrite) for a non-zero dword and sets
+ * the UV to that texel's CENTRE, where NEAREST sampling is unambiguous. The
+ * prediction is the dword the CPU read at that same texel. gOP2TexSurfScan
+ * records whether the scan found anything, and the verdict refuses a boot
+ * whose probes are all degenerate rather than reading zeros as a result.
+ *
+ * U and V are separate: a fixed probe had u == v, a scanned texel does not.
+ */
+#define A306_TEX_SCAN_ROW0 512U
+#define A306_TEX_SCAN_STEP 4U
+static uint32_t gOP2TexSurfUVU[A306_TEX_UV_PROBES];
+static uint32_t gOP2TexSurfUVV[A306_TEX_UV_PROBES];
+static uint32_t gOP2TexSurfScan[A306_TEX_UV_PROBES];
 /*
  * b575 -- THE DESCRIPTOR PROBE. Written by drawSurface() and read by
  * drawPrepare() through the same one-expression rule the scissor and the mip
@@ -8769,12 +8818,22 @@ OP2GPU8916::drawPrepare(void)
 			 * everywhere else -- gOP2TexSurfPhys, nonzero exactly
 			 * on the band's own surface draws.
 			 */
-			const uint32_t uv = op2_tex_subject_is_surf() ?
-			    kOp2TexUVSurf[gOP2TexUVN - 1U].bits :
-			    kOp2TexUV[gOP2TexUVN - 1U].bits;
+			if (op2_tex_subject_is_surf()) {
+				/*
+				 * b686 -- a scanned texel's u and v differ,
+				 * and both come from the lookup that also
+				 * produced the prediction, so the coordinate
+				 * and the prediction are one set of numbers.
+				 */
+				c[0] = gOP2TexSurfUVU[gOP2TexUVN - 1U];
+				c[1] = gOP2TexSurfUVV[gOP2TexUVN - 1U];
+			} else {
+				const uint32_t uv =
+				    kOp2TexUV[gOP2TexUVN - 1U].bits;
 
-			c[0] = uv;                  /* c0.x -> r1.x -> u */
-			c[1] = uv;                  /* c0.y -> r1.y -> v */
+				c[0] = uv;          /* c0.x -> r1.x -> u */
+				c[1] = uv;          /* c0.y -> r1.y -> v */
+			}
 		}
 		if (saidArm != tagN) {
 			saidArm = tagN;
@@ -12405,7 +12464,7 @@ static uint32_t gOP2B684 = 0U;   /* b684: measured flat_moved; b685 carries the 
 /* b685 clip = b684's clip | bit 12 IJ_PERSP_CENTER; hlsq3 = b681's regid r1.x */
 #define A306_D4_CLIP_COORD_B685 0x018b1000U
 #define A306_HLSQ3_B685         0x3f3f3f04U
-static uint32_t gOP2B685 = 1U;
+static uint32_t gOP2B685 = 0U;   /* b685: measured flat_moved; b686 carries the band */
 /*
  * b681's two values, kept as the record b682 separates against. They are
  * not written by b682's band; tools/ir3.py verify-ij checks them (and the
@@ -25504,7 +25563,20 @@ OP2GPU8916::drawInto(uint32_t tgtPhys, uint32_t *meas, uint32_t measDwords,
 				mark = 1U;
 			}
 		}
-		if (gOP2DrawSeen < 10U || gOP2ClientQuadW > 0.0f || mark != 0U) {
+		/*
+		 * b686 -- AND THE BAND'S OWN DRAWS, WHOSE OUTPUT IS NO LONGER A
+		 * MARKER. The gate above accepts a box whose dword carries a
+		 * registered marker byte, because every diagnostic program since
+		 * b673 writes one. The sampler writes the TEXEL, whose alpha is
+		 * the client's pixel and not a marker, so a band running fo1
+		 * would have no histogram at all -- a measurement taken and
+		 * dropped, indistinguishable from a draw that wrote nothing.
+		 * gOP2BandTex is set for exactly one band draw and cleared on
+		 * both exit paths, so this is bounded to the band's own
+		 * control+surface pairs.
+		 */
+		if (gOP2DrawSeen < 10U || gOP2ClientQuadW > 0.0f || mark != 0U ||
+		    gOP2BandTex != 0U) {
 			/*
 			 * b626 -- THREE COLUMNS OF THE POPULATION THAT HAS VALUES.
 			 *
@@ -27253,26 +27325,36 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 *
 	 * Both outcomes are results. Neither can be reached by re-reading b679.
 	 */
+	/*
+	 * b686 -- THE BAND RUNS THE SAMPLER (fo1, kIr3SamTex) AGAINST THE
+	 * CLIENT'S SURFACE.
+	 *
+	 * The cycle of register scans (b677-b685) answered its question --
+	 * no per-fragment coordinate reaches the shader through either lever
+	 * -- and a scan program does not fetch. This boot selects the one
+	 * program in the table that DOES fetch, and the subject switch above
+	 * points its descriptor at the client's surface. Nothing else about
+	 * the band changes: same geometry, same viewport transform, same
+	 * box, same witness discipline.
+	 */
 	{
 		static uint32_t scanN;
-		static const uint32_t scanProg[4] = {
-			A306_BAND_PROG_REGSCANA, A306_BAND_PROG_SCAN456,
-			A306_BAND_PROG_SCAN789,  A306_BAND_PROG_DISC
-		};
 
-		gOP2BandProg = scanProg[scanN++ & 3U];
+		gOP2BandProg = A306_BAND_PROG_SAMPLER;
+		scanN++;
 
 		/*
 		 * The image identifies itself. Without this line the capture is
-		 * indistinguishable from a b678 or a b679 boot, and b678's own
-		 * runner refused exactly that ambiguity.
+		 * indistinguishable from a b685 boot, and the b684 lesson was
+		 * that a once-per-boot line falls out of the ramoops ring --
+		 * so the identity is ALSO the prefix of the per-draw witness.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b685 FRAGCOORD R1X+IJ -- "
-			    "fo6/fo7/fo8/fo11 cycle; HLSQ_CONTROL_1 XY "
-			    "-> regid(1,0) = r1.x AND b681's IJ pair on; "
-			    "the histogram prints the BOUNDING BOX of "
-			    "every distinct dword\n");
+			IOLog("OP2 GPU8916 F4b-2b: b686 SURFSAMPLE -- the band "
+			    "runs fo1 (kIr3SamTex, UV = c0.xy) with the "
+			    "CLIENT'S SURFACE as mip[0]; probes are scanned "
+			    "non-zero texels below row 512; predict the "
+			    "CPU-read dword\n");
 		}
 	}
 	/*
@@ -27410,9 +27492,13 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 				gOP2TexSurfPitch = s->bytesPerRow;
 				for (i = 0; i < A306_TEX_UV_PROBES; i++) {
 					union { uint32_t u; float f; } c;
+					union { uint32_t u; float f; } uu;
+					union { uint32_t u; float f; } vv;
 					uint32_t tx, ty;
 					uint64_t off;
 					uint32_t v = 0U;
+					uint32_t found = 0U;
+					uint32_t bandH, y0, y1, yy, xx;
 
 					c.u = kOp2TexUVSurf[i].bits;
 					tx = (uint32_t)(c.f *
@@ -27429,9 +27515,76 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 						    (kaddr + (uintptr_t)off);
 						nread++;
 					}
+					/*
+					 * b686 -- THE FIXED PROBE IS THE
+					 * FALLBACK; THE SCAN IS THE PROBE.
+					 *
+					 * Rows below A306_TEX_SCAN_ROW0 are
+					 * the client's frame: the band's own
+					 * fill and draw cover rows 0..511.
+					 * Each probe owns a third of the
+					 * rest, so the three probes sample
+					 * three different places, and the
+					 * first non-zero dword in each band
+					 * becomes the texel. The centre UV
+					 * is computed here, beside the read
+					 * that predicts it, so the two
+					 * cannot disagree about which texel
+					 * is being named.
+					 */
+					gOP2TexSurfUVU[i] =
+					    kOp2TexUVSurf[i].bits;
+					gOP2TexSurfUVV[i] =
+					    kOp2TexUVSurf[i].bits;
+					if (kaddr != 0U &&
+					    gOP2TexSurfH > A306_TEX_SCAN_ROW0) {
+						bandH = (gOP2TexSurfH -
+						    A306_TEX_SCAN_ROW0) /
+						    A306_TEX_UV_PROBES;
+						y0 = A306_TEX_SCAN_ROW0 +
+						    i * bandH;
+						y1 = (i ==
+						    A306_TEX_UV_PROBES - 1U) ?
+						    gOP2TexSurfH : y0 + bandH;
+						for (yy = y0;
+						    yy < y1 && !found;
+						    yy += A306_TEX_SCAN_STEP) {
+							for (xx = 0U;
+							    xx < gOP2TexSurfW;
+							    xx += A306_TEX_SCAN_STEP) {
+								off = (uint64_t)
+								    gOP2TexSurfOff +
+								    (uint64_t)yy *
+								    gOP2TexSurfPitch +
+								    (uint64_t)xx * 4U;
+								if (off + 4U >
+								    (uint64_t)s->allocSize) {
+									continue;
+								}
+								v = *(const uint32_t *)
+								    (kaddr +
+								    (uintptr_t)off);
+								if (v != 0U) {
+									found = 1U;
+									tx = xx;
+									ty = yy;
+									break;
+								}
+							}
+						}
+					}
+					if (found) {
+						uu.f = ((float)tx + 0.5f) /
+						    (float)gOP2TexSurfW;
+						vv.f = ((float)ty + 0.5f) /
+						    (float)gOP2TexSurfH;
+						gOP2TexSurfUVU[i] = uu.u;
+						gOP2TexSurfUVV[i] = vv.u;
+					}
 					gOP2TexSurfTX[i] = tx;
 					gOP2TexSurfTY[i] = ty;
 					gOP2TexSurfPred[i] = v;
+					gOP2TexSurfScan[i] = found;
 				}
 				if (!gOP2TexSurfSaid) {
 					gOP2TexSurfSaid = true;
@@ -27682,12 +27835,47 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			    "%s; predict texel (%u,%u) -> 0x%08x\n",
 			    (unsigned)w, (unsigned)h, (unsigned)gOP2TexUVN,
 			    (unsigned)(surf ?
-			    kOp2TexUVSurf[gOP2TexUVN - 1U].bits :
+			    gOP2TexSurfUVU[gOP2TexUVN - 1U] :
 			    kOp2TexUV[gOP2TexUVN - 1U].bits),
 			    kOp2FsProgs[gOP2BandProg].name,
 			    (unsigned)p[0], (unsigned)p[1],
 			    surf ? "the CLIENT'S surface (CPU read)" : "page C",
 			    (unsigned)tx, (unsigned)ty, (unsigned)hit);
+		}
+		/*
+		 * b686 -- THE WITNESS, WITH THE IDENTITY FOLDED IN.
+		 *
+		 * The b684 lesson: a once-per-boot identity line falls out of
+		 * the ramoops ring, so the per-draw witness carries the
+		 * identity string itself. This line is the precondition of
+		 * the whole boot -- it names the program (and its first two
+		 * instruction dwords, so the page's content is checkable
+		 * against the table), the surface the descriptor describes,
+		 * the probe index, the scanned texel and its UV, and the dword
+		 * the CPU read there. The verdict compares the histogram of
+		 * the same draw against `pred` and refuses a boot whose
+		 * probes are all `scan 0` (the degenerate case: nothing
+		 * non-zero below row 512, e.g. after the client quad's zero
+		 * fill, and a zero prediction is not a measurement).
+		 */
+		if (gOP2BandProg == A306_BAND_PROG_SAMPLER) {
+			IOLog("OP2 GPU8916 F4b-2b: b686 SURFSAMPLE band %ux%u "
+			    "prog %s op 0x%08x 0x%08x surf 0x%08x probe %u "
+			    "texel %u,%u uv 0x%08x 0x%08x pred 0x%08x "
+			    "scan %u\n",
+			    (unsigned)w, (unsigned)h,
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)p[0], (unsigned)p[1],
+			    (unsigned)gOP2TexSurfPhys,
+			    (unsigned)gOP2TexUVN,
+			    (unsigned)tx, (unsigned)ty,
+			    (unsigned)(surf ?
+			    gOP2TexSurfUVU[gOP2TexUVN - 1U] : 0U),
+			    (unsigned)(surf ?
+			    gOP2TexSurfUVV[gOP2TexUVN - 1U] : 0U),
+			    (unsigned)hit,
+			    (unsigned)(surf ?
+			    gOP2TexSurfScan[gOP2TexUVN - 1U] : 0U));
 		}
 	}
 	IOLog("OP2 GPU8916 F4b-2b: b623 band %ux%u var %u -- the varying is "
