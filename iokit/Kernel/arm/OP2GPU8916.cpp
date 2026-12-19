@@ -5201,6 +5201,9 @@ static uint32_t gOP2TexSurfH;
 static uint32_t gOP2TexSurfPitch;
 static bool     gOP2TexSurfSaid;        /* the three CPU-read predictions */
 static bool     gOP2B688Said;           /* b688: the marker texels were written */
+static bool     gOP2B689Said;           /* b689: the third marker was written */
+static uint32_t gOP2B689On;             /* b689: this draw is a scissor strip */
+static uint32_t gOP2B689Strip;          /* b689: 0..3, the strip this draw paints */
 static bool     gOP2TexOtherSaid;       /* the first non-band descriptor */
 /*
  * b672 -- ONE EXPRESSION, FOUR READERS: WHAT IS THIS DRAW'S TEXTURE SUBJECT?
@@ -5383,6 +5386,45 @@ static uint32_t gOP2TexSurfTY[A306_TEX_UV_PROBES];
 #define A306_B688_MARK2   0xa5a5a5a5U
 #define A306_B688_MARK_TX 300U
 #define A306_B688_MARK_DY 400U
+/*
+ * b689 -- THE STRIP RAMP. b688 proved the UV selects the texel on the
+ * client's surface (three UVs, three texels). This boot asks whether the
+ * driver can PLACE those texels: four constant-UV band draws, each confined
+ * by the screen scissor to its own 16-column strip of the 64x64 measurement
+ * box, so the box shows four adjacent column ranges carrying four different
+ * texels -- a piecewise-constant ramp built with no varying.
+ *
+ *   strip 0  cols  0..15  texel (0,512)   0x40404040  the surface's own dword
+ *   strip 1  cols 16..31  texel (300,1477) 0x5a5a5a5a  b688 marker 1
+ *   strip 2  cols 32..47  texel (300,2042) 0xa5a5a5a5  b688 marker 2
+ *   strip 3  cols 48..63  texel (600,512)  0xc3c3c3c3  MARK3, written below
+ *
+ * Strip 3 shares its ROW with strip 0 and differs only in the COLUMN, so a
+ * value of 0xc3c3c3c3 there isolates u as the column selector (b688 varied u
+ * and v together for probe 1). The UVs are the texel centres computed with
+ * the same float arithmetic the scan uses (u = (tx+0.5)/1242,
+ * v = (ty+0.5)/2208) and match b688's measured probe UVs bit for bit.
+ */
+#define A306_B689_MARK3     0xc3c3c3c3U
+#define A306_B689_MARK3_TX  600U
+#define A306_B689_MARK3_TY  512U
+#define A306_B689_STRIPS    4U
+#define A306_B689_STRIP_W   16U
+static const uint32_t kOp2B689UVU[A306_B689_STRIPS] = {
+	0x39d310e7U, 0x3e77c157U, 0x3e77c157U, 0x3ef78c93U
+};
+static const uint32_t kOp2B689UVV[A306_B689_STRIPS] = {
+	0x3e6dae60U, 0x3f2b4deaU, 0x3f6ccfc5U, 0x3e6dae60U
+};
+static const uint32_t kOp2B689Pred[A306_B689_STRIPS] = {
+	0x40404040U, 0x5a5a5a5aU, 0xa5a5a5a5U, 0xc3c3c3c3U
+};
+static const uint32_t kOp2B689TX[A306_B689_STRIPS] = {
+	0U, 300U, 300U, 600U
+};
+static const uint32_t kOp2B689TY[A306_B689_STRIPS] = {
+	512U, 1477U, 2042U, 512U
+};
 static uint32_t gOP2TexSurfUVU[A306_TEX_UV_PROBES];
 static uint32_t gOP2TexSurfUVV[A306_TEX_UV_PROBES];
 static uint32_t gOP2TexSurfScan[A306_TEX_UV_PROBES];
@@ -8829,7 +8871,19 @@ OP2GPU8916::drawPrepare(void)
 		 * makes the arm sweep's own draws a second, unchanged subject in
 		 * the same boot rather than a second variable.
 		 */
-		if (gOP2TexUVN != 0U && gOP2TexUVN <= A306_TEX_UV_PROBES) {
+		if (gOP2B689On != 0U) {
+			/*
+			 * b689 -- THE STRIP'S OWN UV. The strip table is fixed:
+			 * each strip names one known texel (the surface's own
+			 * dword and the three markers), so the coordinate and
+			 * the prediction come from the same row of one table
+			 * and cannot disagree.
+			 */
+			const uint32_t k = gOP2B689Strip % A306_B689_STRIPS;
+
+			c[0] = kOp2B689UVU[k];
+			c[1] = kOp2B689UVV[k];
+		} else if (gOP2TexUVN != 0U && gOP2TexUVN <= A306_TEX_UV_PROBES) {
 			/*
 			 * b634 -- THE COORDINATE AND THE PREDICTION MUST COME
 			 * FROM THE SAME TABLE.
@@ -27230,6 +27284,27 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		gOP2C3ScissorW = clipW;
 	}
 	/*
+	 * b689 -- THE STRIP, SET UNDER THE LOCK FOR THE SAME REASON AS THE
+	 * SCISSOR ABOVE.
+	 *
+	 * Each band draw paints one 16-column strip of the target: the strip
+	 * index cycles 0,1,2,3 over successive draws, the screen scissor
+	 * origin is 16*strip and its width is 16, and drawPrepare() reads the
+	 * same index to write that strip's constant UV. Both readers -- the
+	 * stream builder's scissor and drawPrepare's c0.xy -- read the one
+	 * global, so the placement and the coordinate cannot disagree.
+	 *
+	 * Cleared on both exit paths below, like every other one-draw override.
+	 */
+	{
+		static uint32_t stripN;
+
+		gOP2B689Strip = stripN++ % A306_B689_STRIPS;
+		gOP2B689On = 1U;
+		gOP2C3ScissorX = gOP2B689Strip * A306_B689_STRIP_W;
+		gOP2C3ScissorW = A306_B689_STRIP_W;
+	}
+	/*
 	 * b603 -- THE VARYING, SET UNDER THE LOCK FOR THE SAME REASON.
 	 *
 	 * It is read twice, both times while the stream is being built inside
@@ -27381,12 +27456,13 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * so the identity is ALSO the prefix of the per-draw witness.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b688 UVDMARK -- the band "
+			IOLog("OP2 GPU8916 F4b-2b: b689 STRIPRAMP -- the band "
 			    "runs fo1 (kIr3SamTex, UV = c0.xy) with the "
-			    "CLIENT'S SURFACE as mip[0]; the driver writes a "
-			    "distinct marker dword at a texel in probe 2's "
-			    "and probe 3's third; predict each probe's own "
-			    "CPU-read dword\n");
+			    "CLIENT'S SURFACE as mip[0]; four constant-UV "
+			    "draws each paint one 16-column strip of the "
+			    "box, scissored by scx = 16*strip, sampling "
+			    "0x40404040 / 0x5a5a5a5a / 0xa5a5a5a5 / "
+			    "0xc3c3c3c3 in turn\n");
 		}
 	}
 	/*
@@ -27603,45 +27679,39 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 						 * the b590 sentinel fill
 						 * does.
 						 */
-						if (i == 1U || i == 2U) {
+						if (i == 0U || i == 1U || i == 2U) {
 							const uint32_t mark =
-							    (i == 1U) ?
-							    A306_B688_MARK1 :
-							    A306_B688_MARK2;
-							uint32_t mxx =
+							    (i == 0U) ? A306_B689_MARK3 :
+							    ((i == 1U) ? A306_B688_MARK1 : A306_B688_MARK2);
+							uint32_t mxx = (i == 0U) ? A306_B689_MARK3_TX :
 							    A306_B688_MARK_TX;
-							uint32_t myy = y0 +
-							    A306_B688_MARK_DY;
+							uint32_t myy = (i == 0U) ? A306_B689_MARK3_TY :
+							    (y0 + A306_B688_MARK_DY);
 
-							if (mxx < gOP2TexSurfW &&
-							    myy < y1) {
-								off = (uint64_t)
-								    gOP2TexSurfOff +
-								    (uint64_t)myy *
-								    gOP2TexSurfPitch +
+							if (mxx < gOP2TexSurfW && myy < y1) {
+								off = (uint64_t)gOP2TexSurfOff +
+								    (uint64_t)myy * gOP2TexSurfPitch +
 								    (uint64_t)mxx * 4U;
-								if (off + 4U <=
-								    (uint64_t)s->allocSize) {
-									uint32_t *mp =
-									    (uint32_t *)
-									    (kaddr +
-									    (uintptr_t)
-									    off);
-									uint32_t was =
-									    *mp;
+								if (off + 4U <= (uint64_t)s->allocSize) {
+									uint32_t *mp = (uint32_t *)(kaddr +
+									    (uintptr_t)off);
+									uint32_t was = *mp;
 
 									*mp = mark;
-									op2_flush_dcache(
-									    (vm_offset_t)
-									    mp, 4U);
-									if (!gOP2B688Said) {
+									op2_flush_dcache((vm_offset_t)mp, 4U);
+									if (i == 0U) {
+										if (!gOP2B689Said) {
+											gOP2B689Said = true;
+											IOLog("OP2 GPU8916 F4b-2b: b689 STRIPRAMP wrote mark3 texel %u,%u 0x%08x (was 0x%08x)\n",
+											    (unsigned)mxx, (unsigned)myy,
+											    (unsigned)mark, (unsigned)was);
+										}
+									} else if (!gOP2B688Said) {
 										gOP2B688Said = true;
 										IOLog("OP2 GPU8916 F4b-2b: b688 UVDMARK wrote probe %u texel %u,%u 0x%08x (was 0x%08x)\n",
 										    (unsigned)(i + 1U),
-										    (unsigned)mxx,
-										    (unsigned)myy,
-										    (unsigned)mark,
-										    (unsigned)was);
+										    (unsigned)mxx, (unsigned)myy,
+										    (unsigned)mark, (unsigned)was);
 									}
 								}
 							}
@@ -28002,25 +28072,25 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * fill, and a zero prediction is not a measurement).
 		 */
 		if (gOP2BandProg == A306_BAND_PROG_SAMPLER) {
-			IOLog("OP2 GPU8916 F4b-2b: b688 UVDMARK band %ux%u "
-			    "prog %s op 0x%08x 0x%08x surf 0x%08x probe %u "
-			    "texel %u,%u uv 0x%08x 0x%08x pred 0x%08x "
-			    "scan %u distinct %u\n",
+			const uint32_t sk =
+			    gOP2B689Strip % A306_B689_STRIPS;
+
+			IOLog("OP2 GPU8916 F4b-2b: b689 STRIPRAMP band %ux%u "
+			    "prog %s op 0x%08x 0x%08x surf 0x%08x strip %u "
+			    "scx %u scw %u texel %u,%u uv 0x%08x 0x%08x "
+			    "pred 0x%08x\n",
 			    (unsigned)w, (unsigned)h,
 			    kOp2FsProgs[gOP2BandProg].name,
 			    (unsigned)p[0], (unsigned)p[1],
 			    (unsigned)gOP2TexSurfPhys,
-			    (unsigned)gOP2TexUVN,
-			    (unsigned)tx, (unsigned)ty,
-			    (unsigned)(surf ?
-			    gOP2TexSurfUVU[gOP2TexUVN - 1U] : 0U),
-			    (unsigned)(surf ?
-			    gOP2TexSurfUVV[gOP2TexUVN - 1U] : 0U),
-			    (unsigned)hit,
-			    (unsigned)(surf ?
-			    gOP2TexSurfScan[gOP2TexUVN - 1U] : 0U),
-			    (unsigned)(surf ?
-			    gOP2TexSurfDistinct[gOP2TexUVN - 1U] : 0U));
+			    (unsigned)sk,
+			    (unsigned)gOP2C3ScissorX,
+			    (unsigned)gOP2C3ScissorW,
+			    (unsigned)kOp2B689TX[sk],
+			    (unsigned)kOp2B689TY[sk],
+			    (unsigned)kOp2B689UVU[sk],
+			    (unsigned)kOp2B689UVV[sk],
+			    (unsigned)kOp2B689Pred[sk]);
 		}
 	}
 	IOLog("OP2 GPU8916 F4b-2b: b623 band %ux%u var %u -- the varying is "
@@ -28183,6 +28253,9 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		gOP2BandAlpha = 0U;    /* b601: and the alpha with it */
 		gOP2BandClipW = 0U;    /* b602: and the scissor */
 		gOP2C3ScissorW = 0U;
+		gOP2C3ScissorX = 0U;   /* b689: and its origin */
+		gOP2B689On = 0U;       /* b689: and the strip */
+		gOP2B689Strip = 0U;
 		gOP2BandVar = 0U;      /* b603: and the varying */
 		gOP2BandTex = 0U;      /* b618: and the band's texture state */
 		gOP2BandProg = 0U;     /* b632: and the sampler override */
@@ -28236,6 +28309,9 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	gOP2BandAlpha = 0U;        /* b601: and so is the alpha */
 	gOP2BandClipW = 0U;        /* b602: and the scissor */
 	gOP2C3ScissorW = 0U;
+	gOP2C3ScissorX = 0U;       /* b689: and its origin */
+	gOP2B689On = 0U;           /* b689: and the strip */
+	gOP2B689Strip = 0U;
 	gOP2BandVar = 0U;          /* b603: and the varying */
 	gOP2BandTex = 0U;          /* b618: and the band's texture state */
 	gOP2BandProg = 0U;         /* b632: and the sampler override */
