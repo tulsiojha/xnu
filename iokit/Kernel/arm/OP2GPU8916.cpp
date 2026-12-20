@@ -5472,6 +5472,55 @@ static uint32_t gOP2TexSurfTY[A306_TEX_UV_PROBES];
 #define A306_B690_MARK3_TY  512U
 #define A306_B690_STRIPS    4U
 #define A306_B690_STRIP_W   16U
+/*
+ * b693 -- ONE CONSTANT BLOCK PER STRIP, AT ITS OWN ADDRESS.
+ *
+ * b692 (§7.256) closed the write half: the CPU page held every strip's own UV
+ * at submission, the dcache was flushed, and the FS still read the block that
+ * was current two draws earlier (`page_fresh_echo_stale`). So the stale is in
+ * the DELIVERY -- the CP's indirect const load, HLSQ's capture or the SP's
+ * copy -- and the one lever this project has ever found against an
+ * address-keyed stale is b436's: a descriptor at a SECOND ADDRESS collapses
+ * it. `gOP2C3FsConstOff` already exists for exactly this: it is the offset the
+ * load names (`base = gOP2ConstPhys + gOP2C3FsConstOff`) and the offset the
+ * tag is written at. b693 only makes it the strip's slot instead of 0.
+ *
+ * b693 run 2 -- THE FIRST SLOT BASE COLLIDED WITH THE TEXTURE DESCRIPTORS.
+ * The page is NOT free above 191: op2_c3_tex_state() writes the sampler,
+ * constant and mip descriptors into the SAME page at A306_TEX_PAGE_SAMP 256,
+ * A306_TEX_PAGE_CONST 264, A306_TEX_PAGE_MIP 280 and A306_TEX_PAGE_MIP_B 336
+ * (14 dwords each, so the table ends at 392). A base of 256 put slots 0 and 1
+ * on top of those words: strip 0's page read 0x4cc06880 (a descriptor dword)
+ * and the verdict refused `invalid_page_line` (page c0.z != witness c0z) --
+ * a refused measurement, not a stale one. The base moves to 512, above the
+ * descriptor table and below nothing else this driver writes: the page's
+ * occupied ranges are 0..63 (FS block), 64..127 (VS block), 128..191 (arm 6's
+ * zero block) and 256..391 (texture descriptors), so 512..1023 is free for
+ * four 128-byte slots (the indirect load names 8 units = 32 dwords = 128 B).
+ */
+#define A306_B693_SLOT_BASE  512U
+#define A306_B693_SLOT_BYTES 128U
+/*
+ * b694 -- ONE EXPRESSION FOR THE BLOCK OFFSET.
+ *
+ * The offset is read in three places that must agree: the tag/UV write in
+ * drawPrepare() (`tagOff`), the global the stream builder turns into the
+ * load's base (`gOP2C3FsConstOff`), and the b694 witness line's `off`
+ * field. Three copies of one expression is the defect class this file has
+ * paid for before; the helper is the one copy.
+ */
+static uint32_t
+op2_b693_block_off(void)
+{
+	if (gOP2FsWhere == 6U) {
+		return 128U;
+	}
+	if (gOP2B690On != 0U) {
+		return A306_B693_SLOT_BASE + A306_B693_SLOT_BYTES *
+		    (gOP2B690Strip % A306_B690_STRIPS);
+	}
+	return 0U;
+}
 static const uint32_t kOp2B690UVU[A306_B690_STRIPS] = {
 	0x3e77c157U, 0x3ef78c93U, 0x39d310e7U, 0x3e77c157U
 };
@@ -8936,7 +8985,14 @@ OP2GPU8916::drawPrepare(void)
 		 * arm's offset. Reading it here would be the b565 defect
 		 * class -- a capture from another arm presented as this one.
 		 */
-		const uint32_t tagOff = (gOP2FsWhere == 6U) ? 128U : 0U;
+		/*
+		 * b693 -- AND THE BAND'S ECHO DRAWS WRITE TO THEIR STRIP'S OWN
+		 * SLOT. Same write, same flush, different 128-byte block: the
+		 * load will name the same slot (gOP2C3FsConstOff below), so
+		 * the address and the write cannot disagree. The arm sweep's
+		 * 0 and 128 are untouched.
+		 */
+		const uint32_t tagOff = op2_b693_block_off();
 		uint32_t *c = (uint32_t *)((uintptr_t)gOP2ConstVirt + tagOff);
 		/*
 		 * b599 -- WHOSE TAG GOES IN THE FIELD.
@@ -9581,7 +9637,13 @@ OP2GPU8916::drawPrepare(void)
 	 * write: leaving it at 128 would silently move the panel paths'
 	 * constants too.
 	 */
-	gOP2C3FsConstOff = (gOP2FsWhere == 6U) ? 128U : 0U;
+	/*
+	 * b693 -- THE SAME EXPRESSION AS THE WRITE ABOVE, so the block the
+	 * load names is the block drawPrepare() wrote. Kept as its own
+	 * statement because this is the global the stream builder reads at
+	 * 16259 and the other paths also assign it.
+	 */
+	gOP2C3FsConstOff = op2_b693_block_off();
 
 	/*
 	 * b428 -- the vertex buffer, in a page the VFD can fetch from.
@@ -26857,6 +26919,53 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 			    (unsigned)gOP2C3Geom->w, (unsigned)gOP2C3Geom->h,
 			    (unsigned)gOP2C3Geom->pitch);
 		}
+		/*
+		 * b692 -- THE PAGE AT SUBMISSION TIME, READ FROM THE CPU.
+		 *
+		 * b691's echo (§7.254) settled where the stale read is: strips
+		 * 2 and 3 -- draws 3 and 4 of a pass -- echoed 0xff803b7b,
+		 * strip 1's constant block, while strips 0 and 1 echoed
+		 * their own. So the FS read UV[1]'s block for the last two
+		 * draws of a pass. What b691 cannot say is whether the page
+		 * ITSELF held UV[1] at that moment (the write did not land:
+		 * gOP2B690Strip and the write disagree, or the write is lost
+		 * before the flush) or whether the page held the strip's own
+		 * UV and the DELIVERY of the block was stale (the CP's
+		 * indirect load, the HLSQ capture or the SP's copy).
+		 *
+		 * The page is read HERE, after drawPrepare() has written
+		 * c[0..2] and flushed (b586's flush, every call) and after
+		 * the control draw retired, at the offset the FS const load
+		 * will name: base = gOP2ConstPhys + gOP2C3FsConstOff, eight
+		 * units from A306_FS_CONST_DSTOFF, so the first four dwords
+		 * of the block are c0.{x,y,z,w} = the words this line prints.
+		 * Nothing between drawPrepare() and this line writes the
+		 * page, so this is the CPU's own account of what the
+		 * submission is about to name.
+		 *
+		 * One variable: this print. The program (fo13), the strips,
+		 * the scissor and the UV table are b691's, byte for byte.
+		 */
+		if (gOP2M3BandW != 0U && gOP2B690On != 0U &&
+		    (gOP2BandProg == A306_BAND_PROG_ECHO ||
+		    gOP2BandProg == A306_BAND_PROG_SAMPLER) &&
+		    gOP2ConstVirt != NULL) {
+			const uint32_t poff = gOP2C3FsConstOff;
+			const uint32_t *pg = (const uint32_t *)
+			    ((uintptr_t)gOP2ConstVirt + poff);
+			const uint32_t sk2 =
+			    gOP2B690Strip % A306_B690_STRIPS;
+
+			IOLog("OP2 GPU8916 F4b-2b: b692 PAGE band %ux%u "
+			    "strip %u off %u cpu 0x%08x 0x%08x 0x%08x "
+			    "0x%08x want 0x%08x 0x%08x\n",
+			    (unsigned)gOP2M3BandW, (unsigned)gOP2M3BandH,
+			    (unsigned)sk2, (unsigned)poff,
+			    (unsigned)pg[0], (unsigned)pg[1],
+			    (unsigned)pg[2], (unsigned)pg[3],
+			    (unsigned)kOp2B690UVU[sk2],
+			    (unsigned)kOp2B690UVV[sk2]);
+		}
 		if (!drawInto(tgt, kb, total, box, "surface", &m)) {
 			gOP2DrawStride = A306_DRAW_BOX_MAX;
 			gOP2C3Geom = &kGeom64;
@@ -27557,7 +27666,18 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	{
 		static uint32_t scanN;
 
-		gOP2BandProg = A306_BAND_PROG_ECHO;
+		/*
+		 * b694 -- THE SAMPLER AGAIN, WITH THE BLOCK AT THE STRIP'S
+		 * OWN SLOT. b693 measured that the stale constant block was
+		 * keyed by ADDRESS: with the block at 512 + 128*strip every
+		 * echo draw read its own block. b689/b690's strip sampler
+		 * failed on strips 2 and 3 (they repeated strip 1's texel)
+		 * because the block was at the shared address 0. b694 is
+		 * b690's stream (fo1 kIr3SamTex, client surface as mip[0],
+		 * permuted UV table, 16-column scissor) with b693's slot
+		 * rotation: every strip should now sample its own texel.
+		 */
+		gOP2BandProg = A306_BAND_PROG_SAMPLER;
 		scanN++;
 
 		/*
@@ -27571,10 +27691,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * byte, so the one variable is the fragment program.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b691 ECHO -- the band runs "
-			    "fo13 (kIr3CopyConst, mov r0<-c0): the colour IS "
-			    "the c0 block the FS read; same strips, scissor "
-			    "and UV table as b690\n");
+			IOLog("OP2 GPU8916 F4b-2b: b694 ROTATE -- the band "
+			    "runs the sampler (fo1, kIr3SamTex) on the "
+			    "client's surface with b693's per-strip block "
+			    "slot (off = 512 + 128*strip): every strip "
+			    "should sample its own texel\n");
 		}
 	}
 	/*
@@ -28244,15 +28365,16 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			const uint32_t sk =
 			    gOP2B690Strip % A306_B690_STRIPS;
 
-			IOLog("OP2 GPU8916 F4b-2b: b690 PERMUTE band %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b694 ROTATE band %ux%u "
 			    "prog %s op 0x%08x 0x%08x surf 0x%08x strip %u "
-			    "scx %u scw %u texel %u,%u uv 0x%08x 0x%08x "
-			    "pred 0x%08x\n",
+			    "off %u scx %u scw %u texel %u,%u "
+			    "uv 0x%08x 0x%08x pred 0x%08x\n",
 			    (unsigned)w, (unsigned)h,
 			    kOp2FsProgs[gOP2BandProg].name,
 			    (unsigned)p[0], (unsigned)p[1],
 			    (unsigned)gOP2TexSurfPhys,
 			    (unsigned)sk,
+			    (unsigned)op2_b693_block_off(),
 			    (unsigned)gOP2C3ScissorX,
 			    (unsigned)gOP2C3ScissorW,
 			    (unsigned)kOp2B690TX[sk],
