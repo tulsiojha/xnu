@@ -4467,6 +4467,31 @@ static const struct op2_fs_prog kOp2FsProgs[] = {
 	 * equality, different instruction category.
 	 */
 	{ "ca_uber_fragment_lp0_cp0_fo12", kIr3Cat1,       0x00000000U },
+	/*
+	 * b691 -- fo13 IS kIr3CopyConst: `mov r0.{x,y,z,w}, c0.{x,y,z,w}`.
+	 *
+	 * The sampler answered "which texel did the UV pick"; b690 showed
+	 * strips 2 and 3 picked strip 1's texel while strips 0 and 1 picked
+	 * their own. That leaves two worlds: the constant block the FS read
+	 * was UV[1]'s for draws 3 and 4 (a stale constant block), or the
+	 * block was fresh and the TP/sampler read a stale texel. A program
+	 * that does NOT sample separates them: the colour IS c0, so the
+	 * measured dword reports the constant block the FS actually read.
+	 *
+	 * With the band's per-strip c0 = (u, v, c0z, 1.0) the echo is
+	 *   0xff000000 | round(c0z*255)<<16 | round(v*255)<<8 | round(u*255)
+	 * (r0.x->B, r0.y->G, r0.z->R, r0.w->A; b387/b542 measured the
+	 * round-to-nearest UNORM8 conversion: 0.25->0x40, 0.5->0x80,
+	 * 0.75->0xbf, 1.0->0xff). The four strip predictions are distinct
+	 * and none equals the static kFsConst block 0xffbf8040, so "the
+	 * page's block", "the static block", "another strip's block" and
+	 * "no echo at all" are four different dwords.
+	 *
+	 * fo1 stays the sampler byte for byte: b686-b690's readings rest on
+	 * it, and a boot must not quietly change the meaning of an earlier
+	 * measurement.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo13", kIr3CopyConst,  0xffbf8040U },
 };
 #define OP2_FS_PROG_COUNT (sizeof(kOp2FsProgs) / sizeof(kOp2FsProgs[0]))
 /* Which entry drawPrepare() places at the FS offset. 0 is the old behaviour. */
@@ -5193,6 +5218,16 @@ static uint32_t gOP2TexUVSeq;
 #define A306_BAND_PROG_SCANDEF  10U
 #define A306_BAND_PROG_DISC     11U   /* b678: fo11, same-draw reference */
 #define A306_BAND_PROG_CAT1     12U   /* b679: fo12, same question via cat1 mov */
+/*
+ * b691 -- WHICH ENTRY THE BAND RUNS THIS BOOT: THE ECHO.
+ *
+ * 13 is kIr3CopyConst (mov r0 <- c0). It samples nothing, so its output
+ * IS the constant block the FS read -- the one instrument that can tell
+ * "the constant block was stale" from "the block was fresh and the fetch
+ * was stale". Same four strips, same scissor, same UV table as b690: the
+ * one variable is the fragment program.
+ */
+#define A306_BAND_PROG_ECHO     13U
 
 static uint32_t gOP2TexSurfPhys;
 static uint32_t gOP2TexSurfOff;
@@ -8523,6 +8558,45 @@ op2_b582_arm_const(uint32_t arm)
 	return ((127U + j - 9U) << 23) | ((m - (1U << j)) << (23U - j));
 }
 
+/*
+ * b691 -- THE ECHO PREDICTION: the dword kIr3CopyConst must write for the
+ * c0 block (u, v, c0z, 1.0).
+ *
+ * The RB stores r0.x -> B, r0.y -> G, r0.z -> R, r0.w -> A as UNORM8 and
+ * rounds to nearest -- b387/b542 measured kFsConst's (0.25, 0.5, 0.75,
+ * 1.0) storing as 0xffbf8040. So:
+ *
+ *   B = round(u*255)   G = round(v*255)   R = round(c0z*255)   A = 0xff
+ *
+ * Computed field by field from the float BITS the const page receives, so
+ * the witness's prediction and the page cannot disagree -- and printed
+ * beside the value it predicts rather than typed as a literal (b566).
+ * The four strip UVs and the band's c0z sit far from a .5 boundary
+ * (u*255 = 61.697/123.291/0.103, v*255 = 235.887/59.188/170.635,
+ * c0z*255 = 128.496), so the rounding mode cannot flip a prediction.
+ */
+static uint32_t
+op2_b691_unorm8(uint32_t fbits)
+{
+	float f;
+
+	memcpy(&f, &fbits, 4);
+	if (!(f > 0.0f)) {
+		return 0U;              /* zero, negative or NaN -> 0 */
+	}
+	if (f >= 1.0f) {
+		return 255U;
+	}
+	return (uint32_t)(f * 255.0f + 0.5f);
+}
+
+static uint32_t
+op2_b691_echo(uint32_t u, uint32_t v, uint32_t z)
+{
+	return 0xff000000U | (op2_b691_unorm8(z) << 16) |
+	    (op2_b691_unorm8(v) << 8) | op2_b691_unorm8(u);
+}
+
 /* b658: defined far below, on the wrap path; drawPrepare() needs it here. */
 static void op2_c3_ring_reprogram(volatile uint32_t *gpu, const char *why);
 
@@ -8906,6 +8980,13 @@ OP2GPU8916::drawPrepare(void)
 			 * MARK1), so the coordinate and the prediction come
 			 * from the same row of one table and cannot disagree,
 			 * and no prediction is the client's own frame.
+			 *
+			 * b691 KEEPS THIS TABLE UNCHANGED: the echo boot's
+			 * one variable is the fragment program (fo13,
+			 * kIr3CopyConst), so the UV the page receives is the
+			 * same word b690 wrote. What moves is only what the
+			 * shader DOES with c0 -- sample it (fo1) or write it
+			 * to the colour (fo13).
 			 */
 			const uint32_t k = gOP2B690Strip % A306_B690_STRIPS;
 
@@ -27476,24 +27557,24 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	{
 		static uint32_t scanN;
 
-		gOP2BandProg = A306_BAND_PROG_SAMPLER;
+		gOP2BandProg = A306_BAND_PROG_ECHO;
 		scanN++;
 
 		/*
 		 * The image identifies itself. Without this line the capture is
-		 * indistinguishable from a b685 boot, and the b684 lesson was
+		 * indistinguishable from a b690 boot, and the b684 lesson was
 		 * that a once-per-boot line falls out of the ramoops ring --
 		 * so the identity is ALSO the prefix of the per-draw witness.
+		 *
+		 * b691 -- THE ECHO: fo13 (kIr3CopyConst) instead of fo1. The
+		 * strips, the scissor and the UV table are b690's byte for
+		 * byte, so the one variable is the fragment program.
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b690 PERMUTE -- the band "
-			    "runs fo1 (kIr3SamTex, UV = c0.xy) with the "
-			    "CLIENT'S SURFACE as mip[0]; four constant-UV "
-			    "draws each paint one 16-column strip of the "
-			    "box, scissored by scx = 16*strip, sampling "
-			    "a PERMUTED strip table: strip 0 -> 0xa5a5a5a5, "
-			    "strip 1 -> 0xc3c3c3c3, strip 2 -> 0xd8d8d8d8, "
-			    "strip 3 -> 0x5a5a5a5a\n");
+			IOLog("OP2 GPU8916 F4b-2b: b691 ECHO -- the band runs "
+			    "fo13 (kIr3CopyConst, mov r0<-c0): the colour IS "
+			    "the c0 block the FS read; same strips, scissor "
+			    "and UV table as b690\n");
 		}
 	}
 	/*
@@ -28122,6 +28203,14 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			    (unsigned)(s1b >> 2), "xyzw"[s1b & 3U],
 			    (unsigned)(s1g >> 2), "xyzw"[s1g & 3U],
 			    (unsigned)(s1r >> 2), "xyzw"[s1r & 3U]);
+		} else if (gOP2BandProg == A306_BAND_PROG_ECHO) {
+			/*
+			 * b691 -- THE ECHO SAMPLES NOTHING, so no texel is
+			 * predicted here. The per-draw witness below carries
+			 * the block's own UV words, the c0.z it will get and
+			 * the dword they predict; a "predict texel" line
+			 * would describe a draw that is not the one made.
+			 */
 		} else {
 			IOLog("OP2 GPU8916 F4b-2b: b634 BAND %ux%u probe %u uv "
 			    "0x%08x prog %s op 0x%08x 0x%08x -- one texel of "
@@ -28171,6 +28260,48 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			    (unsigned)kOp2B690UVU[sk],
 			    (unsigned)kOp2B690UVV[sk],
 			    (unsigned)kOp2B690Pred[sk]);
+		}
+		/*
+		 * b691 -- THE ECHO WITNESS. One line per band draw, printed
+		 * before the draw, with the identity folded in (b684).
+		 *
+		 * It carries the program's first two instruction dwords
+		 * (`op`), the strip and its scissor origin, the two UV words
+		 * the const page will receive for this strip, the c0.z the
+		 * arm tag produces, and the dword kIr3CopyConst must write
+		 * for that block -- computed HERE from the same three words
+		 * with op2_b691_echo(), not typed. The verdict checks the
+		 * four UV words against the build's own strip table, checks
+		 * `pred` against its own recomputation from `uv`/`c0z`, and
+		 * compares the measured dword with `pred`.
+		 *
+		 * c0z is read the way drawPrepare() reads it: the band's tag
+		 * override is 0, so the sweep's arm number decides. Both are
+		 * read under the draw lock, so the witness and the page
+		 * cannot disagree about which arm this is.
+		 */
+		if (gOP2BandProg == A306_BAND_PROG_ECHO) {
+			const uint32_t sk =
+			    gOP2B690Strip % A306_B690_STRIPS;
+			const uint32_t tagN = (gOP2BandTag != 0U) ?
+			    gOP2BandTag : gOP2ArmN;
+			const uint32_t c0z = op2_b582_arm_const(tagN);
+			const uint32_t pred = op2_b691_echo(
+			    kOp2B690UVU[sk], kOp2B690UVV[sk], c0z);
+
+			IOLog("OP2 GPU8916 F4b-2b: b691 ECHO band %ux%u "
+			    "prog %s op 0x%08x 0x%08x strip %u scx %u "
+			    "scw %u uv 0x%08x 0x%08x c0z 0x%08x "
+			    "pred 0x%08x\n",
+			    (unsigned)w, (unsigned)h,
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)p[0], (unsigned)p[1],
+			    (unsigned)sk,
+			    (unsigned)gOP2C3ScissorX,
+			    (unsigned)gOP2C3ScissorW,
+			    (unsigned)kOp2B690UVU[sk],
+			    (unsigned)kOp2B690UVV[sk],
+			    (unsigned)c0z, (unsigned)pred);
 		}
 	}
 	IOLog("OP2 GPU8916 F4b-2b: b623 band %ux%u var %u -- the varying is "
