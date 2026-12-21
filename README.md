@@ -142,7 +142,7 @@ is eight independent stages, and they are at very different points:
 | 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
-**Current diagnostic state (b700–b703b, host repo `docs/11` §7.273–§7.281).** The
+**Current diagnostic state (b700–b703c, host repo `docs/11` §7.273–§7.283).** The
 fragment slot read (SRC1 of `mul.f32 r0.x/y/z, r<n>.x`) returns the previous
 draw's RGB output, per channel, regardless of render target — persistent SP
 state across fenced draws (b700–b702). b703a booted `STATE_PERSISTED`: a
@@ -152,9 +152,13 @@ band's in-stream FS declaration (`SP_FS_OBJ_START` + `CP_LOAD_STATE` FS SHADER
 10 dwords + FS CONSTANTS 16 dwords = 34 dwords, `A306_B703B_DECL2`) a second
 time per band submission does **not** clear it either — 20 `b703b DECL2 prog`
 witnesses all `dw 34 34`, fo21 `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`,
-fo20 `0x58bf8000` on surface 1. What clears the state is still open; b703c–e
-(HLSQ re-emission, shader-stage transition, `CP_INVALIDATE_STATE`) are the
-pre-planned next levers.
+fo20 `0x58bf8000` on surface 1. b703c booted `STATE_PERSISTED [hlsq_persist_map_na]`:
+an extra in-stream HLSQ control-state reload (`HLSQ_CONTROL_0..3` + VS/FS
+control + `HLSQ_FLUSH`, 10 dwords, `A306_B703C_HLSQ`) does **not** clear it
+either — 20 `b703c HLSQ prog` witnesses all `dw 10`, same readings. What clears
+the state is still open; b703d–f (shader-stage transition,
+`CP_INVALIDATE_STATE`, `FS_CTRL1 CONSTFOOTPRINT`) are the pre-planned next
+levers.
 
 **Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
 sampler, descriptor and texture page agree; it says nothing about whether the

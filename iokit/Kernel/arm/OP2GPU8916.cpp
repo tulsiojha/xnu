@@ -3398,7 +3398,16 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * the first, and changes nothing else against b703a's stream.  One
  * variable: the number of in-stream FS declarations per band draw (1 -> 2).
  */
-#define A306_B703B_DECL2        1U
+#define A306_B703B_DECL2        0U
+/*
+ * b703c -- the HLSQ control-state reload experiment (docs/11 7.282): b703a's
+ * stream with ONE change -- the band's own draw stream re-emits the HLSQ
+ * control state (HLSQ_CONTROL_0..3 with the stream's existing values,
+ * HLSQ_VS_CONTROL/HLSQ_FS_CONTROL with the bind's existing values, and an
+ * HLSQ_FLUSH; 10 dwords) immediately after the stream's existing
+ * HLSQ_CONTROL_0..3 write.  b703b's extra declaration is OFF.
+ */
+#define A306_B703C_HLSQ         1U
 /*
  * b429 -- the primitive. This is the ONE define that decides whether the panel
  * gets a square or a shape, and it changes exactly one field of exactly one
@@ -14342,7 +14351,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b703b DECL2 band "
+			IOLog("OP2 GPU8916 F4b-2d: b703c HLSQ band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
 			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
@@ -16696,6 +16705,47 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 
 	ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 1);
 	ring[w++] = CP_EVENT_HLSQ_FLUSH;
+#if A306_B703C_HLSQ
+	/*
+	 * b703c -- THE HLSQ CONTROL-STATE RELOAD (docs/11 7.282).
+	 *
+	 * b703a and b703b measured that neither a fragment program switch nor a
+	 * second in-stream program declaration clears the persistent slot read
+	 * (SRC1 of the FS mul returns the previous draw's RGB).  The next
+	 * candidate is the HLSQ control-state reload: re-emitting the HLSQ
+	 * control registers -- HLSQ_CONTROL_0..3 (the stream's own values) and
+	 * HLSQ_VS_CONTROL / HLSQ_FS_CONTROL (the bind's values, fd3's 2-dword
+	 * packet) -- followed by HLSQ_FLUSH.  The block is emitted a second
+	 * time in the BAND's own draw stream, immediately after the existing
+	 * HLSQ_CONTROL_0..3 write, so it is the last HLSQ state before the
+	 * flush/wait/draw.  One variable: the extra reload.  Dwords: type0(4)
+	 * 5 + type0(2) 3 + event 2 = 10.
+	 */
+	if (gOP2BandProg != 0U && gOP2M3BandW != 0U) {
+		const uint32_t hc[4] = {
+			A306_HLSQ0, op2_b685_hlsq1(), A306_HLSQ2,
+			op2_b685_hlsq3()
+		};
+		const uint32_t hst[2] = {
+			(A306_CONSTLEN & 0x3ffU) | (0U << 12) |
+			    ((A306_INSTRLEN & 0xffU) << 24),
+			(A306_CONSTLEN & 0x3ffU) | (128U << 12) |
+			    ((A306_INSTRLEN & 0xffU) << 24),
+		};
+		uint32_t w0 = w;
+
+		w = op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, hc, 4);
+		w = op2_c3_type0(ring, w, A3XX_HLSQ_VS_CONTROL_REG, hst, 2);
+		ring[w++] = cp_type3_packet(CP_EVENT_WRITE_OP, 1);
+		ring[w++] = CP_EVENT_HLSQ_FLUSH;
+		IOLog("OP2 GPU8916 F4b-2b: b703c HLSQ prog %s dw %u "
+		    "h0 0x%08x h1 0x%08x h2 0x%08x h3 0x%08x "
+		    "vs 0x%08x fs 0x%08x -- extra HLSQ reload\n",
+		    kOp2FsProgs[gOP2BandProg].name, (unsigned)(w - w0),
+		    (unsigned)hc[0], (unsigned)hc[1], (unsigned)hc[2],
+		    (unsigned)hc[3], (unsigned)hst[0], (unsigned)hst[1]);
+	}
+#endif
 
 	/*
 	 * b334 -- the one variable: a drain point before the draw.
@@ -28365,11 +28415,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b703b DECL2 -- the "
+			IOLog("OP2 GPU8916 F4b-2b: b703c HLSQ -- the "
 			    "band runs fo21/fo7/fo18/fo20 with fo20 "
-			    "redirected to surface 1 and the in-stream FS "
-			    "declaration emitted TWICE per band draw (b703a "
-			    "had it once)\n");
+			    "redirected to surface 1 and an extra HLSQ "
+			    "control-state reload in the band's draw "
+			    "stream (b703a had none)\n");
 		}
 	}
 	/*
@@ -28427,7 +28477,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			id = 1U;
 			if (!said702) {
 				said702 = true;
-				IOLog("OP2 GPU8916 F4b-2b: b703b REDIRECT -- fo20 "
+				IOLog("OP2 GPU8916 F4b-2b: b703c REDIRECT -- fo20 "
 				    "draws to surface 1 (scanout) instead of "
 				    "surface %u; fo21/fo7/fo18 stay on surface 2\n",
 				    (unsigned)was);
@@ -29032,7 +29082,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			 * all three slots so the capture proves which
 			 * program ran.
 			 */
-			IOLog("OP2 GPU8916 F4b-2b: b703b DECL2 %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b703c HLSQ %ux%u "
 			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
 			    "R 0x%08x/0x%08x -- distinct-channel probe: "
 			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
