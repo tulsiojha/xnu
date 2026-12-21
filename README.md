@@ -139,7 +139,7 @@ is eight independent stages, and they are at very different points:
 | 4 | **GPU execution** — a controlled 64 × 64 draw that writes its destination | **done** | `changed 4096/4096` with four fences |
 | 5 | **Texture sampling** — synthetic page, constant UV | **done** | `0xff800009` / `0xff800223` exact, uniform |
 | 6 | **Per-fragment coordinate / varying** | **not achieved** | coordinate in no probed GPR; `ldlv` wedges the SP |
-| 7 | **IOSurface integration** | **partial** | one client texture has a surface; sampled black (correct) |
+| 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
 **Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
@@ -154,17 +154,19 @@ records the boots that established it.
 
 - **Power/clock**: on MSM8916 the clock tree is **GCC** and there is **no RPM GPU
   clock vote**. Not one address from the MSM8994 driver transfers.
-- **CP bring-up**: ME held halted; VBIF/RBBM/CP programmed from mainline
-  `a3xx_hw_init()`'s **a306 branches**; both microcodes loaded, then verified by
-  reading the ME's RAM back. Unhalting the ME without an IOMMU and a ring makes
-  it fetch opcodes from address 0, so it stays halted until a ring exists.
+- **CP bring-up**: VBIF/RBBM/CP programmed from mainline `a3xx_hw_init()`'s
+  **a306 branches**; both microcodes loaded, then verified by reading the ME's
+  RAM back. The ring is created first (CP_RB_BASE = ring physical address),
+  then the ME is unhalted and submits; `fences 4/4` on every draw.
 - **Soft reset**: `a3xx_recover()`'s soft reset is **not** performed — silicon
   showed it kills the boot at that instruction, and the ME already reads halted.
   It survives behind `op2_gpu_reset=1`.
 - **Programs**: `kOp2FsProgs[]`, hand-encoded IR3 fragment programs, 10 dwords
   each (`A306_INSTRLEN` = 5), written into a page that the draw's bind names.
 - **Texture**: a synthetic 64 × 4 RGBA8 page whose texel `(x,y)` encodes itself
-  as `0xff80yyxx`, plus sampler and descriptor state.
+  as `0xff80yyxx`, plus sampler and descriptor state. The sampler also reaches
+  the client's real IOSurface (b688: three UVs → three different texels) and
+  four scissored strips each read their own texel (b694).
 
 ### Register truth
 

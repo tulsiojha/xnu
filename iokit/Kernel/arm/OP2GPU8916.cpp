@@ -2,8 +2,9 @@
  * OP2GPU8916.cpp - Adreno 306 (a3xx) bring-up for MSM8916 / vivo Y21L.
  *
  *   stage A  power the domain, ungate the clocks, read identity   [done, silicon]
- *   stage B  program VBIF/RBBM/CP, load CP microcode              [this file]
- *   stage C  IOMMU + ringbuffer + CP_ME_INIT + a submission        [not yet]
+ *   stage B  program VBIF/RBBM/CP, load CP microcode              [done, silicon]
+ *   stage C  ringbuffer + CP_ME_INIT + submissions + fences       [done, silicon]
+ *   stage D  draws, hand-encoded FS programs, textures, IOSurface [done, silicon]
  *
  * Sequence and register choices, and where each comes from
  * -------------------------------------------------------
@@ -46,14 +47,13 @@
  *      - A soft reset (RBBM_SW_RESET_CMD). Tried, and it killed the boot at
  *        that instruction -- see the comment in hwInit(). The ME already reads
  *        halted, so the reset bought nothing; it is now behind op2_gpu_reset.
- *      - CP_RB_CNTL / CP_RB_BASE / CP_ME_CNTL=0 / CP_ME_INIT. The command
- *        processor fetches from CP_RB_BASE, which on this SoC is an IOVA
- *        behind gfx_iommu (vivo.dtb qcom,iommu@1f00000, secure-id 18). With
- *        no IOMMU programmed and no ring buffer, unhalting the ME would make
- *        it fetch from address 0 -- garbage opcodes, then CP_AHB_ERROR_HALT,
- *        which wedges register access to the whole GPU block. So the
- *        microcode is loaded and verified with the ME left halted. That is
- *        stage C's problem and it needs the IOMMU first.
+ *      - The GPU SMMU is TZ-owned (vivo.dtb qcom,iommu@1f00000, secure-id
+ *        18) and this driver does not program it. The ring runs from its
+ *        physical address (CP_RB_BASE = gOP2C2.ringPhys), so no IOVA
+ *        translation is required. The ME was originally left halted because
+ *        unhalting it with no ring would have made it fetch from address 0;
+ *        stage C (op2_c3_*) now unhalts it, submits and fences, and stage D
+ *        draws (fences 4/4, `changed 4096/4096`).
  *      - RBBM_INT_0_MASK is written 0, where mainline writes A3XX_INT0_MASK.
  *        Nothing in this kernel services GPU interrupt SPI 33, so unmasking
  *        would only leave the line asserted with no owner. Error *reporting*
