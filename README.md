@@ -142,12 +142,15 @@ is eight independent stages, and they are at very different points:
 | 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
-**Current diagnostic state (b700–b703a, host repo `docs/11` §7.273–§7.278).** The
+**Current diagnostic state (b700–b703a, host repo `docs/11` §7.273–§7.279).** The
 fragment slot read (SRC1 of `mul.f32 r0.x/y/z, r<n>.x`) returns the previous
 draw's RGB output, per channel, regardless of render target — persistent SP
-state across fenced draws (b700–b702). What clears it is open; b703a
-pre-registers a program-switch experiment (slot 0 `fo6` → `fo21`, marker
-`0x69`) and is **built, not flashed**.
+state across fenced draws (b700–b702). b703a booted `STATE_PERSISTED`: a
+fragment program switch (slot 0 `fo6` → `fo21`, marker `0x69`) does **not**
+clear it — fo21 read fo20's output `0x58bf8000` as `0x69bf8000`, fo7 read
+fo21's as `0x60bf8000`, fo18 `0x50bf8099`, fo20 `0x58bf8000` on surface 1.
+What clears the state is still open; b703b–e (extra re-declaration, HLSQ
+re-emission, state invalidate) are the pre-planned next levers.
 
 **Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
 sampler, descriptor and texture page agree; it says nothing about whether the
