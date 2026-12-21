@@ -4360,6 +4360,207 @@ static const uint32_t kIr3DiscOrder[10] = {
 };
 
 /*
+ * b697 -- fo15, THE CONSTANT-B PROBE (docs/11 7.266).
+ *
+ * THE QUESTION b696 LEFT. The rail follows the B output channel (r0.x) in a
+ * fixed set of fragments, whatever the instruction slot or the source
+ * register, while r0.y/r0.z/r0.w land at the majority. Two things are still
+ * indistinguishable: the FS computed a wrong r0.x value (the mul of r1.x by
+ * c4.x went wrong in those fragments), or the FS wrote r0.x correctly and the
+ * value was replaced/not delivered after the write.
+ *
+ * fo15 is fo6 with its B slot replaced by a cat1 immediate write:
+ *
+ *   slot 0: B <- 0.5         0x3f000000 0x20444000  (mov.f32f32 r0.x, imm)
+ *   slot 1: G <- r2.x, c0.x  0x10100008 0x40C00001  (unchanged from fo6)
+ *   slot 2: R <- r3.x, c0.x  0x1010000c 0x40C00002  (unchanged from fo6)
+ *   slot 3: A <- 0xd0        0x3f50d0d1 0x20444003
+ *   slot 4: end              0x00000000 0x03000000
+ *
+ * The immediate form is the instruction class fo2/kIr3MovQuarter already uses
+ * for r0.x (0x3e800000 0x20444000), and the alpha slot of every scan program
+ * uses it with dst comp 3. 0.5 quantises to 0x80 (measured, b387/b542), and
+ * with WZYX dst comp 0 (x, the B channel) is byte 0 of the dword, so the
+ * majority of a box that delivers the constant is 0xd0404080 -- the marker
+ * 0xd0 in byte 3, R/G 0x40 in bytes 2/1, and the immediate 0x80 in byte 0.
+ *
+ * PREDICTION (docs/11 7.266), written before the flash:
+ *   flat 0xd0404080 (no minority)  -> the rail requires the mul/register read:
+ *                                     the anomaly is in the shader's B value
+ *                                     (layer 1, before the render backend).
+ *   B at the rails (0x00/0xff) in   -> the immediate write is overridden too:
+ *   the 512 quad set (112/144)        the anomaly is after the FS write.
+ */
+static const uint32_t kIr3ConstB[10] = {
+	0x3f000000U, 0x20444000U,   /* B = 0.5 (immediate, dst r0.x)        */
+	0x10100008U, 0x40C00001U,   /* G = r2.x, c0.x                       */
+	0x1010000cU, 0x40C00002U,   /* R = r3.x, c0.x                       */
+	0x3f50d0d1U, 0x20444003U,   /* A = 0xd0                             */
+	0x00000000U, 0x03000000U,   /* end                                  */
+};
+
+/*
+ * b698 -- fo17, THE CONSTANT-B PROBE WITH AN UNIMPEACHABLE CONSTANT
+ * (docs/11 7.267).
+ *
+ * b697's fo15 wrote 0.5 into B, which quantises to 0x80.  The b697 capture
+ * read its references as 0x40404080 / 0x60404080 -- the slot-0 input
+ * (FRAGCOORD, HLSQ_CONTROL_1 XY 4->r1.x) was in its 0x80 state (621), not
+ * its 0x40 state (311) -- and fo15's majority was 0xd0404080.  In that boot
+ * the B byte 0x80 is EQUAL to the register's own value, so the majority
+ * alone cannot say whether the immediate was written or the B slot read
+ * r1.x (the flatness argues for the immediate, but flatness is the thing
+ * under test).  0.75 quantises to 0xbf (measured, b387/b542): neither 0x40
+ * nor 0x80, neither rail.  A majority of 0xd04040bf therefore says the
+ * immediate was written, in either reference state.
+ *
+ * The rest is fo15's shape, one word changed:
+ *   slot 0: B <- 0.75         0x3f400000 0x20444000
+ *   slot 1: G <- r2.x, c0.x   0x10100008 0x40C00001
+ *   slot 2: R <- r3.x, c0.x   0x1010000c 0x40C00002
+ *   slot 3: A <- 0xf0         0x3f70f0f1 0x20444003
+ *   slot 4: end               0x00000000 0x03000000
+ *
+ * PREDICTION (docs/11 7.267), written before the flash:
+ *   flat 0xd04040bf (no minority)  -> the rail requires the register read:
+ *                                     the anomaly is in the shader's B
+ *                                     value, before the render backend.
+ *   B at the rails (0x00/0xff) in  -> the immediate write is overridden
+ *   the 512 quad set (112/144)        too: the anomaly is after the FS write.
+ */
+static const uint32_t kIr3ConstB75[10] = {
+	0x3f400000U, 0x20444000U,   /* B = 0.75 (immediate, dst r0.x)       */
+	0x10100008U, 0x40C00001U,   /* G = r2.x, c0.x                       */
+	0x1010000cU, 0x40C00002U,   /* R = r3.x, c0.x                       */
+	0x3f70f0f1U, 0x20444003U,   /* A = 0xf0                             */
+	0x00000000U, 0x03000000U,   /* end                                  */
+};
+
+/*
+ * b699 -- fo18, THE CONSTANT-B PROBE WITH THE CONSTANT 0.6 (0x99)
+ * (docs/11 7.270).
+ *
+ * WHY A THIRD CONSTANT. b698 (docs/11 7.269) ran fo17 with B <- 0.75 and
+ * its references read 0x404040bf / 0x604040bf: the slot-0 input's B byte
+ * was 0xbf = 0.75 -- the SAME value the probe wrote. The reference B byte
+ * has now been 0x40 (0.25) in b696, 0x80 (0.5) in b697 and 0xbf (0.75) in
+ * b698, and in the last two it equalled the band's own immediate constant
+ * (fo15's 0.5, fo17's 0.75). Either the input register carries whatever
+ * immediate the band's probe program last wrote (the register file is not
+ * reset between draws and the rasteriser's FRAGCOORD delivery does not
+ * reach r1.x/r4.x), or the state drifts on its own.
+ *
+ * fo18 is fo17's shape with ONE word changed: B <- 0.6, which quantises to
+ * 0x99 (153/255 = 0.6 exactly; measured: 0.25->0x40, 0.5->0x80,
+ * 0.75->0xbf, 1.0->0xff, b387/b542). 0x99 is distinct from every state the
+ * reference has shown (0x40, 0x80, 0xbf) and from both rails (0x00, 0xff).
+ * Marker 0x50, the one free byte in the diag table.
+ *
+ *   slot 0: B <- 0.6          0x3f19999a 0x20444000
+ *   slot 1: G <- r2.x, c0.x   0x10100008 0x40C00001
+ *   slot 2: R <- r3.x, c0.x   0x1010000c 0x40C00002
+ *   slot 3: A <- 0x50         0x3ea0a0a1 0x20444003
+ *   slot 4: end               0x00000000 0x03000000
+ *
+ * PREDICTION (docs/11 7.270), written before the flash:
+ *   reference B byte == 0x99 (the probe's own constant) -> the reference
+ *     follows the band's immediate: the constant-B probe cannot be made
+ *     unimpeachable by choosing a constant.
+ *   reference B byte != 0x99 (0xbf again, or 0x40/0x80) -> the reference
+ *     state is independent of the probe's constant, and the flat reading
+ *     at 0x99 against a different reference value is unambiguous.
+ */
+static const uint32_t kIr3ConstB60[10] = {
+	0x3f19999aU, 0x20444000U,   /* B = 0.6 (immediate, dst r0.x)        */
+	0x10100008U, 0x40C00001U,   /* G = r2.x, c0.x                       */
+	0x1010000cU, 0x40C00002U,   /* R = r3.x, c0.x                       */
+	0x3ea0a0a1U, 0x20444003U,   /* A = 0x50                             */
+	0x00000000U, 0x03000000U,   /* end                                  */
+};
+
+/*
+ * b700 -- fo19, THE CONSTANT RESET (docs/11 7.272).
+ *
+ * WHY THIS EXISTS. b699 answered its own question: with fo18 writing B from
+ * the immediate 0.6 (0x99) the references read 0x40404099 / 0x60404099, so
+ * the slot-0 read follows the band's constant-B immediate. What that does
+ * NOT say is WHICH state the value is read from. Two mechanisms fit every
+ * measurement so far:
+ *
+ *   (A) the previous draw's B OUTPUT. The SP's register file persists across
+ *       draws, the "slot k" read returns the previous draw's r0.<k> (the
+ *       instruction's regid is ignored: b678), and the constant-B probe is
+ *       seen only because its immediate IS its B output. Every band program
+ *       outputs (B, G, R) = (slot0, slot1, slot2), so the slot vector is a
+ *       fixed point of the cycle and equals the last constant-B immediate
+ *       whenever one is in the cycle.
+ *   (B) a state the constant-B immediate writes. The immediate's value
+ *       reaches slot 0 without passing through the B output channel.
+ *
+ * fo19 separates them with ONE thing: its B, G and R are mov.f32f32 r0.{x,y,z},
+ * c0.x -- the band's FS constant c0.x is kFsConst[0] = 1/1242 = 0x3a5310e7
+ * (the FS constant load in the band's stream is kFsConst; the 0x40 in the
+ * references' G and R bytes is r2.x/r3.x ~ 311 multiplied by it), which
+ * quantises to 0x00 -- so its B output is 0x00 and it has NO immediate in the
+ * B slot. It sits in slot 3 (the old fo16 slot, 1242x256), the last draw
+ * before the next pass's fo6.
+ *
+ *   (A) -> fo19's box is flat 0x78000000 and the next references read
+ *          0x40404000 / 0x60404000 (their B byte is fo19's B output, 0x00;
+ *          the 0x00-rail fragments merge into the majority, exactly the
+ *          sweep boxes 0x40800000 / 0x60800000: 3952 + 144 at 512, 3943 +
+ *          153 at 256)
+ *   (B) -> the references stay 0x40404099 / 0x60404099 (fo18's immediate)
+ *
+ *   slot 0: B <- c0.x   0x00000000 0x20244000   (kIr3CopyConst's word)
+ *   slot 1: G <- c0.x   0x00000000 0x20244001   (same, dst r0.y)
+ *   slot 2: R <- c0.x   0x00000000 0x20244002   (same, dst r0.z)
+ *   slot 3: A <- 0x78   0x3ef0f0f1 0x20444003   (marker 0x78)
+ *   slot 4: end         0x00000000 0x03000000
+ *
+ * The constant-source control word is kIr3CopyConst's measured 0x20244000
+ * (fo13 read 0xffbf8040 back from it); the immediate word is the marker
+ * form fo6/fo15/fo17/fo18 already use.
+ */
+static const uint32_t kIr3ConstC[10] = {
+	0x00000000U, 0x20244000U,   /* B = c0.x (0.25, constant block)      */
+	0x00000000U, 0x20244001U,   /* G = c0.x (0.25)                      */
+	0x00000000U, 0x20244002U,   /* R = c0.x (0.25)                      */
+	0x3ef0f0f1U, 0x20444003U,   /* A = 0x78                             */
+	0x00000000U, 0x03000000U,   /* end                                  */
+};
+
+/*
+ * b697 -- fo16, THE COLOR-SWAP PROBE (docs/11 7.266).
+ *
+ * fo7's three reads (r4,r5,r6 -> B,G,R) with its own marker; the DRAW's
+ * RB_MRT[0].BUF_INFO.COLOR_SWAP is 3 (XYZW) instead of 0 (WZYX). With WZYX
+ * the shader's x component is byte 0 of the dword; with XYZW it is byte 3
+ * (a3xx_color_swap in adreno_common.xml; the mapping x->byte0 was measured
+ * with (1,0,0,1) -> 0xff0000ff, docs/08). So:
+ *
+ *   swap applied, majority 0x404040e0 (byte3=x, byte2=y, byte1=z, byte0=w)
+ *   swap inert,   majority 0xe0404040 (fo7's dword with marker 0xe0)
+ *
+ * and in the minority a rail that follows the shader's x component lands in
+ * byte 3 (0xff4040e0 / 0x004040e0), while a rail that follows destination
+ * byte 0 lands in byte 0 and takes the marker with it (0x404040ff / ...00).
+ *
+ *   slot 0: B <- r4.x, c0.x  0x10100010 0x40C00000
+ *   slot 1: G <- r5.x, c0.x  0x10100014 0x40C00001
+ *   slot 2: R <- r6.x, c0.x  0x10100018 0x40C00002
+ *   slot 3: A <- 0xe0        0x3f60e0e1 0x20444003
+ *   slot 4: end              0x00000000 0x03000000
+ */
+static const uint32_t kIr3ColorSwap[10] = {
+	0x10100010U, 0x40C00000U,   /* B = r4.x, c0.x                       */
+	0x10100014U, 0x40C00001U,   /* G = r5.x, c0.x                       */
+	0x10100018U, 0x40C00002U,   /* R = r6.x, c0.x                       */
+	0x3f60e0e1U, 0x20444003U,   /* A = 0xe0                             */
+	0x00000000U, 0x03000000U,   /* end                                  */
+};
+
+/*
  * b679 -- fo12: THE SAME THREE FIELDS AS fo11, READ BY cat1 INSTEAD OF cat2.
  *
  * THE QUESTION, AND WHY IT IS THE NEXT ONE. b678 measured `0xa0400000` from
@@ -4585,6 +4786,37 @@ static const struct op2_fs_prog kOp2FsProgs[] = {
 	 * probe for the b695 minority.
 	 */
 	{ "ca_uber_fragment_lp0_cp0_fo14", kIr3DiscOrder,  0x00000000U },
+	/*
+	 * b697 -- fo15 (constant-B probe) and fo16 (color-swap probe). Both
+	 * are the b696 stream's scan programs with one thing moved: fo15's B
+	 * slot is an immediate write, fo16 is fo7 with the draw's COLOR_SWAP.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo15", kIr3ConstB,     0x00000000U },
+	{ "ca_uber_fragment_lp0_cp0_fo16", kIr3ColorSwap,  0x00000000U },
+	/*
+	 * b698 -- fo17: fo15's shape with the constant 0.75 (0xbf) instead of
+	 * 0.5 (0x80), so the constant-B probe's B byte is distinct from both
+	 * reference states of the FRAGCOORD register (0x40 / 0x80). fo15 stays
+	 * in the table: its b697 capture is the record of why 0.5 was
+	 * ambiguous in the 0x80 state.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo17", kIr3ConstB75,   0x00000000U },
+	/*
+	 * b699 -- fo18: fo17's shape with the constant 0.6 (0x99), distinct from
+	 * every reference state measured so far (0x40, 0x80, 0xbf) and from both
+	 * rails. fo17 stays in the table: its b698 capture is the record of the
+	 * 0xbf reference state.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo18", kIr3ConstB60,   0x00000000U },
+	/*
+	 * b700 -- fo19: the constant reset. B, G and R are mov.f32f32
+	 * r0.{x,y,z}, c0.x (0.25), so the draw's B output is 0.25 and no
+	 * immediate sits in the B slot. It replaces fo16 in the cycle's
+	 * last slot to separate "the slot read is the previous draw's B
+	 * output" from "a state the constant-B immediate writes"
+	 * (docs/11 7.272).
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo19", kIr3ConstC,    0x00000000U },
 };
 #define OP2_FS_PROG_COUNT (sizeof(kOp2FsProgs) / sizeof(kOp2FsProgs[0]))
 /* Which entry drawPrepare() places at the FS offset. 0 is the old behaviour. */
@@ -5329,6 +5561,35 @@ static uint32_t gOP2TexUVSeq;
  * variable is the program in fo11's slot (docs/11 7.264).
  */
 #define A306_BAND_PROG_ORDER    14U
+/*
+ * b697 -- THE TWO FRAGMENT-OUTPUT PROBES (docs/11 7.266).
+ *
+ * 15 is kIr3ConstB: fo6 with B written from an immediate instead of
+ * mul r0.x, r1.x, c4.x. 16 is kIr3ColorSwap: fo7's reads with the draw's
+ * RB_MRT[0].BUF_INFO.COLOR_SWAP = 3 (XYZW). Same cycle, same geometry, same
+ * footprint as b696; the band alternates 1242x512 / 1242x256 by slot, so
+ * fo15 (slot 2) is compared with fo6 (slot 0) and fo16 (slot 3) with fo7
+ * (slot 1) at the same height.
+ */
+#define A306_BAND_PROG_CONSTB   15U
+#define A306_BAND_PROG_SWAP     16U
+/*
+ * b698 -- fo17: fo15's constant-B probe with the constant 0.75 (0xbf),
+ * distinct from both measured states of the FRAGCOORD input register
+ * (0x40 / 0x80) and from the rails (0x00 / 0xff) (docs/11 7.267).
+ */
+#define A306_BAND_PROG_CONSTB75 17U
+/*
+ * b699 -- fo18: the constant-B probe with the constant 0.6 (0x99), distinct
+ * from every measured reference state (0x40/0x80/0xbf) and the rails
+ * (docs/11 7.270).
+ */
+#define A306_BAND_PROG_CONSTB60 18U
+/*
+ * b700 -- fo19: the constant reset, B/G/R <- c0.x (1/1242 -> 0x00), no immediate
+ * (docs/11 7.272).
+ */
+#define A306_BAND_PROG_CONSTC 19U
 
 static uint32_t gOP2TexSurfPhys;
 static uint32_t gOP2TexSurfOff;
@@ -12897,6 +13158,18 @@ op2_b684_hlsq3(void)
 	return op2_b684_band() ? A306_HLSQ3_B684 : A306_HLSQ3;
 }
 
+/*
+ * b697 -- the draw's RB_MRT[0].BUF_INFO.COLOR_SWAP value. One function, two
+ * callers: the per-draw stream writes this value and the witness prints it,
+ * so the logged value is the value written (the b684 pattern). 0 is WZYX for
+ * every draw; 3 (XYZW) only for the color-swap probe program fo16.
+ */
+static uint32_t
+op2_b697_swap(void)
+{
+	return (gOP2BandProg == A306_BAND_PROG_SWAP) ? 3U : 0U;
+}
+
 /* b685 -- the IJ pair on top of b684's FRAGCOORD destination (see above). */
 static bool
 op2_b685_band(void)
@@ -13975,10 +14248,10 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b696 ORDER band "
+			IOLog("OP2 GPU8916 F4b-2d: b700 CONSTC band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
-			    "fsfp %u vsfp %u\n",
+			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
 			    (unsigned)gOP2M3BandW,
 			    (unsigned)gOP2M3BandH,
 			    kOp2FsProgs[gOP2BandProg].name,
@@ -13986,7 +14259,9 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			    (unsigned)clip,
 			    (unsigned)op2_b684_hlsq3(),
 			    (unsigned)A306_FS_FULLFOOTPRINT,
-			    (unsigned)A306_VS_FULLFOOTPRINT);
+			    (unsigned)A306_VS_FULLFOOTPRINT,
+			    (unsigned)op2_b697_swap(),
+			    (unsigned)A306_D4_MRT0_REGID);
 		}
 
 		/*
@@ -14352,6 +14627,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			}
 		}
 		const uint32_t bufInfo = 8U |
+		    ((op2_b697_swap() << 10) & 0xc00U) |
 		    (((gOP2C3Geom->pitch >> 5) & 0x7fffU) << 17);
 		const uint32_t mrtBase = A306_BUF_BASE(tgtPhys);
 		const uint32_t v[8] = {
@@ -24770,6 +25046,29 @@ static const uint32_t kOp2DiagMarkers[] = {
 	 * missing measurement.
 	 */
 	0xC0U,   /* fo14 -- r1,r3,r1 in swapped slots, read-order probe */
+	/*
+	 * b697 -- fo15 (B <- immediate) and fo16 (fo7 reads, draw swap 3).
+	 * Registered here for the same reason fo12/fo14 were: a marker absent
+	 * from this list stops being histogrammed after the first ten draws.
+	 */
+	0xD0U,   /* fo15 -- constant-B probe: B <- mov r0.x, 0.5      */
+	0xE0U,   /* fo16 -- color-swap probe: fo7 reads, swap XYZW    */
+	/*
+	 * b698 -- fo17: the constant-B probe with 0.75 (0xbf). Registered here
+	 * for the same reason fo12/fo14/fo15/fo16 were.
+	 */
+	0xF0U,   /* fo17 -- constant-B probe: B <- mov r0.x, 0.75     */
+	/*
+	 * b699 -- fo18: the constant-B probe with 0.6 (0x99). Registered here for
+	 * the same reason fo12/fo14/fo15/fo16/fo17 were.
+	 */
+	0x50U,   /* fo18 -- constant-B probe: B <- mov r0.x, 0.6      */
+	/*
+	 * b700 -- fo19: the constant reset (B,G,R <- c0.x = 1/1242 -> 0x00).
+	 * Registered here for the same reason fo12/fo14/fo15/fo16/fo17/fo18
+	 * were.
+	 */
+	0x78U,   /* fo19 -- constant reset: B,G,R <- c0.x (1/1242->0)  */
 };
 
 static bool
@@ -27894,7 +28193,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		static uint32_t scanN;
 		static const uint32_t scanProg[4] = {
 			A306_BAND_PROG_REGSCANA, A306_BAND_PROG_SCAN456,
-			A306_BAND_PROG_SCAN789,  A306_BAND_PROG_ORDER
+			A306_BAND_PROG_CONSTB60, A306_BAND_PROG_CONSTC
 		};
 
 		/*
@@ -27919,10 +28218,12 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b696 ORDER -- the "
-			    "band runs fo6/fo7/fo8/fo14: fo11's two r1.x "
-			    "reads in swapped slots (R first, B last) with "
-			    "b695's footprint (VS 2, FS 4) and stream\n");
+			IOLog("OP2 GPU8916 F4b-2b: b700 CONSTC -- the "
+			    "band runs fo6/fo7/fo18/fo19: fo18 writes B "
+			    "from the immediate 0.6 (0x99), fo19 resets "
+			    "B,G,R to c0.x (1/1242 -> 0x00) with no "
+			    "immediate, in slot 3 (the last draw before "
+			    "the next pass's fo6)\n");
 		}
 	}
 	/*
@@ -28463,6 +28764,114 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			    kOp2FsProgs[gOP2BandProg].name,
 			    (unsigned)p[0], (unsigned)p[1],
 			    (unsigned)gOP2TexUVN);
+		} else if (gOP2BandProg == A306_BAND_PROG_CONSTB) {
+			/*
+			 * b697 -- fo15: B is an immediate, not a register read.
+			 * The generic decode below reads the low byte of each
+			 * word as a #reg-gpr and would print r0.x for the
+			 * immediate's low byte; this branch prints the word and
+			 * decodes only the two `mul` slots (G and R) by their
+			 * destination component.
+			 */
+			uint32_t gs = 0U, rs = 0U, jj;
+
+			for (jj = 0; jj < 3U; jj++) {
+				const uint32_t dhi = p[2U * jj + 1U];
+				const uint32_t dco = dhi & 3U;
+
+				if (dco == 1U) {
+					gs = p[2U * jj] & 0xFFU;
+				} else if (dco == 2U) {
+					rs = p[2U * jj] & 0xFFU;
+				}
+			}
+			IOLog("OP2 GPU8916 F4b-2b: b697 CONSTB %ux%u "
+			    "prog %s B imm 0x%08x word 0x%08x "
+			    "G r%u.%c R r%u.%c -- constant-B probe: B is "
+			    "mov.f32f32 r0.x, 0.5, not a register read\n",
+			    (unsigned)w, (unsigned)h,
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)p[0], (unsigned)p[1],
+			    (unsigned)(gs >> 2), "xyzw"[gs & 3U],
+			    (unsigned)(rs >> 2), "xyzw"[rs & 3U]);
+		} else if (gOP2BandProg == A306_BAND_PROG_CONSTC) {
+			/*
+			 * b700 -- fo19: the constant reset. B, G and R are
+			 * mov.f32f32 r0.{x,y,z}, c0.x (kFsConst[0] = 1/1242
+			 * = 0x3a5310e7 -> 0x00), so the three instruction
+			 * words carry 0x00000000 as the low dword (the
+			 * constant source, no immediate) and control dwords
+			 * 0x2024400X. Print all three so the capture proves
+			 * which program ran.
+			 */
+			IOLog("OP2 GPU8916 F4b-2b: b700 CONSTC %ux%u "
+			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
+			    "R 0x%08x/0x%08x -- constant reset: B,G,R are "
+			    "mov.f32f32 r0.{x,y,z}, c0.x (1/1242 -> "
+			    "0x00), no immediate\n",
+			    (unsigned)w, (unsigned)h,
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)p[0], (unsigned)p[1],
+			    (unsigned)p[2], (unsigned)p[3],
+			    (unsigned)p[4], (unsigned)p[5]);
+		} else if (gOP2BandProg == A306_BAND_PROG_CONSTB60) {
+			/*
+			 * b699 -- fo18: fo17's shape with B = 0.6 (0x99). Same decode:
+			 * the immediate's low byte is not a #reg-gpr, so only the two
+			 * `mul` slots (G, R) are decoded by their destination
+			 * component.
+			 */
+			uint32_t gs = 0U, rs = 0U, jj;
+
+			for (jj = 0; jj < 3U; jj++) {
+				const uint32_t dhi = p[2U * jj + 1U];
+				const uint32_t dco = dhi & 3U;
+
+				if (dco == 1U) {
+					gs = p[2U * jj] & 0xFFU;
+				} else if (dco == 2U) {
+					rs = p[2U * jj] & 0xFFU;
+				}
+			}
+			IOLog("OP2 GPU8916 F4b-2b: b699 CONSTB %ux%u "
+			    "prog %s B imm 0x%08x word 0x%08x "
+			    "G r%u.%c R r%u.%c -- constant-B probe: B is "
+			    "mov.f32f32 r0.x, 0.6 (0x99), not a register "
+			    "read\n",
+			    (unsigned)w, (unsigned)h,
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)p[0], (unsigned)p[1],
+			    (unsigned)(gs >> 2), "xyzw"[gs & 3U],
+			    (unsigned)(rs >> 2), "xyzw"[rs & 3U]);
+		} else if (gOP2BandProg == A306_BAND_PROG_CONSTB75) {
+			/*
+			 * b698 -- fo17: fo15's shape with B = 0.75 (0xbf).
+			 * Same decode: the immediate's low byte is not a
+			 * #reg-gpr, so only the two `mul` slots (G, R) are
+			 * decoded by their destination component.
+			 */
+			uint32_t gs = 0U, rs = 0U, jj;
+
+			for (jj = 0; jj < 3U; jj++) {
+				const uint32_t dhi = p[2U * jj + 1U];
+				const uint32_t dco = dhi & 3U;
+
+				if (dco == 1U) {
+					gs = p[2U * jj] & 0xFFU;
+				} else if (dco == 2U) {
+					rs = p[2U * jj] & 0xFFU;
+				}
+			}
+			IOLog("OP2 GPU8916 F4b-2b: b698 CONSTB %ux%u "
+			    "prog %s B imm 0x%08x word 0x%08x "
+			    "G r%u.%c R r%u.%c -- constant-B probe: B is "
+			    "mov.f32f32 r0.x, 0.75 (0xbf), not a register "
+			    "read\n",
+			    (unsigned)w, (unsigned)h,
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)p[0], (unsigned)p[1],
+			    (unsigned)(gs >> 2), "xyzw"[gs & 3U],
+			    (unsigned)(rs >> 2), "xyzw"[rs & 3U]);
 		} else if (gOP2BandProg == A306_BAND_PROG_REGSCAN ||
 		    gOP2BandProg == A306_BAND_PROG_REGSCANA ||
 		    gOP2BandProg == A306_BAND_PROG_SCAN456 ||
@@ -28471,7 +28880,8 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		    gOP2BandProg == A306_BAND_PROG_SCANDEF ||
 		    gOP2BandProg == A306_BAND_PROG_DISC ||
 		    gOP2BandProg == A306_BAND_PROG_CAT1 ||
-		    gOP2BandProg == A306_BAND_PROG_ORDER) {
+		    gOP2BandProg == A306_BAND_PROG_ORDER ||
+		    gOP2BandProg == A306_BAND_PROG_SWAP) {
 			/*
 			 * b677 -- the four r4-r15 scans join this branch, because
 			 * this is where the program's own identity is printed.
