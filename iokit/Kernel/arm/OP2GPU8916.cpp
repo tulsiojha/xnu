@@ -4570,6 +4570,25 @@ static const uint32_t kIr3ConstD[10] = {
 };
 
 /*
+ * b703 -- fo21, THE PROGRAM-SWITCH REFERENCE (docs/11 7.278).
+ *
+ * fo6's three register reads (r1.x, r2.x, r3.x -> B, G, R) with its own
+ * marker 0x69.  It is byte-for-byte fo6's shape except for the marker, so
+ * the reading is directly comparable with b700-b702; the marker is what
+ * makes the program switch visible in the capture.  b703a replaces fo6
+ * with fo21 in the band's cycle so the reference that follows the
+ * producer (fo20) is a DIFFERENT program from b702's, and fo7 still
+ * follows fo21 -- two program switches, one per reference.
+ */
+static const uint32_t kIr3Ref21[10] = {
+	0x10100004U, 0x40C00000U,   /* mul.f32 r0.x, r1.x, c4.x  B = r1.x * 1.0 */
+	0x10100008U, 0x40C00001U,   /* mul.f32 r0.y, r2.x, c4.x  G = r2.x * 1.0 */
+	0x1010000cU, 0x40C00002U,   /* mul.f32 r0.z, r3.x, c4.x  R = r3.x * 1.0 */
+	0x3ed2d2d3U, 0x20444003U,   /* mov.f32f32 r0.w, 0x69/255  A = 0x69       */
+	0x00000000U, 0x03000000U,   /* end                                       */
+};
+
+/*
  * b697 -- fo16, THE COLOR-SWAP PROBE (docs/11 7.266).
  *
  * fo7's three reads (r4,r5,r6 -> B,G,R) with its own marker; the DRAW's
@@ -4864,6 +4883,13 @@ static const struct op2_fs_prog kOp2FsProgs[] = {
 	 * (docs/11 7.274).
 	 */
 	{ "ca_uber_fragment_lp0_cp0_fo20", kIr3ConstD,    0x00000000U },
+	/*
+	 * b703 -- fo21: the program-switch reference (docs/11 7.278).  fo6's
+	 * three register reads under marker 0x69; it replaces fo6 in the
+	 * band's cycle so the switch the reference observes is between two
+	 * programs that are not b702's pair.
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo21", kIr3Ref21,     0x00000000U },
 };
 #define OP2_FS_PROG_COUNT (sizeof(kOp2FsProgs) / sizeof(kOp2FsProgs[0]))
 /* Which entry drawPrepare() places at the FS offset. 0 is the old behaviour. */
@@ -5642,6 +5668,13 @@ static uint32_t gOP2TexUVSeq;
  * (0x80), R <- 0.75 (0xbf), marker 0x58 (docs/11 7.274).
  */
 #define A306_BAND_PROG_CONSTD 20U
+/*
+ * b703 -- fo21: the program-switch reference, fo6's r1,r2,r3 reads under
+ * marker 0x69 (docs/11 7.278).  It takes slot 0 of the band's cycle for
+ * b703a so the reference that follows the producer is a different program
+ * from b702's fo6.
+ */
+#define A306_BAND_PROG_REF21 21U
 
 static uint32_t gOP2TexSurfPhys;
 static uint32_t gOP2TexSurfOff;
@@ -14300,7 +14333,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b702 TARGET band "
+			IOLog("OP2 GPU8916 F4b-2d: b703 SWITCH band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
 			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
@@ -25127,6 +25160,13 @@ static const uint32_t kOp2DiagMarkers[] = {
 	 * for the same reason fo12/fo14/fo15/fo16/fo17/fo18/fo19 were.
 	 */
 	0x58U,   /* fo20 -- distinct-channel probe: B 0x00 G 0x80 R 0xbf */
+	/*
+	 * b703 -- fo21: the program-switch reference (r1,r2,r3 reads, marker
+	 * 0x69). Registered here for the same reason every marker since fo12
+	 * was: a marker absent from this list stops being histogrammed after
+	 * the first ten draws.
+	 */
+	0x69U,   /* fo21 -- program-switch reference: r1,r2,r3 reads   */
 };
 
 static bool
@@ -28250,7 +28290,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	{
 		static uint32_t scanN;
 		static const uint32_t scanProg[4] = {
-			A306_BAND_PROG_REGSCANA, A306_BAND_PROG_SCAN456,
+			A306_BAND_PROG_REF21, A306_BAND_PROG_SCAN456,
 			A306_BAND_PROG_CONSTB60, A306_BAND_PROG_CONSTD
 		};
 
@@ -28276,11 +28316,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b702 TARGET -- the "
-			    "band runs fo6/fo7/fo18/fo20 with fo20 "
-			    "redirected to surface 1 (scanout): fo6/fo7/"
-			    "fo18 stay on surface 2, so the producer of "
-			    "the references is on a DIFFERENT target\n");
+			IOLog("OP2 GPU8916 F4b-2b: b703 SWITCH -- the "
+			    "band runs fo21/fo7/fo18/fo20 with fo20 "
+			    "redirected to surface 1 (scanout): fo21/fo7/"
+			    "fo18 stay on surface 2, so the reference that "
+			    "follows the producer is a DIFFERENT program\n");
 		}
 	}
 	/*
@@ -28313,6 +28353,20 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 	 * The control draws stay on the driver page and read fo20's control
 	 * output under either hypothesis, so the control histograms are
 	 * 0x40bf8000 / 0x60bf8000 / 0x50bf8099 either way.
+	 *
+	 * b703a (docs/11 7.278) keeps this redirect UNCHANGED: it is the
+	 * independent control the b703 brief requires.  The one variable
+	 * b703a moves is slot 0's program (fo6 -> fo21): the reference that
+	 * follows the producer is then a program neither b701 nor b702 ran,
+	 * so the program switch under test is visible in the marker byte.
+	 * The readings under the two hypotheses are:
+	 *
+	 *   STATE_PERSISTED       fo21 0x69bf8000 (reads fo20's 0x58bf8000),
+	 *                         fo7 0x60bf8000, fo18 0x50bf8099,
+	 *                         fo20 0x58bf8000 on surface 1
+	 *   PROGRAM_SWITCH_RESET  fo21 0x69000000 (the switch cleared the
+	 *                         reads), fo7 0x60000000, fo18 0x50000099,
+	 *                         fo20 0x58bf8000 on surface 1
 	 */
 #if A306_B702_REDIRECT
 	{
@@ -28324,9 +28378,9 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			id = 1U;
 			if (!said702) {
 				said702 = true;
-				IOLog("OP2 GPU8916 F4b-2b: b702 REDIRECT -- fo20 "
+				IOLog("OP2 GPU8916 F4b-2b: b703 REDIRECT -- fo20 "
 				    "draws to surface 1 (scanout) instead of "
-				    "surface %u; fo6/fo7/fo18 stay on surface 2\n",
+				    "surface %u; fo21/fo7/fo18 stay on surface 2\n",
 				    (unsigned)was);
 			}
 		}
@@ -28929,7 +28983,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			 * all three slots so the capture proves which
 			 * program ran.
 			 */
-			IOLog("OP2 GPU8916 F4b-2b: b702 TARGET %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b703 SWITCH %ux%u "
 			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
 			    "R 0x%08x/0x%08x -- distinct-channel probe: "
 			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
@@ -28999,6 +29053,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			    (unsigned)(rs >> 2), "xyzw"[rs & 3U]);
 		} else if (gOP2BandProg == A306_BAND_PROG_REGSCAN ||
 		    gOP2BandProg == A306_BAND_PROG_REGSCANA ||
+		    gOP2BandProg == A306_BAND_PROG_REF21 ||
 		    gOP2BandProg == A306_BAND_PROG_SCAN456 ||
 		    gOP2BandProg == A306_BAND_PROG_SCAN789 ||
 		    gOP2BandProg == A306_BAND_PROG_SCANABC ||
