@@ -3383,6 +3383,14 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  */
 #define A306_B695_BAND          1U
 /*
+ * b702 -- the target separator: fo20's band draw is redirected to surface 1
+ * (the scanout surface) instead of surface 2, so the references (fo6/fo7,
+ * surface 2) have a producer on a different target between them.  One
+ * variable: the target of the fo20 draw.  The cycle, the programs, the
+ * geometry and the constants are b701's.
+ */
+#define A306_B702_REDIRECT      1U
+/*
  * b429 -- the primitive. This is the ONE define that decides whether the panel
  * gets a square or a shape, and it changes exactly one field of exactly one
  * packet: VGT_DRAW_INITIATOR's PRIM_TYPE. With it clear the stream is b428's,
@@ -14292,7 +14300,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b701 DISTINCT band "
+			IOLog("OP2 GPU8916 F4b-2d: b702 TARGET band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
 			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
@@ -28268,14 +28276,62 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b701 DISTINCT -- the "
-			    "band runs fo6/fo7/fo18/fo20: fo18 writes B "
-			    "from the immediate 0.6 (0x99); fo20 writes "
-			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
-			    "(0xbf) with marker 0x58, in slot 3 (the last "
-			    "draw before the next pass's fo6)\n");
+			IOLog("OP2 GPU8916 F4b-2b: b702 TARGET -- the "
+			    "band runs fo6/fo7/fo18/fo20 with fo20 "
+			    "redirected to surface 1 (scanout): fo6/fo7/"
+			    "fo18 stay on surface 2, so the producer of "
+			    "the references is on a DIFFERENT target\n");
 		}
 	}
+	/*
+	 * b702 -- THE TARGET SEPARATOR (docs/11 7.276).
+	 *
+	 * b701 (7.275) established that the slot read is per-channel: the
+	 * reference reads the previous draw's output channel by channel.
+	 * What it could not say is WHICH previous draw: every band draw is a
+	 * control (driver page) and a surface (surface 2) submission running
+	 * the same program, so the control's output always equals the
+	 * surface's and "previous draw anywhere" and "previous draw on the
+	 * same target" name the same dword.
+	 *
+	 * So ONE thing changes: when the band runs fo20 (the producer), the
+	 * draw goes to surface 1 (the scanout surface) instead of surface 2.
+	 * fo6/fo7/fo18 still draw to surface 2.  The sequence around the
+	 * reference is then
+	 *
+	 *   fo18 surface (surface 2, 0x50bf8099)
+	 *   fo20 control (driver page) -> fo20 surface (surface 1, 0x58bf8000)
+	 *   fo6 control (driver page)  -> fo6 surface (surface 2)
+	 *
+	 * and fo6's surface read is the measurement:
+	 *
+	 *   previous draw anywhere (pipe state) -> fo20's 0x58bf8000
+	 *     -> fo6 majority 0x40bf8000, fo7 0x60bf8000
+	 *   previous draw on surface 2 (target state) -> fo18's 0x50bf8099
+	 *     -> fo6 majority 0x40bf8099, fo7 0x60bf8099
+	 *
+	 * The control draws stay on the driver page and read fo20's control
+	 * output under either hypothesis, so the control histograms are
+	 * 0x40bf8000 / 0x60bf8000 / 0x50bf8099 either way.
+	 */
+#if A306_B702_REDIRECT
+	{
+		static bool said702;
+
+		if (gOP2BandProg == A306_BAND_PROG_CONSTD && id != 1U) {
+			uint32_t was = id;
+
+			id = 1U;
+			if (!said702) {
+				said702 = true;
+				IOLog("OP2 GPU8916 F4b-2b: b702 REDIRECT -- fo20 "
+				    "draws to surface 1 (scanout) instead of "
+				    "surface %u; fo6/fo7/fo18 stay on surface 2\n",
+				    (unsigned)was);
+			}
+		}
+	}
+#endif
 	/*
 	 * b674 -- the image identifies itself. b673's marker (A = 0xff) collided
 	 * with page C's own A byte, so this boot's marker is A = 0x40, which no
@@ -28873,7 +28929,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			 * all three slots so the capture proves which
 			 * program ran.
 			 */
-			IOLog("OP2 GPU8916 F4b-2b: b701 DISTINCT %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b702 TARGET %ux%u "
 			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
 			    "R 0x%08x/0x%08x -- distinct-channel probe: "
 			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
