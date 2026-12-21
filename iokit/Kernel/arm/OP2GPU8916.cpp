@@ -4531,6 +4531,37 @@ static const uint32_t kIr3ConstC[10] = {
 };
 
 /*
+ * b701 -- fo20, THE DISTINCT-CHANNEL PROBE (docs/11 7.274).
+ *
+ * WHY THIS EXISTS. b700 (7.273) measured mechanism A: the slot read returns
+ * the previous draw's output.  But fo19 wrote B = G = R = c0.x = 0x00, so
+ * b700 cannot say whether the G and R reads follow the previous draw's own
+ * G and R outputs or the previous draw's B output -- with all three at 0x00
+ * the two hypotheses agree.
+ *
+ * fo20 writes the three channels DISTINCT so the next reference separates
+ * them:
+ *
+ *   slot 0: B <- c0.x   0x00000000 0x20244000   (constant source -> 0x00)
+ *   slot 1: G <- 0.5    0x3f000000 0x20444001   (immediate -> 0x80)
+ *   slot 2: R <- 0.75   0x3f400000 0x20444002   (immediate -> 0xbf)
+ *   slot 3: A <- 0x58   0x3eb0b0b1 0x20444003   (marker 0x58)
+ *   slot 4: end         0x00000000 0x03000000
+ *
+ * The next pass's fo6 reads 0x40bf8000 (B 0x00, G 0x80, R 0xbf) if the read
+ * is per-channel, and 0x40000000 (G/R following the previous B) if it is
+ * not.  The marker 0x58 is used by no other program and is registered in
+ * kOp2DiagMarkers below.
+ */
+static const uint32_t kIr3ConstD[10] = {
+	0x00000000U, 0x20244000U,   /* B = c0.x (1/1242 -> 0x00)            */
+	0x3f000000U, 0x20444001U,   /* G = 0.5  (0x80)                      */
+	0x3f400000U, 0x20444002U,   /* R = 0.75 (0xbf)                      */
+	0x3eb0b0b1U, 0x20444003U,   /* A = 0x58                             */
+	0x00000000U, 0x03000000U,   /* end                                  */
+};
+
+/*
  * b697 -- fo16, THE COLOR-SWAP PROBE (docs/11 7.266).
  *
  * fo7's three reads (r4,r5,r6 -> B,G,R) with its own marker; the DRAW's
@@ -4817,6 +4848,14 @@ static const struct op2_fs_prog kOp2FsProgs[] = {
 	 * (docs/11 7.272).
 	 */
 	{ "ca_uber_fragment_lp0_cp0_fo19", kIr3ConstC,    0x00000000U },
+	/*
+	 * b701 -- fo20: the distinct-channel probe (B <- c0.x -> 0x00,
+	 * G <- 0.5 -> 0x80, R <- 0.75 -> 0xbf, marker 0x58). It replaces
+	 * fo19 in the cycle's last slot to separate "G/R follow the previous
+	 * draw's G/R" from "G/R follow the previous draw's B"
+	 * (docs/11 7.274).
+	 */
+	{ "ca_uber_fragment_lp0_cp0_fo20", kIr3ConstD,    0x00000000U },
 };
 #define OP2_FS_PROG_COUNT (sizeof(kOp2FsProgs) / sizeof(kOp2FsProgs[0]))
 /* Which entry drawPrepare() places at the FS offset. 0 is the old behaviour. */
@@ -5590,6 +5629,11 @@ static uint32_t gOP2TexUVSeq;
  * (docs/11 7.272).
  */
 #define A306_BAND_PROG_CONSTC 19U
+/*
+ * b701 -- fo20: the distinct-channel probe, B <- c0.x (0x00), G <- 0.5
+ * (0x80), R <- 0.75 (0xbf), marker 0x58 (docs/11 7.274).
+ */
+#define A306_BAND_PROG_CONSTD 20U
 
 static uint32_t gOP2TexSurfPhys;
 static uint32_t gOP2TexSurfOff;
@@ -14248,7 +14292,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b700 CONSTC band "
+			IOLog("OP2 GPU8916 F4b-2d: b701 DISTINCT band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
 			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
@@ -25069,6 +25113,12 @@ static const uint32_t kOp2DiagMarkers[] = {
 	 * were.
 	 */
 	0x78U,   /* fo19 -- constant reset: B,G,R <- c0.x (1/1242->0)  */
+	/*
+	 * b701 -- fo20: the distinct-channel probe (B <- c0.x -> 0x00,
+	 * G <- 0.5 -> 0x80, R <- 0.75 -> 0xbf, marker 0x58). Registered here
+	 * for the same reason fo12/fo14/fo15/fo16/fo17/fo18/fo19 were.
+	 */
+	0x58U,   /* fo20 -- distinct-channel probe: B 0x00 G 0x80 R 0xbf */
 };
 
 static bool
@@ -28193,7 +28243,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		static uint32_t scanN;
 		static const uint32_t scanProg[4] = {
 			A306_BAND_PROG_REGSCANA, A306_BAND_PROG_SCAN456,
-			A306_BAND_PROG_CONSTB60, A306_BAND_PROG_CONSTC
+			A306_BAND_PROG_CONSTB60, A306_BAND_PROG_CONSTD
 		};
 
 		/*
@@ -28218,12 +28268,12 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b700 CONSTC -- the "
-			    "band runs fo6/fo7/fo18/fo19: fo18 writes B "
-			    "from the immediate 0.6 (0x99), fo19 resets "
-			    "B,G,R to c0.x (1/1242 -> 0x00) with no "
-			    "immediate, in slot 3 (the last draw before "
-			    "the next pass's fo6)\n");
+			IOLog("OP2 GPU8916 F4b-2b: b701 DISTINCT -- the "
+			    "band runs fo6/fo7/fo18/fo20: fo18 writes B "
+			    "from the immediate 0.6 (0x99); fo20 writes "
+			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
+			    "(0xbf) with marker 0x58, in slot 3 (the last "
+			    "draw before the next pass's fo6)\n");
 		}
 	}
 	/*
@@ -28809,6 +28859,25 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			    "R 0x%08x/0x%08x -- constant reset: B,G,R are "
 			    "mov.f32f32 r0.{x,y,z}, c0.x (1/1242 -> "
 			    "0x00), no immediate\n",
+			    (unsigned)w, (unsigned)h,
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)p[0], (unsigned)p[1],
+			    (unsigned)p[2], (unsigned)p[3],
+			    (unsigned)p[4], (unsigned)p[5]);
+		} else if (gOP2BandProg == A306_BAND_PROG_CONSTD) {
+			/*
+			 * b701 -- fo20: the distinct-channel probe. B is a
+			 * constant source (0x00000000/0x20244000 -> c0.x =
+			 * 1/1242 -> 0x00), G and R are immediates (0.5 ->
+			 * 0x80, 0.75 -> 0xbf), A is the 0x58 marker. Print
+			 * all three slots so the capture proves which
+			 * program ran.
+			 */
+			IOLog("OP2 GPU8916 F4b-2b: b701 DISTINCT %ux%u "
+			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
+			    "R 0x%08x/0x%08x -- distinct-channel probe: "
+			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
+			    "(0xbf), marker 0x58\n",
 			    (unsigned)w, (unsigned)h,
 			    kOp2FsProgs[gOP2BandProg].name,
 			    (unsigned)p[0], (unsigned)p[1],
