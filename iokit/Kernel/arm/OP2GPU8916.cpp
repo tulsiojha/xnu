@@ -3391,6 +3391,15 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  */
 #define A306_B702_REDIRECT      1U
 /*
+ * b703b -- the fragment program re-declaration experiment (docs/11 7.280):
+ * the band's own stream already declares its FS program once per draw
+ * (SP_FS_OBJ_START + CP_LOAD_STATE FS SHADER + FS CONSTANTS, 34 dwords).
+ * This build emits that SAME declaration a second time, immediately after
+ * the first, and changes nothing else against b703a's stream.  One
+ * variable: the number of in-stream FS declarations per band draw (1 -> 2).
+ */
+#define A306_B703B_DECL2        1U
+/*
  * b429 -- the primitive. This is the ONE define that decides whether the panel
  * gets a square or a shape, and it changes exactly one field of exactly one
  * packet: VGT_DRAW_INITIATOR's PRIM_TYPE. With it clear the stream is b428's,
@@ -14333,7 +14342,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b703 SWITCH band "
+			IOLog("OP2 GPU8916 F4b-2d: b703b DECL2 band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
 			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
@@ -14768,6 +14777,9 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	if (gOP2BandProg != 0U && gOP2M3BandW != 0U &&
 	    gOP2BandFsPhys != 0U) {
 		const uint32_t bandObjStart = (uint32_t)gOP2BandFsPhys;
+#if A306_B703B_DECL2
+		uint32_t w0 = w;
+#endif
 
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG + 1U,
 		    &bandObjStart, 1);
@@ -14824,6 +14836,43 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 				    (unsigned)kFsConst[3]);
 			}
 		}
+#if A306_B703B_DECL2
+		/*
+		 * b703b -- THE SECOND DECLARATION (docs/11 7.280).
+		 *
+		 * b703a (7.279) measured that a program switch does not clear
+		 * the persistent slot read (SRC1 of the FS mul returns the
+		 * previous draw's RGB). The next candidate mechanism is
+		 * RE-DECLARATION: does re-declaring the fragment program
+		 * (SP_FS_OBJ_START + CP_LOAD_STATE FS SHADER + FS CONSTANTS)
+		 * clear it? The band's stream already declares its program
+		 * once per draw (the block above), so b703b emits the SAME
+		 * declaration a second time, immediately after the first, and
+		 * changes nothing else: same address, same program, same
+		 * constants, same 34 dwords (2 + 13 + 19). The witness prints
+		 * the two blocks' dword counts so the verdict can prove both
+		 * declarations are in the stream with the size the packet
+		 * emitters give them.
+		 */
+		{
+			const uint32_t *bp2 = kOp2FsProgs[gOP2BandProg].prog;
+			uint32_t w1 = w;
+
+			w = op2_c3_type0(ring, w,
+			    A3XX_SP_FS_OBJ_OFFSET_REG + 1U, &bandObjStart, 1);
+			w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+			    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, bp2, 10);
+			w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+			    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8,
+			    kFsConst, 16);
+			IOLog("OP2 GPU8916 F4b-2b: b703b DECL2 prog %s "
+			    "dw %u %u addr 0x%08x -- second FS declaration "
+			    "in the band stream\n",
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)(w1 - w0), (unsigned)(w - w1),
+			    (unsigned)bandObjStart);
+		}
+#endif
 	}
 
 	/*
@@ -28316,11 +28365,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b703 SWITCH -- the "
+			IOLog("OP2 GPU8916 F4b-2b: b703b DECL2 -- the "
 			    "band runs fo21/fo7/fo18/fo20 with fo20 "
-			    "redirected to surface 1 (scanout): fo21/fo7/"
-			    "fo18 stay on surface 2, so the reference that "
-			    "follows the producer is a DIFFERENT program\n");
+			    "redirected to surface 1 and the in-stream FS "
+			    "declaration emitted TWICE per band draw (b703a "
+			    "had it once)\n");
 		}
 	}
 	/*
@@ -28378,7 +28427,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			id = 1U;
 			if (!said702) {
 				said702 = true;
-				IOLog("OP2 GPU8916 F4b-2b: b703 REDIRECT -- fo20 "
+				IOLog("OP2 GPU8916 F4b-2b: b703b REDIRECT -- fo20 "
 				    "draws to surface 1 (scanout) instead of "
 				    "surface %u; fo21/fo7/fo18 stay on surface 2\n",
 				    (unsigned)was);
@@ -28983,7 +29032,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			 * all three slots so the capture proves which
 			 * program ran.
 			 */
-			IOLog("OP2 GPU8916 F4b-2b: b703 SWITCH %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b703b DECL2 %ux%u "
 			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
 			    "R 0x%08x/0x%08x -- distinct-channel probe: "
 			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
