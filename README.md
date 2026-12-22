@@ -142,7 +142,7 @@ is eight independent stages, and they are at very different points:
 | 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
-**Current diagnostic state (b700–b703e, host repo `docs/11` §7.273–§7.287).** The
+**Current diagnostic state (b700–b703f, host repo `docs/11` §7.273–§7.289).** The
 fragment slot read (SRC1 of `mul.f32 r0.x/y/z, r<n>.x`) returns the previous
 draw's RGB output, per channel, regardless of render target — persistent SP
 state across fenced draws (b700–b702). b703a booted `STATE_PERSISTED`: a
@@ -164,10 +164,15 @@ declaration does **not** clear it either — 20 `b703d VS prog` witnesses all
 `CP_INVALIDATE_STATE` (0x3b) payload `0x7fff` — the 2-dword packet {hdr
 0xc0003b00, pay 0x00007fff} immediately after the 2-dword primer at the top of
 the band's own draw stream (`A306_B703E_INV`) — does **not** clear it either —
-20 `b703e INV prog` witnesses all `dw 2 at 2`, same readings. What clears the
-state is still open; b703d2 (a VS-only draw), b703f (`FS_CTRL1 CONSTFOOTPRINT`)
-and the invalidate-before-declaration placement are the remaining pre-planned
-levers.
+20 `b703e INV prog` witnesses all `dw 2 at 2`, same readings. b703f booted
+`STATE_PERSISTED [fp_persist_map_na]`: `SP_FS_CTRL_REG1` (0x22e1) ← `0x3f001805`
+(`CONSTLENGTH` 5, `CONSTFOOTPRINT` 6, `HALFPRECVAROFFSET` 63 — fd3's per-draw
+word; the bind wrote `0x3f001404`) written in the band's own draw stream
+immediately before its FS declaration (`A306_B703F_FP`) does **not** clear it
+either — 19 clean `b703f FP prog` witnesses `dw 2 reg 0x22e1 val 0x3f001805 cl 5
+fp 6`, same readings. What clears the state is still open; b703d2 (a VS-only
+draw) and the invalidate-before-declaration placement are the remaining
+pre-planned levers.
 
 **Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
 sampler, descriptor and texture page agree; it says nothing about whether the
