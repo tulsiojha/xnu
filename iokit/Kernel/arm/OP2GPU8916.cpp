@@ -3507,7 +3507,7 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * The prediction is the inert branch: STATE_PERSISTED.  The reset branch is
  * FOOTPRINT_RESET.
  */
-#define A306_B703F_FP           1U
+#define A306_B703F_FP           0U
 /* fd3's constlen for the band's programs: SRC2 0x1010 names constant dword
  * 16 = vec4 4, so constlen is 5 and CONSTFOOTPRINT = constlen + 1 = 6. */
 #define A306_FP_CONSTLEN_FD3    5U
@@ -3518,6 +3518,64 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
 /* the word the bind writes today (op2_c3_shader_bind / stateProbe) */
 #define A306_FP_CTRL1_BIND \
 	((A306_CONSTLEN & 0x3ffU) | (A306_CONSTFOOTPRINT << 10) | (63U << 24))
+/*
+ * b703d2 -- THE VS-ONLY DRAW (docs/11 7.290).
+ *
+ * b703a..b703f measured that a fragment program switch, a second in-stream
+ * FS declaration, an extra HLSQ control-state reload, a VS stage declaration,
+ * CP_INVALIDATE_STATE 0x7fff and SP_FS_CTRL_REG1 0x3f001805 all leave the
+ * persistent slot read (SRC1 of the FS mul returns the previous draw's RGB,
+ * per channel, regardless of target) in place.  Every one of those boots drew
+ * a fragment program in every submission: the stage sequence was always
+ * VS -> FS.  The remaining reading of the brief's "shader-stage transition"
+ * is the VS-ONLY draw: a draw that runs the vertex stage and declares the
+ * fragment stage EMPTY -- fd3's binning pass (fd3_program.c:326-336,
+ * fd3_gmem.c:793-830).
+ *
+ * fd3's binning branch writes, in place of the fragment program state:
+ *
+ *   SP_FS_LENGTH_REG      <- 0
+ *   SP_FS_CTRL_REG0       <- THREADMODE(MULTI=0) | INSTRBUFFERMODE(BUFFER=1)
+ *   SP_FS_CTRL_REG1       <- 0
+ *   SP_FS_OBJ_OFFSET_REG  <- CONSTOBJECTOFFSET(128) | SHADEROBJOFFSET(0)
+ *
+ * and skips emit_shader(fp) (fd3_program.c:492); SP_SP_CTRL_REG gets the
+ * BINNING bit (19, fd3_program.c:318) and emit_binning_pass() sets
+ * GRAS_SC_CONTROL.RENDER_MODE = RB_TILING_PASS and RB_RENDER_CONTROL =
+ * ALPHA_TEST_FUNC(FUNC_NEVER) | DISABLE_COLOR_PIPE | BIN_WIDTH(bin_w)
+ * (fd3_gmem.c:816-821).  A binning-pass draw runs the VS and produces no
+ * colour.
+ *
+ * One variable against b703a: the band's own draw submission carries, right
+ * before its existing CP_DRAW_INDX, a VS-only draw with that state -- fd3's
+ * binning-branch FS/SP words, the colour pipe off, a CP_DRAW_INDX_OP with the
+ * band's own vertices (same VS state, same VFD fetch), a CP_WAIT_FOR_IDLE
+ * (fd3_gmem.c:857), and then the restore: the exact words the stream and the
+ * bind already write (SP_SP_CTRL 0x00100000, SP_FS_LENGTH 5, FS_CTRL_REG0/1
+ * the bind's, FS_OBJ_OFFSET/START, the FS shader and constants re-loaded,
+ * GRAS_SC_CONTROL 0, RB_RENDER_CONTROL rbrc) so the band's own draw that
+ * follows is b703a's draw.  b703b/c/d/e/f are OFF.
+ *
+ * NOT the full binning pass: VSC_BIN_CONTROL / VSC_PIPE visibility-stream
+ * state, RB_LRZ_VSC_CONTROL, PC_VSTREAM_CONTROL, RB_MODE_CONTROL (the band
+ * draws in bypass mode), the binning pass's own window/scissor and the
+ * gpu_id-320 dummy draw are NOT emitted -- the driver owns no VSC buffers,
+ * the question is the fragment slot read and not the visibility stream.
+ *
+ * The prediction is the inert branch: STATE_PERSISTED.  The reset branch is
+ * STAGE_TRANSITION_RESET.
+ */
+#define A306_B703D2_VSO         1U
+/* fd3's binning-branch words (fd3_program.c:326-336, fd3_gmem.c:816-821). */
+#define A306_VSO_SPCTRL         ((1U << 19) | (1U << 20)) /* BINNING|SLEEPMODE(1) */
+#define A306_VSO_FSLEN          0U
+#define A306_VSO_FSCTRL0        ((0U << 0) | (1U << 1))   /* MULTI | BUFFER */
+#define A306_VSO_FSCTRL1        0U
+#define A306_VSO_FSOFF          (128U << 16)              /* CONSTOBJECTOFFSET 128 */
+#define A306_VSO_SC             (1U << 4)                 /* RENDER_MODE(RB_TILING_PASS) */
+#define A306_VSO_RBRC_DIS       (1U << 12)                /* DISABLE_COLOR_PIPE */
+/* the restore's SP_SP_CTRL word (drawPrepare: SLEEPMODE 1). */
+#define A306_VSO_SPCTRL_RST     (1U << 20)
 /*
  * b429 -- the primitive. This is the ONE define that decides whether the panel
  * gets a square or a shape, and it changes exactly one field of exactly one
@@ -14486,7 +14544,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b703f FP band "
+			IOLog("OP2 GPU8916 F4b-2d: b703d2 VSO band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
 			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
@@ -17209,6 +17267,115 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	if ((gOP2FsTex || gOP2BandTex != 0U) && gOP2ConstPhys != 0U) {
 		w = op2_c3_tex_state(ring, w, gOP2ConstPhys);
 	}
+
+#if A306_B703D2_VSO
+	/*
+	 * b703d2 -- THE VS-ONLY DRAW (docs/11 7.290).
+	 *
+	 * Inserted immediately before the band's existing CP_DRAW_INDX, after
+	 * the last state block of the stream (the texture state) and after the
+	 * stream's CP_WAIT_FOR_IDLE.  The sequence is fd3's binning pass in
+	 * miniature: the binning-branch fragment state (fd3_program.c:326-336),
+	 * the colour pipe off (fd3_gmem.c:816-821), the draw (the band's own
+	 * vertices, the band's own VS state, no fragment program), fd3's
+	 * fd_wfi (fd3_gmem.c:857), and the restore -- the exact words the
+	 * stream and the bind already wrote, so the band's own draw that
+	 * follows is b703a's draw byte for byte.  Both witnesses read their
+	 * values BACK from the ring after the writes, so the capture shows
+	 * what the stream carried and not what the builder meant to write.
+	 */
+	if (gOP2BandProg != 0U && gOP2M3BandW != 0U &&
+	    gOP2BandFsPhys != 0U && numIdx != A306_D4_NO_DRAW &&
+	    numIdx != A306_D4_RECT_FD3 && numIdx != A306_D4_RECT_FULL &&
+	    numIdx != A306_D4_RESOLVE && numIdx != A306_D4_CLEAR) {
+		const uint32_t *bp = kOp2FsProgs[gOP2BandProg].prog;
+		const uint32_t bandObjStart = (uint32_t)gOP2BandFsPhys;
+		const uint32_t rbrc = (((gOP2C3Geom->w >> 5) & 0xffU) << 4) |
+		    A306_RBRC_COORD_XYZW;
+		const uint32_t vsoRbrc = rbrc | A306_VSO_RBRC_DIS;
+		const uint32_t spVso = A306_VSO_SPCTRL;
+		const uint32_t fslenVso = A306_VSO_FSLEN;
+		const uint32_t fscVso[2] = {
+			A306_VSO_FSCTRL0, A306_VSO_FSCTRL1
+		};
+		const uint32_t fsoffVso = A306_VSO_FSOFF;
+		const uint32_t scVso = A306_VSO_SC;
+		const uint32_t spRst = A306_VSO_SPCTRL_RST;
+		const uint32_t fslenRst = A306_FS_LEN_NOW;
+		const uint32_t fscRst[2] = {
+			(0U << 0) | op2_fs_ctrl0_mode() | (1U << 4) |
+			    (A306_FS_FULLFOOTPRINT << 10) |
+			    (1U << 18) | (1U << 20) | (1U << 21) |
+			    ((A306_INSTRLEN & 0xffU) << 24),
+			A306_FP_CTRL1_BIND,
+		};
+		const uint32_t fsoffRst[2] = {
+			A306_VSO_FSOFF, bandObjStart
+		};
+		const uint32_t scRst = 0U;
+		uint32_t w0 = w, wv, wr0, wr;
+		uint32_t oSpc, oLen, oC0, oOff, oSc, oRc;
+
+		/* (a) fd3's binning-branch fragment state */
+		oSpc = w;
+		w = op2_c3_type0(ring, w, A3XX_SP_SP_CTRL_REG, &spVso, 1);
+		oLen = w;
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_LENGTH_REG, &fslenVso, 1);
+		oC0 = w;
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_CTRL_REG0, fscVso, 2);
+		oOff = w;
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG,
+		    &fsoffVso, 1);
+		/* (b) the colour pipe off (fd3_gmem.c:816-821) */
+		oSc = w;
+		w = op2_c3_type0(ring, w, 0x2072U, &scVso, 1);
+		oRc = w;
+		w = op2_c3_type0(ring, w, 0x20c1U, &vsoRbrc, 1);
+		wv = w;
+		/* (c) the VS-only draw: the band's vertices, no FS */
+		ring[w++] = cp_type3_packet(CP_DRAW_INDX_OP, 3);
+		ring[w++] = 0U;
+		ring[w++] = A306_DI_TRILIST;
+		ring[w++] = numIdx;
+		/* (d) the pipe retires the VS-only draw before the restore */
+		ring[w++] = cp_type3_packet(CP_WAIT_FOR_IDLE_OP, 1);
+		ring[w++] = 0U;
+		/* (e) the restore: the band's own state, word for word */
+		wr0 = w;
+		w = op2_c3_type0(ring, w, A3XX_SP_SP_CTRL_REG, &spRst, 1);
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_LENGTH_REG, &fslenRst, 1);
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_CTRL_REG0, fscRst, 2);
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG,
+		    fsoffRst, 2);
+		w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+		    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, bp, 10);
+		w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_FS,
+		    CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8,
+		    kFsConst, 16);
+		w = op2_c3_type0(ring, w, 0x2072U, &scRst, 1);
+		w = op2_c3_type0(ring, w, 0x20c1U, &rbrc, 1);
+		wr = w;
+		IOLog("OP2 GPU8916 F4b-2b: b703d2 VSO prog %s dw %u "
+		    "spc 0x%08x len %u c0 0x%08x c1 0x%08x off 0x%08x "
+		    "sc 0x%08x rc 0x%08x -- VS-only draw\n",
+		    kOp2FsProgs[gOP2BandProg].name,
+		    (unsigned)(wv - w0),
+		    (unsigned)ring[oSpc + 1U], (unsigned)ring[oLen + 1U],
+		    (unsigned)ring[oC0 + 1U], (unsigned)ring[oC0 + 2U],
+		    (unsigned)ring[oOff + 1U], (unsigned)ring[oSc + 1U],
+		    (unsigned)ring[oRc + 1U]);
+		IOLog("OP2 GPU8916 F4b-2b: b703d2 RST prog %s dw %u "
+		    "spc 0x%08x len %u c0 0x%08x c1 0x%08x off 0x%08x "
+		    "fs %u sc 0x%08x rc 0x%08x\n",
+		    kOp2FsProgs[gOP2BandProg].name,
+		    (unsigned)(wr - wr0),
+		    (unsigned)ring[wr0 + 1U], (unsigned)ring[wr0 + 3U],
+		    (unsigned)ring[wr0 + 5U], (unsigned)ring[wr0 + 6U],
+		    (unsigned)ring[wr0 + 8U],
+		    (unsigned)(wr - wr0 - 14U),
+		    (unsigned)ring[wr0 + 43U], (unsigned)ring[wr0 + 45U]);
+	}
+#endif
 
 	if (numIdx == A306_D4_NO_DRAW) {
 		/* no CP_DRAW_INDX -- see above */
@@ -28645,12 +28812,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b703f FP -- the "
+			IOLog("OP2 GPU8916 F4b-2b: b703d2 VSO -- the "
 			    "band runs fo21/fo7/fo18/fo20 with fo20 "
-			    "redirected to surface 1 and "
-			    "SP_FS_CTRL_REG1 0x3f001805 (constlen 5, "
-			    "footprint 6) before the FS declaration "
-			    "(b703e had none)\n");
+			    "redirected to surface 1 and a VS-only "
+			    "(no-FS) draw before each band draw "
+			    "(b703f had SP_FS_CTRL_REG1 0x3f001805)\n");
 		}
 	}
 	/*
@@ -28708,7 +28874,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			id = 1U;
 			if (!said702) {
 				said702 = true;
-				IOLog("OP2 GPU8916 F4b-2b: b703f REDIRECT -- fo20 "
+				IOLog("OP2 GPU8916 F4b-2b: b703d2 REDIRECT -- fo20 "
 				    "draws to surface 1 (scanout) instead of "
 				    "surface %u; fo21/fo7/fo18 stay on surface 2\n",
 				    (unsigned)was);
@@ -29313,7 +29479,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			 * all three slots so the capture proves which
 			 * program ran.
 			 */
-			IOLog("OP2 GPU8916 F4b-2b: b703f FP %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b703d2 VSO %ux%u "
 			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
 			    "R 0x%08x/0x%08x -- distinct-channel probe: "
 			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
