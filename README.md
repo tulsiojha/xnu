@@ -142,7 +142,7 @@ is eight independent stages, and they are at very different points:
 | 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
-**Current diagnostic state (b700–b703f, host repo `docs/11` §7.273–§7.289).** The
+**Current diagnostic state (b700–b703f booted, b703d2 booted GPU_FAILURE, host repo `docs/11` §7.273–§7.291).** The
 fragment slot read (SRC1 of `mul.f32 r0.x/y/z, r<n>.x`) returns the previous
 draw's RGB output, per channel, regardless of render target — persistent SP
 state across fenced draws (b700–b702). b703a booted `STATE_PERSISTED`: a
@@ -170,9 +170,29 @@ the band's own draw stream (`A306_B703E_INV`) — does **not** clear it either �
 word; the bind wrote `0x3f001404`) written in the band's own draw stream
 immediately before its FS declaration (`A306_B703F_FP`) does **not** clear it
 either — 19 clean `b703f FP prog` witnesses `dw 2 reg 0x22e1 val 0x3f001805 cl 5
-fp 6`, same readings. What clears the state is still open; b703d2 (a VS-only
-draw) and the invalidate-before-declaration placement are the remaining
-pre-planned levers.
+fp 6`, same readings. **b703d2** (build-only, NOT flashed) moves one variable
+against b703a: inside the band's own submission, right before its draw, a
+VS-only (no-FS) draw — fd3's binning-branch FS state (`SP_FS_LENGTH` 0,
+`FS_CTRL_REG0` 0x2, `FS_CTRL_REG1` 0, `OBJ_OFFSET` 128<<16, `SP_SP_CTRL`
+BINNING|SLEEPMODE), `GRAS_SC_CONTROL` `RB_TILING_PASS`, `RB_RENDER_CONTROL`
+`DISABLE_COLOR_PIPE`, a VS-only `CP_DRAW_INDX` with the band's vertices,
+`CP_WAIT_FOR_IDLE`, then the band's own FS/SP/GRAS/RB state restored (46 dw,
+`SP_FS_CTRL_REG0` 0x05341014, `SP_FS_CTRL_REG1` 0x3f001404) — with two
+read-back witnesses `b703d2 VSO prog` (13 dw) and `b703d2 RST prog` (46 dw).
+Kernel built rc 0 (10,560,272 B), 77 fixtures PASS. **b703d2 booted
+`GPU_FAILURE [gpu_band_refused]`** (docs/11 §7.291): the gate does not exclude
+the 64×64 control draw (`drawInto(..., "control", ...)`, `gOP2C3Geom = &kGeom64`,
+band globals still set), so the block landed in the control's stream — the
+witness `rc` is `0x0003c020` (w 64), `b637 RBRCOTHER ... w 64` printed and the
+band's `b637 RBRC ... w 1242` never did — and the control's draw hung the pipe
+(f0/f1/f2 landed, tail `CP_WAIT_FOR_IDLE` parked, RBBM `0xe0684003` busy
+`HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`, RPTR frozen at 16 /
+10608; 10 of 10 band attempts refused, no band surface draw submitted). The
+question is unanswered; attempt 2 confines the block to the band's own stream
+(`gOP2C3Geom == &gOP2DrawGeom`). What clears the state is still open; the
+invalidate-before-declaration placement, `SP_FS_OBJ_OFFSET`/`START`,
+`HLSQ_FS_CONTROL` `CONSTLENGTH` and a program whose constant index wraps
+differently are the remaining pre-planned levers.
 
 **Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
 sampler, descriptor and texture page agree; it says nothing about whether the
