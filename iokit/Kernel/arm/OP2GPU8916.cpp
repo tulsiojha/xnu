@@ -3406,8 +3406,41 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * HLSQ_VS_CONTROL/HLSQ_FS_CONTROL with the bind's existing values, and an
  * HLSQ_FLUSH; 10 dwords) immediately after the stream's existing
  * HLSQ_CONTROL_0..3 write.  b703b's extra declaration is OFF.
+ *
+ * b703d (docs/11 7.284) is OFF again: its lever is a different one, and the
+ * reload was measured inert in 7.283.
  */
-#define A306_B703C_HLSQ         1U
+#define A306_B703C_HLSQ         0U
+/*
+ * b703d -- THE SHADER-STAGE TRANSITION (docs/11 7.284).  b703a, b703b and
+ * b703c measured that a fragment program switch, a second fragment program
+ * declaration and an HLSQ control-state reload all leave the persistent slot
+ * read in place.  The next candidate is the STAGE TRANSITION: the band's own
+ * draw stream has never declared the VERTEX stage at all -- the VS state is
+ * declared once in the init bind and every band draw's stream carries only
+ * the FS declaration (SP_FS_OBJ_START + CP_LOAD_STATE FS SHADER + FS
+ * CONSTANTS).  fd3 declares BOTH stages' program state per draw
+ * (fd3_program.c: the SP_VS_* registers and SP_VS_OBJ_START, then the
+ * SP_FS_* registers and SP_FS_OBJ_START, in one packet), so the HLSQ sees a
+ * VS -> FS stage transition inside every submission.
+ *
+ * One variable: the band's stream gains the VS stage declaration the bind
+ * already emits -- SP_VS_OBJ_START (0x22d5) <- gOP2ShaderPhys, CP_LOAD_STATE
+ * VS SHADER <- kIr3CopyConst, CP_LOAD_STATE VS CONSTANTS <- kVsConst --
+ * immediately BEFORE its existing FS declaration.  The three values are the
+ * bind's own (op2_c3_shader_bind), so the state written is byte-identical to
+ * what is already there; only its RE-EMISSION per draw is new.  b703b's
+ * second FS declaration and b703c's HLSQ reload are OFF.
+ *
+ * A note on what this is NOT: the VS runs in every draw already, so the
+ * pipeline performs a VS -> FS hand-off regardless.  What the stream has
+ * never done is DECLARE the VS stage there.  If the SP's persistent register
+ * file is cleared by the declaration path rather than by the hand-off, this
+ * is the boot that shows it; if it is inert, the remaining reading of the
+ * brief's "shader-stage transition" is a VS-ONLY draw (fd3's binning pass:
+ * SP_FS_LENGTH 0), which is a different variable and a separate boot.
+ */
+#define A306_B703D_VS           1U
 /*
  * b429 -- the primitive. This is the ONE define that decides whether the panel
  * gets a square or a shape, and it changes exactly one field of exactly one
@@ -14351,7 +14384,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b703c HLSQ band "
+			IOLog("OP2 GPU8916 F4b-2d: b703d VS band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
 			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
@@ -14789,6 +14822,44 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 #if A306_B703B_DECL2
 		uint32_t w0 = w;
 #endif
+#if A306_B703D_VS
+		uint32_t wvs0 = w, wvs1;
+		/*
+		 * b703d -- THE VERTEX STAGE DECLARATION (docs/11 7.284).
+		 *
+		 * The same three writes the init bind makes for the VS stage
+		 * (op2_c3_shader_bind): SP_VS_OBJ_START <- the shared page,
+		 * CP_LOAD_STATE VS SHADER <- kIr3CopyConst, CP_LOAD_STATE VS
+		 * CONSTANTS <- kVsConst.  Emitted here, immediately before
+		 * the band's existing FS declaration, so the band's own
+		 * submission declares the VS stage and then the FS stage --
+		 * the stage sequence fd3 emits per draw.  The values are the
+		 * bind's own, so nothing about the state changes; only the
+		 * re-emission in this stream is new.
+		 *
+		 * The VS runs BUFFER mode (op2_vs_ctrl0_mode: bit 1 set,
+		 * bit 2 clear), so the SP fetches kIr3FetchVertex from the
+		 * page this OBJ_START names and the uploaded kIr3CopyConst is
+		 * the dead copy the bind already uploads.  If the upload were
+		 * live the box would collapse to one point -- b547/b548's
+		 * `changed 0/4096 first 0xa5a5a5a5` signature -- and the
+		 * verdict has a branch for that, because it would mean this
+		 * boot changed the geometry and measured nothing about the
+		 * stage.
+		 */
+		{
+			const uint32_t vsObjStart = gOP2ShaderPhys;
+
+			w = op2_c3_type0(ring, w,
+			    A3XX_SP_VS_OBJ_OFFSET_REG + 1U, &vsObjStart, 1);
+			w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS,
+			    CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN,
+			    kIr3CopyConst, 10);
+			w = op2_c3_load_state(ring, w, CP_STATE_BLOCK_VS,
+			    CP_STATE_TYPE_CONSTANTS, 0, 8, kVsConst, 16);
+			wvs1 = w;
+		}
+#endif
 
 		w = op2_c3_type0(ring, w, A3XX_SP_FS_OBJ_OFFSET_REG + 1U,
 		    &bandObjStart, 1);
@@ -14845,6 +14916,30 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 				    (unsigned)kFsConst[3]);
 			}
 		}
+#if A306_B703D_VS
+		/*
+		 * b703d -- the witness.  It prints the two blocks' DWORD
+		 * COUNTS and the two addresses, so the capture says both
+		 * things at once: that the VS declaration is in the band's
+		 * stream with the packet arithmetic's own size (type0(1) 2 +
+		 * VS shader 13 + VS constants 19 = 34), that the FS
+		 * declaration that follows it is still 34 dwords, and that
+		 * the VS OBJ_START names the SHARED page (the VS program's
+		 * page) while the FS names the BAND's own page -- two
+		 * different addresses, so a witness that named the same page
+		 * twice would mean the VS write never happened.
+		 */
+		{
+			IOLog("OP2 GPU8916 F4b-2b: b703d VS prog %s dw %u "
+			    "fs %u addr 0x%08x page 0x%08x -- VS stage "
+			    "declaration in the band stream\n",
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)(wvs1 - wvs0),
+			    (unsigned)(w - wvs1),
+			    (unsigned)gOP2ShaderPhys,
+			    (unsigned)gOP2BandFsPhys);
+		}
+#endif
 #if A306_B703B_DECL2
 		/*
 		 * b703b -- THE SECOND DECLARATION (docs/11 7.280).
@@ -28415,11 +28510,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b703c HLSQ -- the "
+			IOLog("OP2 GPU8916 F4b-2b: b703d VS -- the "
 			    "band runs fo21/fo7/fo18/fo20 with fo20 "
-			    "redirected to surface 1 and an extra HLSQ "
-			    "control-state reload in the band's draw "
-			    "stream (b703a had none)\n");
+			    "redirected to surface 1 and a VS stage "
+			    "declaration in the band's draw stream "
+			    "before the FS declaration (b703c had none)\n");
 		}
 	}
 	/*
@@ -28477,7 +28572,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			id = 1U;
 			if (!said702) {
 				said702 = true;
-				IOLog("OP2 GPU8916 F4b-2b: b703c REDIRECT -- fo20 "
+				IOLog("OP2 GPU8916 F4b-2b: b703d REDIRECT -- fo20 "
 				    "draws to surface 1 (scanout) instead of "
 				    "surface %u; fo21/fo7/fo18 stay on surface 2\n",
 				    (unsigned)was);
@@ -29082,7 +29177,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			 * all three slots so the capture proves which
 			 * program ran.
 			 */
-			IOLog("OP2 GPU8916 F4b-2b: b703c HLSQ %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b703d VS %ux%u "
 			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
 			    "R 0x%08x/0x%08x -- distinct-channel probe: "
 			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "

@@ -142,7 +142,7 @@ is eight independent stages, and they are at very different points:
 | 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
-**Current diagnostic state (b700–b703c, host repo `docs/11` §7.273–§7.283).** The
+**Current diagnostic state (b700–b703d, host repo `docs/11` §7.273–§7.285).** The
 fragment slot read (SRC1 of `mul.f32 r0.x/y/z, r<n>.x`) returns the previous
 draw's RGB output, per channel, regardless of render target — persistent SP
 state across fenced draws (b700–b702). b703a booted `STATE_PERSISTED`: a
@@ -155,10 +155,14 @@ witnesses all `dw 34 34`, fo21 `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`
 fo20 `0x58bf8000` on surface 1. b703c booted `STATE_PERSISTED [hlsq_persist_map_na]`:
 an extra in-stream HLSQ control-state reload (`HLSQ_CONTROL_0..3` + VS/FS
 control + `HLSQ_FLUSH`, 10 dwords, `A306_B703C_HLSQ`) does **not** clear it
-either — 20 `b703c HLSQ prog` witnesses all `dw 10`, same readings. What clears
-the state is still open; b703d–f (shader-stage transition,
-`CP_INVALIDATE_STATE`, `FS_CTRL1 CONSTFOOTPRINT`) are the pre-planned next
-levers.
+either — 20 `b703c HLSQ prog` witnesses all `dw 10`, same readings. b703d booted
+`STATE_PERSISTED [vs_persist_map_na]`: the bind's own VERTEX stage declaration
+(`SP_VS_OBJ_START` ← `gOP2ShaderPhys` + `CP_LOAD_STATE` VS SHADER +
+VS CONSTANTS, 34 dwords, `A306_B703D_VS`) in the band's own draw stream
+immediately before its FS declaration does **not** clear it either — 20
+`b703d VS prog` witnesses all `dw 34 fs 34`, same readings. What clears the
+state is still open; b703d2 (a VS-only draw), b703e (`CP_INVALIDATE_STATE
+0x7fff`) and b703f (`FS_CTRL1 CONSTFOOTPRINT`) are the pre-planned next levers.
 
 **Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
 sampler, descriptor and texture page agree; it says nothing about whether the
