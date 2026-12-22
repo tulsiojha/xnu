@@ -17283,9 +17283,19 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	 * follows is b703a's draw byte for byte.  Both witnesses read their
 	 * values BACK from the ring after the writes, so the capture shows
 	 * what the stream carried and not what the builder meant to write.
+	 *
+	 * b703d2 ATTEMPT 2 (docs/11 7.292).  Attempt 1 booted GPU_FAILURE
+	 * [gpu_band_refused] (7.291): the band globals are still set while
+	 * drawSurface() builds the 64x64 CONTROL draw (gOP2C3Geom = &kGeom64),
+	 * so the block landed in the control's stream (witness rc
+	 * 0x0003c020 = w 64) and the control's draw hung the pipe.  The gate
+	 * now also requires the band's OWN geometry (gOP2C3Geom ==
+	 * &gOP2DrawGeom, which drawSurface() sets for the surface draw and
+	 * only for it); the control's stream is b703a's byte for byte.
 	 */
 	if (gOP2BandProg != 0U && gOP2M3BandW != 0U &&
-	    gOP2BandFsPhys != 0U && numIdx != A306_D4_NO_DRAW &&
+	    gOP2BandFsPhys != 0U && gOP2C3Geom == &gOP2DrawGeom &&
+	    numIdx != A306_D4_NO_DRAW &&
 	    numIdx != A306_D4_RECT_FD3 && numIdx != A306_D4_RECT_FULL &&
 	    numIdx != A306_D4_RESOLVE && numIdx != A306_D4_CLEAR) {
 		const uint32_t *bp = kOp2FsProgs[gOP2BandProg].prog;
