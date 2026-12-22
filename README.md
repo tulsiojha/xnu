@@ -142,7 +142,7 @@ is eight independent stages, and they are at very different points:
 | 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
-**Current diagnostic state (b700–b703f booted, b703d2 booted GPU_FAILURE, host repo `docs/11` §7.273–§7.291).** The
+**Current diagnostic state (b700–b703f booted, b703d2 attempt-2 booted GPU_FAILURE, host repo `docs/11` §7.273–§7.293).** The
 fragment slot read (SRC1 of `mul.f32 r0.x/y/z, r<n>.x`) returns the previous
 draw's RGB output, per channel, regardless of render target — persistent SP
 state across fenced draws (b700–b702). b703a booted `STATE_PERSISTED`: a
@@ -170,7 +170,7 @@ the band's own draw stream (`A306_B703E_INV`) — does **not** clear it either �
 word; the bind wrote `0x3f001404`) written in the band's own draw stream
 immediately before its FS declaration (`A306_B703F_FP`) does **not** clear it
 either — 19 clean `b703f FP prog` witnesses `dw 2 reg 0x22e1 val 0x3f001805 cl 5
-fp 6`, same readings. **b703d2** (build-only, NOT flashed) moves one variable
+fp 6`, same readings. **b703d2** moves one variable
 against b703a: inside the band's own submission, right before its draw, a
 VS-only (no-FS) draw — fd3's binning-branch FS state (`SP_FS_LENGTH` 0,
 `FS_CTRL_REG0` 0x2, `FS_CTRL_REG1` 0, `OBJ_OFFSET` 128<<16, `SP_SP_CTRL`
@@ -188,8 +188,14 @@ band's `b637 RBRC ... w 1242` never did — and the control's draw hung the pipe
 (f0/f1/f2 landed, tail `CP_WAIT_FOR_IDLE` parked, RBBM `0xe0684003` busy
 `HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`, RPTR frozen at 16 /
 10608; 10 of 10 band attempts refused, no band surface draw submitted). The
-question is unanswered; attempt 2 confines the block to the band's own stream
-(`gOP2C3Geom == &gOP2DrawGeom`). What clears the state is still open; the
+question is unanswered. Attempt 2 added `gOP2C3Geom == &gOP2DrawGeom` to the gate,
+confining the block to the band's own stream, and booted `GPU_FAILURE [gpu_no_retire]`
+(docs/11 §7.292–§7.293): 0 VSO/RST witnesses and 0 `b637 RBRCOTHER ... w 64` confirm the
+control-stream fix, but neither boot reached the band's own stream — boot 1's ramoops tail
+starts already wedged (`RPTR=10800 WPTR=13320`, RBBM `0xe0684003`, 8 control `fences 0/4`,
+8 refused; the `b531 WRAP` did not recover the pipe) and boot 2's clean init wedged on the
+first plain `b532 fill` (`fences 3/4`, RPTR frozen 6656 across 40 fills). The block never
+executed; 504,797 B capture, cycle exit 0. What clears the state is still open; the
 invalidate-before-declaration placement, `SP_FS_OBJ_OFFSET`/`START`,
 `HLSQ_FS_CONTROL` `CONSTLENGTH` and a program whose constant index wraps
 differently are the remaining pre-planned levers.
