@@ -3466,7 +3466,58 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * fetch, not the persistent register file); the slot-read question was not
  * askable then because the slot read was not yet known to persist.
  */
-#define A306_B703E_INV          1U
+#define A306_B703E_INV          0U
+/*
+ * b703f -- SP_FS_CTRL_REG1 (0x22e1) IN THE BAND'S OWN DRAW STREAM
+ * (docs/11 7.288).
+ *
+ * b703a..b703e measured that a fragment program switch, a second in-stream FS
+ * declaration, an extra HLSQ control-state reload, a VS stage declaration and
+ * CP_INVALIDATE_STATE 0x7fff at the top of the band's stream all leave the
+ * persistent slot read (SRC1 of the FS mul returns the previous draw's RGB)
+ * in place.  The one per-draw SP register fd3 writes that this driver's band
+ * stream has never written is SP_FS_CTRL_REG1 (0x22e1): the bind writes it
+ * (op2_c3_shader_bind, as its own submission, and stateProbe's 4-bind block)
+ * with CONSTLENGTH 4, CONSTFOOTPRINT 5, HALFPRECVAROFFSET 63; the band's own
+ * draw stream writes none of it.
+ *
+ * fd3_program.c:353-356 writes, per draw:
+ *
+ *     CONSTLENGTH(fp->constlen) | INITIALOUTSTANDING(fp->total_in) |
+ *     CONSTFOOTPRINT(MAX2(fp->constlen + 1, 0)) | HALFPRECVAROFFSET(63)
+ *
+ * fp->constlen counts vec4 entries the program's instructions name
+ * (ir3_const.h: regid < constlen * 4).  The band's cat2 programs carry SRC2
+ * 0x1010, whose constant index field (bits 2:10) is dword 16 = vec4 4, so
+ * fd3 would set constlen 5 and CONSTFOOTPRINT 6 for exactly these programs;
+ * the driver's A306_CONSTLEN is 4, so its bind word is CONSTLENGTH 4,
+ * CONSTFOOTPRINT 5 (0x3f001404).  (The 3-bit constant field wraps the read
+ * itself onto kFsConst[0..3] -- b639 -- which is why the programs still read
+ * c0; constlen is the compiler's count of what the operand NAMES.)
+ *
+ * One variable against b703a: the band's own draw stream writes
+ * SP_FS_CTRL_REG1 with fd3's word for this program (CONSTLENGTH 5,
+ * CONSTFOOTPRINT 6, INITIALOUTSTANDING 0, HALFPRECVAROFFSET 63 =
+ * 0x3f001805), immediately before its existing FS declaration -- fd3's order
+ * (fd3_program.c:353-360: SP_FS_CTRL_REG1, then SP_FS_OBJ_OFFSET/START, then
+ * the uploads).  The witness prints the value READ BACK from the ring beside
+ * the bind's own word, so the two fields that move are visible in the
+ * capture.  b703b/c/d/e are OFF.
+ *
+ * The prediction is the inert branch: STATE_PERSISTED.  The reset branch is
+ * FOOTPRINT_RESET.
+ */
+#define A306_B703F_FP           1U
+/* fd3's constlen for the band's programs: SRC2 0x1010 names constant dword
+ * 16 = vec4 4, so constlen is 5 and CONSTFOOTPRINT = constlen + 1 = 6. */
+#define A306_FP_CONSTLEN_FD3    5U
+#define A306_FP_CONSTFOOTPRINT_FD3 (A306_FP_CONSTLEN_FD3 + 1U)
+#define A306_FP_CTRL1_FD3 \
+	((A306_FP_CONSTLEN_FD3 & 0x3ffU) | \
+	 (A306_FP_CONSTFOOTPRINT_FD3 << 10) | (63U << 24))
+/* the word the bind writes today (op2_c3_shader_bind / stateProbe) */
+#define A306_FP_CTRL1_BIND \
+	((A306_CONSTLEN & 0x3ffU) | (A306_CONSTFOOTPRINT << 10) | (63U << 24))
 /*
  * b429 -- the primitive. This is the ONE define that decides whether the panel
  * gets a square or a shape, and it changes exactly one field of exactly one
@@ -14435,7 +14486,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b703e INV band "
+			IOLog("OP2 GPU8916 F4b-2d: b703f FP band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
 			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
@@ -14870,6 +14921,39 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 	if (gOP2BandProg != 0U && gOP2M3BandW != 0U &&
 	    gOP2BandFsPhys != 0U) {
 		const uint32_t bandObjStart = (uint32_t)gOP2BandFsPhys;
+#if A306_B703F_FP
+		/*
+		 * b703f -- SP_FS_CTRL_REG1 IN THE BAND'S OWN DRAW STREAM
+		 * (docs/11 7.288).  fd3 writes this register per draw before
+		 * the FS declaration (fd3_program.c:353-360); the band's
+		 * stream has never written it.  The value is fd3's formula
+		 * for the program's declared constant length: CONSTLENGTH 5,
+		 * CONSTFOOTPRINT 6 (= constlen + 1), HALFPRECVAROFFSET 63.
+		 * The bind's own word (0x3f001404) is printed beside it so
+		 * the two fields that move are visible in the capture; the
+		 * stream value is read back from the ring after the write.
+		 */
+		{
+			const uint32_t fpv = A306_FP_CTRL1_FD3;
+			uint32_t wfp = w;
+
+			w = op2_c3_type0(ring, w, A3XX_SP_FS_CTRL_REG1,
+			    &fpv, 1);
+			IOLog("OP2 GPU8916 F4b-2b: b703f FP prog %s dw %u "
+			    "reg 0x%04x val 0x%08x cl %u fp %u io %u "
+			    "hp %u bind 0x%08x -- fd3 SP_FS_CTRL_REG1 in "
+			    "the band stream\n",
+			    kOp2FsProgs[gOP2BandProg].name,
+			    (unsigned)(w - wfp),
+			    (unsigned)A3XX_SP_FS_CTRL_REG1,
+			    (unsigned)ring[wfp + 1U],
+			    (unsigned)A306_FP_CONSTLEN_FD3,
+			    (unsigned)A306_FP_CONSTFOOTPRINT_FD3,
+			    (unsigned)0U,
+			    (unsigned)63U,
+			    (unsigned)A306_FP_CTRL1_BIND);
+		}
+#endif
 #if A306_B703B_DECL2
 		uint32_t w0 = w;
 #endif
@@ -28561,11 +28645,12 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b703e INV -- the "
+			IOLog("OP2 GPU8916 F4b-2b: b703f FP -- the "
 			    "band runs fo21/fo7/fo18/fo20 with fo20 "
 			    "redirected to surface 1 and "
-			    "CP_INVALIDATE_STATE 0x7fff at the top of "
-			    "the band's draw stream (b703d had none)\n");
+			    "SP_FS_CTRL_REG1 0x3f001805 (constlen 5, "
+			    "footprint 6) before the FS declaration "
+			    "(b703e had none)\n");
 		}
 	}
 	/*
@@ -28623,7 +28708,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			id = 1U;
 			if (!said702) {
 				said702 = true;
-				IOLog("OP2 GPU8916 F4b-2b: b703e REDIRECT -- fo20 "
+				IOLog("OP2 GPU8916 F4b-2b: b703f REDIRECT -- fo20 "
 				    "draws to surface 1 (scanout) instead of "
 				    "surface %u; fo21/fo7/fo18 stay on surface 2\n",
 				    (unsigned)was);
@@ -29228,7 +29313,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			 * all three slots so the capture proves which
 			 * program ran.
 			 */
-			IOLog("OP2 GPU8916 F4b-2b: b703e INV %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b703f FP %ux%u "
 			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
 			    "R 0x%08x/0x%08x -- distinct-channel probe: "
 			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
