@@ -3440,7 +3440,33 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * brief's "shader-stage transition" is a VS-ONLY draw (fd3's binning pass:
  * SP_FS_LENGTH 0), which is a different variable and a separate boot.
  */
-#define A306_B703D_VS           1U
+#define A306_B703D_VS           0U
+/*
+ * b703e -- CP_INVALIDATE_STATE 0x7fff AT THE TOP OF THE BAND'S DRAW STREAM
+ * (docs/11 7.286).
+ *
+ * b703a..b703d measured that a fragment program switch, a second in-stream FS
+ * declaration, an extra HLSQ control-state reload and a VS stage declaration
+ * in the band's draw stream all leave the persistent slot read (SRC1 of the
+ * FS mul returns the previous draw's RGB) in place.  The one packet left in
+ * fd3's restore set that this driver does not emit is the state invalidate:
+ * fd3_emit_restore() runs fd_wfi() and then CP_INVALIDATE_STATE (0x3b)
+ * payload 0x7fff as the FIRST packet of every batch, before any state, and
+ * re-emits the program later in the same batch (fd3_emit.c:821).  The band's
+ * own draw stream already declares its FS program later in the submission,
+ * so the same shape can be asked here.
+ *
+ * One variable against b703a: the band's own draw stream emits the 2-dword
+ * packet (type3 header 0xc0003b00, payload 0x00007fff) immediately after its
+ * primer and before every state group (before F0).  b703b, b703c and b703d
+ * are OFF.  The witness prints the packet's dword count, its ring offset in
+ * the stream, and the two dwords READ BACK from the ring after the write.
+ *
+ * b395 measured this packet neutral on the D4 path (it was about the program
+ * fetch, not the persistent register file); the slot-read question was not
+ * askable then because the slot read was not yet known to persist.
+ */
+#define A306_B703E_INV          1U
 /*
  * b429 -- the primitive. This is the ONE define that decides whether the panel
  * gets a square or a shape, and it changes exactly one field of exactly one
@@ -14246,6 +14272,31 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 
 		w = op2_c3_type0(ring, w, A3XX_CP_SCRATCH_REG0_DW, &zero, 1);
 	}
+#if A306_B703E_INV
+	/*
+	 * b703e -- CP_INVALIDATE_STATE 0x7fff, the first state operation of the
+	 * BAND's own draw stream: immediately after the 2-dword primer and
+	 * before F0 and every state group.  fd3 emits it at the top of every
+	 * batch (fd3_emit.c:821, after fd_wfi) and re-emits the program later
+	 * in the same submission; this stream declares its FS program later in
+	 * the same submission too.  Only the band sets gOP2BandProg, so the
+	 * sweep and every other submission are unchanged.  The two dwords are
+	 * printed as READ BACK from the ring after the write, so the witness
+	 * cannot drift from the stream.
+	 */
+	if (gOP2BandProg != 0U && gOP2M3BandW != 0U) {
+		uint32_t winv = w;
+
+		ring[w++] = cp_type3_packet(CP_INVALIDATE_STATE_OP, 1);
+		ring[w++] = 0x00007fffU;
+		IOLog("OP2 GPU8916 F4b-2b: b703e INV prog %s dw %u at %u "
+		    "hdr 0x%08x pay 0x%08x -- CP_INVALIDATE_STATE at the top "
+		    "of the band's draw stream\n",
+		    kOp2FsProgs[gOP2BandProg].name,
+		    (unsigned)(w - winv), (unsigned)winv,
+		    (unsigned)ring[winv], (unsigned)ring[winv + 1U]);
+	}
+#endif
 
 	/*
 	 * F0 -- the control fence. It sits after the primer and before any state
@@ -14384,7 +14435,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b703d VS band "
+			IOLog("OP2 GPU8916 F4b-2d: b703e INV band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
 			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
@@ -28510,11 +28561,11 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b703d VS -- the "
+			IOLog("OP2 GPU8916 F4b-2b: b703e INV -- the "
 			    "band runs fo21/fo7/fo18/fo20 with fo20 "
-			    "redirected to surface 1 and a VS stage "
-			    "declaration in the band's draw stream "
-			    "before the FS declaration (b703c had none)\n");
+			    "redirected to surface 1 and "
+			    "CP_INVALIDATE_STATE 0x7fff at the top of "
+			    "the band's draw stream (b703d had none)\n");
 		}
 	}
 	/*
@@ -28572,7 +28623,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			id = 1U;
 			if (!said702) {
 				said702 = true;
-				IOLog("OP2 GPU8916 F4b-2b: b703d REDIRECT -- fo20 "
+				IOLog("OP2 GPU8916 F4b-2b: b703e REDIRECT -- fo20 "
 				    "draws to surface 1 (scanout) instead of "
 				    "surface %u; fo21/fo7/fo18 stay on surface 2\n",
 				    (unsigned)was);
@@ -29177,7 +29228,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			 * all three slots so the capture proves which
 			 * program ran.
 			 */
-			IOLog("OP2 GPU8916 F4b-2b: b703d VS %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b703e INV %ux%u "
 			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
 			    "R 0x%08x/0x%08x -- distinct-channel probe: "
 			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
