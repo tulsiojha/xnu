@@ -142,7 +142,7 @@ is eight independent stages, and they are at very different points:
 | 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
-**Current diagnostic state (b700–b703d, host repo `docs/11` §7.273–§7.285).** The
+**Current diagnostic state (b700–b703e, host repo `docs/11` §7.273–§7.287).** The
 fragment slot read (SRC1 of `mul.f32 r0.x/y/z, r<n>.x`) returns the previous
 draw's RGB output, per channel, regardless of render target — persistent SP
 state across fenced draws (b700–b702). b703a booted `STATE_PERSISTED`: a
@@ -157,12 +157,17 @@ an extra in-stream HLSQ control-state reload (`HLSQ_CONTROL_0..3` + VS/FS
 control + `HLSQ_FLUSH`, 10 dwords, `A306_B703C_HLSQ`) does **not** clear it
 either — 20 `b703c HLSQ prog` witnesses all `dw 10`, same readings. b703d booted
 `STATE_PERSISTED [vs_persist_map_na]`: the bind's own VERTEX stage declaration
-(`SP_VS_OBJ_START` ← `gOP2ShaderPhys` + `CP_LOAD_STATE` VS SHADER +
-VS CONSTANTS, 34 dwords, `A306_B703D_VS`) in the band's own draw stream
-immediately before its FS declaration does **not** clear it either — 20
-`b703d VS prog` witnesses all `dw 34 fs 34`, same readings. What clears the
-state is still open; b703d2 (a VS-only draw), b703e (`CP_INVALIDATE_STATE
-0x7fff`) and b703f (`FS_CTRL1 CONSTFOOTPRINT`) are the pre-planned next levers.
+(`SP_VS_OBJ_START` + `CP_LOAD_STATE` VS SHADER + VS CONSTANTS, 34 dwords,
+`A306_B703D_VS`) in the band's own draw stream immediately before its FS
+declaration does **not** clear it either — 20 `b703d VS prog` witnesses all
+`dw 34 fs 34`, same readings. b703e booted `STATE_PERSISTED [inv_persist_map_na]`:
+`CP_INVALIDATE_STATE` (0x3b) payload `0x7fff` — the 2-dword packet {hdr
+0xc0003b00, pay 0x00007fff} immediately after the 2-dword primer at the top of
+the band's own draw stream (`A306_B703E_INV`) — does **not** clear it either —
+20 `b703e INV prog` witnesses all `dw 2 at 2`, same readings. What clears the
+state is still open; b703d2 (a VS-only draw), b703f (`FS_CTRL1 CONSTFOOTPRINT`)
+and the invalidate-before-declaration placement are the remaining pre-planned
+levers.
 
 **Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
 sampler, descriptor and texture page agree; it says nothing about whether the
