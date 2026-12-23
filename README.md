@@ -142,7 +142,7 @@ is eight independent stages, and they are at very different points:
 | 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
-**Current diagnostic state (b700–b703f booted, b703d2 attempt-2 booted GPU_FAILURE, host repo `docs/11` §7.273–§7.293).** The
+**Current diagnostic state (b700–b703f booted, b703d2 attempt-3 booted GPU_FAILURE, host repo `docs/11` §7.273–§7.294).** The
 fragment slot read (SRC1 of `mul.f32 r0.x/y/z, r<n>.x`) returns the previous
 draw's RGB output, per channel, regardless of render target — persistent SP
 state across fenced draws (b700–b702). b703a booted `STATE_PERSISTED`: a
@@ -195,10 +195,21 @@ control-stream fix, but neither boot reached the band's own stream — boot 1's 
 starts already wedged (`RPTR=10800 WPTR=13320`, RBBM `0xe0684003`, 8 control `fences 0/4`,
 8 refused; the `b531 WRAP` did not recover the pipe) and boot 2's clean init wedged on the
 first plain `b532 fill` (`fences 3/4`, RPTR frozen 6656 across 40 fills). The block never
-executed; 504,797 B capture, cycle exit 0. What clears the state is still open; the
-invalidate-before-declaration placement, `SP_FS_OBJ_OFFSET`/`START`,
-`HLSQ_FS_CONTROL` `CONSTLENGTH` and a program whose constant index wraps
-differently are the remaining pre-planned levers.
+executed; 504,797 B capture, cycle exit 0. Attempt 3 (after the operator power-cycled,
+same images) booted `GPU_FAILURE [gpu_band_refused]` (docs/11 §7.294): boot 1 wedged in
+baseline traffic at the same `RPTR=10800`; boot 2's clean init (62 fills 4/4) reached the
+band's own stream for fo21 with the block in it — `b637 RBRC 0x0003c260 … w 1242`,
+`b703d2 VSO prog … rc 0x0003d260`, `b703d2 RST prog … rc 0x0003c260`, `w=254` (189 + 65) —
+the control retired 4/4, and then the band's own draw after the VS-only sequence hung the
+pipe (`surface: fences 3/4`, f0/f1/f2 landed, f3 never, `b587 M3 … landed 3 changed 0/4096
+first 0xffab12cd`, RBBM `0xe0684003`, parked at `CP_WAIT_FOR_IDLE`); 9 of 10 band attempts
+refused, no band histogram — the question is still unanswered. The VS-only sequence hangs
+the draw that follows it wherever it is emitted (attempt 1: the control draw; attempt 3:
+the band's own draw). What clears the state is still open; the VS-only draw as its own
+submission (so the band's draw is a separate stream after a fence), the
+invalidate-before-declaration placement, `SP_FS_OBJ_OFFSET`/`START`, `HLSQ_FS_CONTROL`
+`CONSTLENGTH` and a program whose constant index wraps differently are the remaining
+pre-planned levers.
 
 **Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
 sampler, descriptor and texture page agree; it says nothing about whether the
