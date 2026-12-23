@@ -142,7 +142,7 @@ is eight independent stages, and they are at very different points:
 | 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
-**Current diagnostic state (b700–b703f booted, b703d2 attempt-3 and b703g booted GPU_FAILURE, host repo `docs/11` §7.273–§7.296).** The
+**Current diagnostic state (b700–b703f booted STATE_PERSISTED, b703d2 attempt-3 and b703g booted GPU_FAILURE, b703h booted INVALID_TEST [invalid_no_rowhist], b703i built, host repo `docs/11` §7.273–§7.299).** The
 fragment slot read (SRC1 of `mul.f32 r0.x/y/z, r<n>.x`) returns the previous
 draw's RGB output, per channel, regardless of render target — persistent SP
 state across fenced draws (b700–b702). b703a booted `STATE_PERSISTED`: a
@@ -226,6 +226,25 @@ lets the tail retire) and a bisect of the restore's 46 dwords (the two `CP_LOAD_
 against the SP/FS/GRAS/RB writes), beside the pre-planned invalidate-before-declaration
 placement, `SP_FS_OBJ_OFFSET`/`START`, `HLSQ_FS_CONTROL` `CONSTLENGTH` and a program whose
 constant index wraps differently.
+
+**b703h** removed the restore (docs/11 §7.297–§7.298; `A306_B703H_NORST` 1, the "vso" stream
+204 dw, no RST witness) and booted `INVALID_TEST [invalid_no_rowhist]`: the "vso" submission
+retires 4/4 in 9 of 9 witnesses (`b703h VSO sub fences 4/4 changed 0/4096 tail 111`, RBBM
+`0x80004001` busy `HI,CP_NRT,GPU`, tail `wait=1 zpass=1 flush=1`) — the restore's 46 dw was the
+b703g wedge — and the band's draw after it retires 4/4 `changed 4096/4096`, but the slot read is
+a new 3-class parity pattern (fo21 `0x69bf8000` ×2080 + `0x6900ff00` ×1260 + `0x69000000` ×756;
+fo7 `0x60bf8000` ×2080 + `0x6000ff00` ×1260 + `0x60000000` ×756; fo18 `0x50bf8000` ×2080 +
+`0x5000ff00` ×1260 + `0x50000000` ×728 + `0x50000098` ×20; fo20 flat `0x58bf8000` ×4096). The
+band's stream does not write SP_SP_CTRL (`0x22c0`) or SP_FS_LENGTH (`0x22ff`), so that draw ran
+with the VSO block's `0x00180000` and 0 (every earlier boot: `0x00100000` and 5); the read is
+confounded between the VS-only draw's own execution and the leftover SP state. The verdict
+refused on one truncated cols record (seq 286 slot `0x69000000`, 36 of 64 pairs); with the map
+repaired the same script reaches `INCONCLUSIVE [vso_unexpected]`. **b703i** (`A306_B703I_RST2` 1,
+built and packaged, not flashed; §7.299) restores ONLY those two registers — SP_SP_CTRL ←
+`0x00100000`, SP_FS_LENGTH ← 5 — after the block's `CP_WAIT_FOR_IDLE` (4 dw, "vso" stream 208
+dw, witness `b703i RST2 prog <name> dw 4 spc 0x00100000 len 5`): the band's read should return to
+the b703a..f pattern (`STATE_PERSISTED [vso_rst2_persist_map_na]`), or the 3-class read is the
+VS-only draw's own doing (`INCONCLUSIVE [vso_unexpected]`).
 
 **Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
 sampler, descriptor and texture page agree; it says nothing about whether the
