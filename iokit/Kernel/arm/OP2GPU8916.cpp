@@ -3583,7 +3583,7 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * b703h (docs/11 7.297): b703g booted GPU_FAILURE [gpu_vso_no_retire] --
  * the "vso" submission's F0/F1/F2 landed and its own tail CP_WAIT_FOR_IDLE
  * parked with no draw after the restore, so the RESTORE's 46 dwords are what
- * left the pipe busy.  b703h removes exactly the restore (e): the "vso"
+ * left the pipe busy.  b703i removes exactly the restore (e): the "vso"
  * stream is the VSO state (13 dw) + the VS-only CP_DRAW_INDX (4 dw) + the
  * block's CP_WAIT_FOR_IDLE (2 dw) + F2 + the stream's own tail (204 dw).
  * The band's own draw is the next submission and its stream (189 dw) writes
@@ -3591,6 +3591,19 @@ static const uint32_t kFenceDw[A306_S2_FENCES] =
  * of the restore is needed for it.
  */
 #define A306_B703H_NORST        1U
+/*
+ * b703i (docs/11 7.299): b703h booted INVALID_TEST [invalid_no_rowhist]
+ * (7.298) -- the "vso" submission retired 4/4 without the restore, and the
+ * band's draw after it wrote 4096/4096 but read the slot as a 3-class
+ * parity pattern instead of the b703a..f reading.  That band's draw ran with
+ * the VSO block's SP_SP_CTRL 0x00180000 and SP_FS_LENGTH 0 still in place:
+ * the band's stream (b703a's) writes neither register.  b703i restores ONLY
+ * those two words after the block's CP_WAIT_FOR_IDLE (SP_SP_CTRL <-
+ * 0x00100000, SP_FS_LENGTH <- 5; 4 dw; the "vso" stream becomes 208 dw) so
+ * the band's draw is issued with its own SP state and the only difference
+ * from b703a..f is the VS-only submission in front of it.
+ */
+#define A306_B703I_RST2         1U
 /* fd3's binning-branch words (fd3_program.c:326-336, fd3_gmem.c:816-821). */
 #define A306_VSO_SPCTRL         ((1U << 19) | (1U << 20)) /* BINNING|SLEEPMODE(1) */
 #define A306_VSO_FSLEN          0U
@@ -14578,7 +14591,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 			 * BAND line prints, so the witness and the attribution
 			 * key the same table entry.
 			 */
-			IOLog("OP2 GPU8916 F4b-2d: b703h VSO band "
+			IOLog("OP2 GPU8916 F4b-2d: b703i VSO band "
 			    "%ux%u prog %s hlsq1 0x%08x XY 4->r1.x "
 			    "ZW 2->r0.z clip 0x%08x hlsq3 0x%08x "
 			    "fsfp %u vsfp %u swap %u mrt0 %u\n",
@@ -17377,6 +17390,7 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		const uint32_t scRst = 0U;
 		uint32_t w0 = w, wv, wr0, wr;
 		uint32_t oSpc, oLen, oC0, oOff, oSc, oRc;
+		uint32_t oSpc2, oLen2;
 
 		/* (a) fd3's binning-branch fragment state */
 		oSpc = w;
@@ -17404,10 +17418,10 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		ring[w++] = 0U;
 		/*
 		 * (e) the restore: the band's own state, word for word.
-		 * b703h: compiled out.  The "vso" submission ends at the
-		 * block's own CP_WAIT_FOR_IDLE; the band's own draw is the
-		 * next submission and its stream re-writes every word the
-		 * restore used to write.
+		 * The 46-dw restore is compiled out (A306_B703H_NORST 1);
+		 * b703i writes back only SP_SP_CTRL and SP_FS_LENGTH below
+		 * (A306_B703I_RST2).  The band's own draw is the next
+		 * submission and its stream re-writes the rest.
 		 */
 		wr0 = w;
 #if !A306_B703H_NORST
@@ -17424,9 +17438,23 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		w = op2_c3_type0(ring, w, 0x2072U, &scRst, 1);
 		w = op2_c3_type0(ring, w, 0x20c1U, &rbrc, 1);
 #endif
+#if A306_B703I_RST2
+		/*
+		 * b703i: the two SP registers the band's own stream does not
+		 * write.  SP_SP_CTRL <- stateProbe's 0x00100000 (SLEEPMODE 1);
+		 * SP_FS_LENGTH <- A306_FS_LEN_NOW (5).  Nothing else: the
+		 * band's own stream re-writes FS_CTRL_REG0/1, FS_OBJ_OFFSET/
+		 * START, the FS loads, GRAS_SC_CONTROL and RB_RENDER_CONTROL.
+		 */
+		wr0 = w;
+		oSpc2 = w;
+		w = op2_c3_type0(ring, w, A3XX_SP_SP_CTRL_REG, &spRst, 1);
+		oLen2 = w;
+		w = op2_c3_type0(ring, w, A3XX_SP_FS_LENGTH_REG, &fslenRst, 1);
+#endif
 		wr = w;
 		(void)wr0; (void)bandObjStart;
-		IOLog("OP2 GPU8916 F4b-2b: b703h VSO prog %s dw %u "
+		IOLog("OP2 GPU8916 F4b-2b: b703i VSO prog %s dw %u "
 		    "spc 0x%08x len %u c0 0x%08x c1 0x%08x off 0x%08x "
 		    "sc 0x%08x rc 0x%08x -- VS-only draw\n",
 		    kOp2FsProgs[gOP2BandProg].name,
@@ -17435,8 +17463,15 @@ op2_c3_sysmem_stream_d(uint32_t *ring, uint32_t statusPhys, uint32_t step,
 		    (unsigned)ring[oC0 + 1U], (unsigned)ring[oC0 + 2U],
 		    (unsigned)ring[oOff + 1U], (unsigned)ring[oSc + 1U],
 		    (unsigned)ring[oRc + 1U]);
+#if A306_B703I_RST2
+		IOLog("OP2 GPU8916 F4b-2b: b703i RST2 prog %s dw %u "
+		    "spc 0x%08x len %u\n",
+		    kOp2FsProgs[gOP2BandProg].name,
+		    (unsigned)(wr - wr0),
+		    (unsigned)ring[oSpc2 + 1U], (unsigned)ring[oLen2 + 1U]);
+#endif
 #if !A306_B703H_NORST
-		IOLog("OP2 GPU8916 F4b-2b: b703h RST prog %s dw %u "
+		IOLog("OP2 GPU8916 F4b-2b: b703i RST prog %s dw %u "
 		    "spc 0x%08x len %u c0 0x%08x c1 0x%08x off 0x%08x "
 		    "fs %u sc 0x%08x rc 0x%08x\n",
 		    kOp2FsProgs[gOP2BandProg].name,
@@ -28196,7 +28231,7 @@ OP2GPU8916::drawSurface(uint32_t id, uint32_t box, DrawResult *out)
 				return false;
 			}
 			gOP2VsoSep = 0U;
-			IOLog("OP2 GPU8916 F4b-2b: b703h VSO sub fences %u/4 "
+			IOLog("OP2 GPU8916 F4b-2b: b703i VSO sub fences %u/4 "
 			    "changed %u/%u tail %u%u%u -- the VS-only draw "
 			    "was its own submission\n",
 			    (unsigned)vso.landed, (unsigned)vso.changed,
@@ -28936,13 +28971,15 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 		 * once-per-boot line falls out of the ramoops ring).
 		 */
 		if (scanN == 1U) {
-			IOLog("OP2 GPU8916 F4b-2b: b703h VSO -- the "
+			IOLog("OP2 GPU8916 F4b-2b: b703i VSO -- the "
 			    "band runs fo21/fo7/fo18/fo20 with fo20 "
 			    "redirected to surface 1 and a VS-only "
 			    "(no-FS) draw in a submission of its own "
-			    "before each band draw with NO restore "
-			    "(b703g restored and the restore wedged "
-			    "the pipe)\n");
+			    "before each band draw with ONLY SP_SP_CTRL "
+			    "0x00100000 and SP_FS_LENGTH 5 restored "
+			    "after the block's wait (b703h removed the "
+			    "whole restore and the band read a 3-class "
+			    "pattern)\n");
 		}
 	}
 	/*
@@ -29000,7 +29037,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			id = 1U;
 			if (!said702) {
 				said702 = true;
-				IOLog("OP2 GPU8916 F4b-2b: b703h REDIRECT -- fo20 "
+				IOLog("OP2 GPU8916 F4b-2b: b703i REDIRECT -- fo20 "
 				    "draws to surface 1 (scanout) instead of "
 				    "surface %u; fo21/fo7/fo18 stay on surface 2\n",
 				    (unsigned)was);
@@ -29605,7 +29642,7 @@ op2_gpu8916_draw_band(uint32_t id, uint32_t box, uint32_t w, uint32_t h,
 			 * all three slots so the capture proves which
 			 * program ran.
 			 */
-			IOLog("OP2 GPU8916 F4b-2b: b703h VSO %ux%u "
+			IOLog("OP2 GPU8916 F4b-2b: b703i VSO %ux%u "
 			    "prog %s B 0x%08x/0x%08x G 0x%08x/0x%08x "
 			    "R 0x%08x/0x%08x -- distinct-channel probe: "
 			    "B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75 "
