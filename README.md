@@ -142,7 +142,7 @@ is eight independent stages, and they are at very different points:
 | 7 | **IOSurface integration** | **done** | three UVs → three different surface texels (b688 `uv_honoured`); four strips each read their own texel, four correct samples with scissor placement and 4/4 fences (b694 `strip_ramp`) |
 | 8 | **Metal userspace integration / CoreAnimation** | **not started** | contract decoded only |
 
-**Current diagnostic state (b700–b703f booted, b703d2 attempt-3 booted GPU_FAILURE, host repo `docs/11` §7.273–§7.294).** The
+**Current diagnostic state (b700–b703f booted, b703d2 attempt-3 and b703g booted GPU_FAILURE, host repo `docs/11` §7.273–§7.296).** The
 fragment slot read (SRC1 of `mul.f32 r0.x/y/z, r<n>.x`) returns the previous
 draw's RGB output, per channel, regardless of render target — persistent SP
 state across fenced draws (b700–b702). b703a booted `STATE_PERSISTED`: a
@@ -203,13 +203,29 @@ band's own stream for fo21 with the block in it — `b637 RBRC 0x0003c260 … w 
 the control retired 4/4, and then the band's own draw after the VS-only sequence hung the
 pipe (`surface: fences 3/4`, f0/f1/f2 landed, f3 never, `b587 M3 … landed 3 changed 0/4096
 first 0xffab12cd`, RBBM `0xe0684003`, parked at `CP_WAIT_FOR_IDLE`); 9 of 10 band attempts
-refused, no band histogram — the question is still unanswered. The VS-only sequence hangs
-the draw that follows it wherever it is emitted (attempt 1: the control draw; attempt 3:
-the band's own draw). What clears the state is still open; the VS-only draw as its own
-submission (so the band's draw is a separate stream after a fence), the
-invalidate-before-declaration placement, `SP_FS_OBJ_OFFSET`/`START`, `HLSQ_FS_CONTROL`
-`CONSTLENGTH` and a program whose constant index wraps differently are the remaining
-pre-planned levers.
+refused, no band histogram — the question is still unanswered.
+
+**b703g** put the same 65-dw block in a submission of its own (`drawSurface()`'s band branch
+calls `drawInto(..., "vso", &vso)` before the band's `drawInto`; `gOP2B703GSep` opens the gate
+and skips the band's `CP_DRAW_INDX` in that stream only, so F2 follows the restore and the
+band's draw is b703a's stream byte for byte) and booted `GPU_FAILURE [gpu_vso_no_retire]`
+(docs/11 §7.295–§7.296): boot 1 already parked at `RPTR=10800` (0 VSO/RST witnesses, 8
+refused); boot 2 clean (62 fills 4/4, 130 control 4/4), control seq 258 retired 4/4, then the
+"vso" stream `start=10470 w=250` (189 − 4 + 65) carried `b637 RBRC 0x0003c260 w 1242`, `VSO
+prog … rc 0x0003d260`, `RST prog … rc 0x0003c260`, and `vso: fences 3/4` — F0/F1/F2 landed,
+F3 never — `RPTR=WPTR=10720`, RBBM `0xe0004003` busy `HI,CP_ME,CP_NRT,HLSQ,GPU_NOHC,GPU`, tail
+`wait=0 zpass=0 flush=0 parked at CP_WAIT_FOR_IDLE`. F2 follows the restore, so the block's own
+`CP_WAIT_FOR_IDLE` passed (the pipe was idle after the VS-only draw) and the stream's own tail
+wait parked: **the restore's 46 dwords leave the pipe unable to go idle with no draw after
+them** — the band's draw of attempt 3 was a bystander. The band's draw was still submitted
+(`start=10720 w=189`, `surface: fences 0/4 RPTR=10800 WPTR=10909`, `b587 M3 … landed 0 changed
+0/4096 first 0xffab12cd`) and refused; fo7/fo18/fo20 died in their control draws. 1,002,909 B
+capture, cycle exit 0, fixtures 80 / 39 distinct / PASS. What clears the state is still open:
+the next levers are the block's (a)-(d) with **no restore** (confirming the VS-only draw alone
+lets the tail retire) and a bisect of the restore's 46 dwords (the two `CP_LOAD_STATE` packets
+against the SP/FS/GRAS/RB writes), beside the pre-planned invalidate-before-declaration
+placement, `SP_FS_OBJ_OFFSET`/`START`, `HLSQ_FS_CONTROL` `CONSTLENGTH` and a program whose
+constant index wraps differently.
 
 **Stage 5 working does not imply stage 6.** A constant-UV fetch proves the
 sampler, descriptor and texture page agree; it says nothing about whether the
